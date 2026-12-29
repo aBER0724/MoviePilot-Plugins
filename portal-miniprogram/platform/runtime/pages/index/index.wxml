@@ -1,0 +1,18 @@
+<view class="nsh-root">
+  <nsh-node wx:if="{{screen}}" node="{{root}}" page="{{true}}" bind:nsh="onNsh" />
+  <block wx:else>
+    <nsh-node wx:for="{{root.c}}" wx:key="id" node="{{item}}" bind:nsh="onNsh" />
+  </block>
+  <nsh-node wx:for="{{ov}}" wx:key="id" node="{{item}}" bind:nsh="onNsh" />
+  <view wx:if="{{booting}}" class="nsh-boot-mask">
+    <text class="nsh-boot-title">正在启动…</text>
+  </view>
+  <view wx:if="{{bootError}}" class="nsh-boot-error">
+    <text class="nsh-boot-title">Emby 门户启动失败</text>
+    <text class="nsh-boot-msg">请把以下信息截图发给管理员：</text>
+    <text class="nsh-boot-detail" user-select="{{true}}">{{bootError}}</text>
+    <text wx:if="{{bootEnv}}" class="nsh-boot-env" user-select="{{true}}">{{bootEnv}}</text>
+    <button class="nsh-boot-retry" bindtap="onRetry">重试</button>
+  </view>
+  <view class="nsh-diag">{{diag}}</view>
+</view>

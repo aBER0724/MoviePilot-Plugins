@@ -1,0 +1,7 @@
+{
+  "name": "Emby 门户",
+  "id": "com.aberr0724.embyportal",
+  "version": "1.0.0",
+  "build": 1,
+  "appearance": "system"
+}

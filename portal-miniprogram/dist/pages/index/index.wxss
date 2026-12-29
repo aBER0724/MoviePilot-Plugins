@@ -1,0 +1,74 @@
+.nsh-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.nsh-boot-mask,
+.nsh-boot-error {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 24px;
+  background-color: #f5f7fa;
+  text-align: center;
+}
+.nsh-boot-mask {
+  pointer-events: none;
+}
+.nsh-boot-title {
+  font-size: 17px;
+  font-weight: 600;
+  color: #111827;
+}
+.nsh-boot-msg {
+  margin-top: 12px;
+  font-size: 13px;
+  line-height: 20px;
+  color: #6b7280;
+}
+.nsh-boot-detail {
+  margin-top: 10px;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 18px;
+  color: #dc2626;
+  word-break: break-all;
+}
+.nsh-boot-env {
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 17px;
+  color: #9ca3af;
+  word-break: break-all;
+}
+.nsh-boot-retry {
+  margin-top: 20px;
+  padding: 0 28px;
+  font-size: 14px;
+  color: #ffffff;
+  background-color: #057a55;
+}
+
+.nsh-diag {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9999;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 15px;
+  color: #ffffff;
+  background-color: rgba(17, 24, 39, 0.82);
+  word-break: break-all;
+  pointer-events: none;
+}

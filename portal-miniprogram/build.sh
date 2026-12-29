@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# 需要 nsh 0.6.1、nightly 和 wasm32-unknown-unknown 目标。
+# 平台 CLI 内嵌 JS，随源码增量编译，避免误用 PATH 上缺少微信登录桥接的旧版本。
+NSH_BIN="${NSH_BIN:-$HOME/.local/bin/nsh061}"
+OUT="dist"
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  OUT="$1"
+  shift
+fi
+
+export NSH="$NSH_BIN" NSH_MINIPROGRAM_SOURCE="$PWD/platform"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+cargo run --quiet --release --locked --manifest-path platform/Cargo.toml \
+  --bin nsh-platform-miniprogram -- package --out "$OUT" "$@"
+cmp platform/runtime/nsh/nsh-mp.js "$OUT/nsh/nsh-mp.js"

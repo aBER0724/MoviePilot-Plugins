@@ -1,0 +1,16 @@
+{
+  "appid": "wx570a11424461eac9",
+  "compileType": "miniprogram",
+  "description": "Emby 门户 (com.aberr0724.embyportal), a Native Shell app",
+  "packOptions": {
+    "ignore": [],
+    "include": []
+  },
+  "projectname": "Emby 门户",
+  "setting": {
+    "enhance": false,
+    "es6": false,
+    "minified": true,
+    "urlCheck": false
+  }
+}

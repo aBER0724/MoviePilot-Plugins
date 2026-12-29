@@ -1551,5 +1551,23 @@
     },
     "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/subtitleagentbridge/README.md",
     "release": true
+  },
+  "WechatSubscribe": {
+    "name": "公众号订阅",
+    "description": "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。",
+    "labels": "订阅,微信,公众号,Emby",
+    "version": "1.0.4",
+    "icon": "Wechat_A.png",
+    "author": "aber0724",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.4": "新增微信小程序一键登录。配置小程序 AppID 和 AppSecret 后，首次用公众号绑定码关联微信，之后可免码登录。支持在小程序或公众号解除关联，保留原绑定码登录方式。",
+      "v1.0.3": "门户绑定码对公众号白名单 OpenID 直接开放：未通过公众号注册 Emby 的白名单用户无需再走 /emby 注册，也能发送「绑定」登录 Emby 门户；非白名单且未关联 Emby 的用户仍需先完成 Emby 注册。",
+      "v1.0.2": "新增 Emby 门户（Native Shell H5 与原生微信小程序版本）：已关联 Emby 的用户可在公众号发送「绑定」获取一次性绑定码登录，查看 MoviePilot 订阅、浏览 Emby 媒体库与最近入库、库内搜索，并搜索影视、选择季数添加订阅；新增门户会话、绑定码与签名图片代理接口。",
+      "v1.0.1": "新增公众号接口代理地址和系统代理开关，可让 access_token 与客服消息通过服务器固定出口 IP 代理访问；新增发送测试通知按钮和接口；未授权用户普通消息与搜索改为静默忽略；支持自定义菜单 CLICK 事件（搜片/Emby 注册/OpenID/帮助）。",
+      "v1.0.0": "首次发布：公众号回调验签与消息接收，发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择、OpenID 白名单、异步结果推送、Wizarr Emby 注册与自动关联授权订阅、注册通知。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/aBER0724/MoviePilot-Plugins/main/plugins.v3/wechatsubscribe/README.md"
   }
 }

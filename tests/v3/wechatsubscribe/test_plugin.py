@@ -1,0 +1,1671 @@
+"""公众号订阅插件的消息分发、候选订阅与推送测试。"""
+
+import asyncio
+import hashlib
+import json
+import re
+import time
+from types import SimpleNamespace
+from typing import Any, Dict, List
+from urllib.parse import parse_qs, urlparse
+
+from app.plugins.wechatsubscribe import WechatSubscribe
+from app.schemas.types import MediaSource, MediaType
+
+
+def _make_plugin(
+    *,
+    openids: tuple = ("openid-1",),
+    max_results: int = 5,
+    appid: str = "",
+    appsecret: str = "",
+    wechat_proxy: str = "",
+    wechat_use_system_proxy: bool = False,
+    wizarr_url: str = "",
+    wizarr_api_key: str = "",
+    wizarr_public_url: str = "",
+    wizarr_server_ids: tuple = (),
+    wizarr_expires_days: int = 7,
+    wizarr_duration: str = "unlimited",
+    emby_register_code: str = "REGCODE",
+    emby_notify: bool = True,
+    emby_notify_openid: str = "",
+    emby_auto_authorize: bool = True,
+    welcome_reply: str = "",
+) -> WechatSubscribe:
+    """构造不触发宿主插件初始化的测试实例。"""
+    plugin = object.__new__(WechatSubscribe)
+    plugin._enabled = True
+    plugin._token = "test-token"
+    plugin._appid = appid
+    plugin._appsecret = appsecret
+    plugin._wechat_proxy = wechat_proxy
+    plugin._wechat_use_system_proxy = wechat_use_system_proxy
+    plugin._openids = set(openids)
+    plugin._max_results = max_results
+    plugin._wizarr_url = wizarr_url
+    plugin._wizarr_api_key = wizarr_api_key
+    plugin._wizarr_public_url = wizarr_public_url
+    plugin._wizarr_server_ids = tuple(wizarr_server_ids)
+    plugin._wizarr_expires_days = wizarr_expires_days
+    plugin._wizarr_duration = wizarr_duration
+    plugin._emby_register_code = emby_register_code
+    plugin._emby_notify = emby_notify
+    plugin._emby_notify_openid = emby_notify_openid
+    plugin._emby_auto_authorize = emby_auto_authorize
+    plugin._welcome_reply = welcome_reply
+    plugin._init_runtime_state()
+    plugin.get_data = lambda key: None
+    plugin.save_data = lambda key, value: None
+    return plugin
+
+
+def _message(content: str, *, openid: str = "openid-1", msg_id: str = "1") -> Dict[str, str]:
+    """构造一条公众号文本消息。"""
+    return {
+        "ToUserName": "gh_official",
+        "FromUserName": openid,
+        "CreateTime": "1700000000",
+        "MsgType": "text",
+        "Content": content,
+        "MsgId": msg_id,
+    }
+
+
+def _candidate(title: str, *, media_id: str = "100", mtype: MediaType = MediaType.TV,
+               source: MediaSource = MediaSource.TMDB, seasons: int = 2) -> SimpleNamespace:
+    """构造宿主搜索返回的媒体候选替身。"""
+    return SimpleNamespace(
+        title=title,
+        year="2023",
+        type=mtype,
+        media_source=source,
+        media_id=media_id,
+        number_of_seasons=seasons,
+    )
+
+
+class _MetaStub:
+    """隔离宿主元数据解析的轻量替身。"""
+
+    def __init__(self, title: Any = None, **_: Any) -> None:
+        self.title = str(title or "")
+
+
+class _SubscriberStub:
+    """记录订阅参数的订阅链替身。"""
+
+    def __init__(self, result: tuple = (1, "新增订阅成功")) -> None:
+        self.result = result
+        self.calls: List[Dict[str, Any]] = []
+
+    def add(self, **kwargs: Any) -> tuple:
+        self.calls.append(kwargs)
+        return self.result
+
+
+def test_unauthorized_openid_is_silently_ignored_but_can_get_id() -> None:
+    """未授权用户发普通消息或搜索时静默忽略，但仍可查看自己的 OpenID。"""
+    plugin = _make_plugin(openids=("openid-1",))
+    plain = plugin._dispatch_message(_message("你好", openid="stranger"))
+    assert plain == {"silent": True}
+
+    denied = plugin._dispatch_message(_message("搜 三体", openid="stranger", msg_id="d1"))
+    assert denied == {"silent": True}
+
+    selected = plugin._dispatch_message(_message("1", openid="stranger", msg_id="d2"))
+    assert selected == {"silent": True}
+
+    whoami = plugin._dispatch_message(_message("/id", openid="stranger", msg_id="2"))
+    assert whoami["reply"] == "你的 OpenID：stranger"
+
+
+def test_custom_menu_click_events(monkeypatch) -> None:
+    """自定义菜单 CLICK 事件按 EventKey 响应，WX_EMBY 仍需输入认证码。"""
+    plugin = _make_plugin(
+        openids=("openid-1",),
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_register_code="REGCODE",
+    )
+
+    def _click(key: str, openid: str = "openid-1", ts: str = "1") -> Dict[str, Any]:
+        return {
+            "ToUserName": "gh_official",
+            "FromUserName": openid,
+            "CreateTime": ts,
+            "MsgType": "event",
+            "Event": "CLICK",
+            "EventKey": key,
+        }
+
+    search_prompt = plugin._dispatch_message(_click("WX_SEARCH", ts="c1"))
+    assert "搜 片名" in search_prompt["reply"]
+    denied_search = plugin._dispatch_message(
+        _click("WX_SEARCH", openid="stranger", ts="c2")
+    )
+    assert denied_search == {"silent": True}
+
+    emby_prompt = plugin._dispatch_message(_click("WX_EMBY", ts="c3"))
+    assert "认证码" in emby_prompt["reply"]
+    assert "job" not in emby_prompt
+    assert plugin._has_pending_emby_auth("openid-1") is True
+
+    verified = plugin._dispatch_message(_message("REGCODE", msg_id="c4"))
+    assert "job" in verified
+
+    whoami = plugin._dispatch_message(_click("WX_ID", openid="stranger", ts="c5"))
+    assert whoami["reply"] == "你的 OpenID：stranger"
+
+    help_result = plugin._dispatch_message(_click("WX_HELP", ts="c6"))
+    assert "公众号订阅使用说明" in help_result["reply"]
+
+
+def test_duplicate_message_id_is_ignored() -> None:
+    """同一 MsgId 的微信重试消息不会重复处理。"""
+    plugin = _make_plugin()
+    first = plugin._dispatch_message(_message("搜 三体", msg_id="dup-1"))
+    second = plugin._dispatch_message(_message("搜 三体", msg_id="dup-1"))
+    assert "job" in first
+    assert second == {"silent": True}
+
+
+def test_multiple_candidates_require_selection_and_accept_season(
+    monkeypatch,
+) -> None:
+    """多个候选先返回编号列表，选择编号后可指定季数订阅。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    chain = SimpleNamespace(
+        search_medias=lambda meta, media_source: [
+            _candidate("三体", media_id="101"),
+            _candidate("三体 剧版", media_id="102", seasons=3),
+        ]
+    )
+    subscriber = _SubscriberStub()
+    monkeypatch.setattr(plugin_module, "MetaInfo", _MetaStub)
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: chain)
+    monkeypatch.setattr(plugin_module, "SubscribeChain", lambda: subscriber)
+
+    plugin = _make_plugin()
+    dispatched = plugin._dispatch_message(_message("搜 三体 第二季"))
+    assert "job" in dispatched
+    result = dispatched["job"]()
+    assert "找到 2 个结果" in result
+    assert "1. 三体 (2023) [电视剧]" in result
+    assert "2. 三体 剧版 (2023) [电视剧] 共3季" in result
+
+    selected = plugin._dispatch_message(_message("1 3", msg_id="2"))
+    assert "job" in selected
+    selected["job"]()
+    call = subscriber.calls[0]
+    assert call["title"] == "三体"
+    assert call["media_source"] == MediaSource.TMDB
+    assert call["media_id"] == "101"
+    assert call["mtype"] == MediaType.TV
+    assert call["season"] == 3
+    assert call["exist_ok"] is True
+
+    # 候选选择后立即清除，重复回复编号不会再次订阅
+    repeated = plugin._dispatch_message(_message("1", msg_id="3"))
+    assert "reply" in repeated and "没有待选择" in repeated["reply"]
+
+
+def test_expired_candidate_list_requires_new_search() -> None:
+    """候选列表超过 2 分钟后回复编号提示重新搜索。"""
+    plugin = _make_plugin()
+    plugin._pending["openid-1"] = {
+        "time": time.time() - WechatSubscribe.PENDING_TTL - 1,
+        "candidates": [
+            {
+                "media_source": MediaSource.TMDB,
+                "media_id": "101",
+                "title": "三体",
+                "year": "2023",
+                "mtype": MediaType.TV,
+                "seasons": 3,
+            }
+        ],
+        "season": None,
+    }
+    dispatched = plugin._dispatch_message(_message("1", msg_id="expired"))
+    assert "没有待选择的搜索结果" in dispatched["reply"]
+
+
+def test_single_result_adds_movie_without_season(monkeypatch) -> None:
+    """唯一电影结果直接订阅且不传季号。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    chain = SimpleNamespace(
+        search_medias=lambda meta, media_source: [
+            _candidate("沙丘", media_id="202", mtype=MediaType.MOVIE, seasons=0)
+        ]
+    )
+    subscriber = _SubscriberStub()
+    monkeypatch.setattr(plugin_module, "MetaInfo", _MetaStub)
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: chain)
+    monkeypatch.setattr(plugin_module, "SubscribeChain", lambda: subscriber)
+
+    plugin = _make_plugin()
+    dispatched = plugin._dispatch_message(_message("搜 沙丘"))
+    result = dispatched["job"]()
+    assert "已添加订阅：沙丘 (2023)" in result
+    call = subscriber.calls[0]
+    assert "season" not in call
+    assert call["mtype"] == MediaType.MOVIE
+
+
+def test_existing_subscription_message_is_reported(monkeypatch) -> None:
+    """宿主返回订阅已存在时用明确文案回应。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    chain = SimpleNamespace(
+        search_medias=lambda meta, media_source: [
+            _candidate("沙丘", media_id="202", mtype=MediaType.MOVIE, seasons=0)
+        ]
+    )
+    subscriber = _SubscriberStub(result=(1, "订阅已存在"))
+    monkeypatch.setattr(plugin_module, "MetaInfo", _MetaStub)
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: chain)
+    monkeypatch.setattr(plugin_module, "SubscribeChain", lambda: subscriber)
+
+    plugin = _make_plugin()
+    result = plugin._dispatch_message(_message("搜 沙丘"))["job"]()
+    assert result.startswith("订阅已存在：")
+
+
+def test_result_command_returns_recent_result() -> None:
+    """「结果」指令返回最近一次异步处理结果。"""
+    plugin = _make_plugin()
+    plugin._remember_result("openid-1", "已添加订阅：三体")
+    dispatched = plugin._dispatch_message(_message("结果", msg_id="r1"))
+    assert dispatched["reply"] == "已添加订阅：三体"
+
+
+def test_result_command_reports_running_job() -> None:
+    """后台任务尚未完成时发送「结果」提示继续等待。"""
+    plugin = _make_plugin()
+    plugin._mark_job_started("openid-1")
+    dispatched = plugin._dispatch_message(_message("结果", msg_id="r1"))
+    assert "还在处理中" in dispatched["reply"]
+
+
+def test_classic_search_fallback_uses_douban(monkeypatch) -> None:
+    """TMDB 无结果时回退豆瓣来源。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    calls: List[Any] = []
+
+    def search_medias(meta, media_source):
+        calls.append(media_source)
+        if media_source == MediaSource.TMDB:
+            return []
+        return [_candidate("三体", media_id="douban-1", source=MediaSource.Douban)]
+
+    chain = SimpleNamespace(search_medias=search_medias)
+    monkeypatch.setattr(plugin_module, "MetaInfo", _MetaStub)
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: chain)
+
+    plugin = _make_plugin()
+    candidates = plugin._search_candidates("三体")
+    assert [source for source in calls] == [MediaSource.TMDB, MediaSource.Douban]
+    assert candidates[0]["media_source"] == MediaSource.Douban
+
+
+def test_emby_notification_poll_reports_new_users_once(monkeypatch) -> None:
+    """轮询 Wizarr 用户列表，首次只建立基线，之后新用户通知一次。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    responses: List[Dict[str, Any]] = [
+        {"users": [
+            {"id": 1, "username": "old", "server": "Emby", "server_type": "emby",
+             "email": "", "expires": None, "created_at": ""},
+        ]},
+        {"users": [
+            {"id": 1, "username": "old", "server": "Emby", "server_type": "emby",
+             "email": "", "expires": None, "created_at": ""},
+            {"id": 2, "username": "newbie", "server": "Emby", "server_type": "emby",
+             "email": "new@example.com", "expires": None,
+             "created_at": "2026-12-29T06:00:00+00:00"},
+        ]},
+        {"users": [
+            {"id": 1, "username": "old", "server": "Emby", "server_type": "emby",
+             "email": "", "expires": None, "created_at": ""},
+            {"id": 2, "username": "newbie", "server": "Emby", "server_type": "emby",
+             "email": "new@example.com", "expires": None,
+             "created_at": "2026-12-29T06:00:00+00:00"},
+        ]},
+    ]
+
+    class _UsersHttpStub:
+        """返回预置的 Wizarr 用户列表。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            if url == "http://wizarr:5690/api/invitations":
+                return _FakeResponse({"invitations": []})
+            assert url == "http://wizarr:5690/api/users"
+            return _FakeResponse(responses.pop(0))
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _UsersHttpStub)
+    plugin = _make_plugin(
+        appid="wx-app",
+        appsecret="wx-secret",
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_notify=True,
+        emby_notify_openid="admin-openid",
+    )
+    store: Dict[str, Any] = {}
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(
+        plugin, "save_data", lambda key, value: store.__setitem__(key, value)
+    )
+    post_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        plugin, "post_message", lambda **kwargs: post_calls.append(kwargs)
+    )
+    send_calls: List[tuple] = []
+    monkeypatch.setattr(
+        plugin,
+        "_send_custom_message",
+        lambda target, text: send_calls.append((target, text)) or True,
+    )
+
+    plugin.poll_emby_registrations()
+    assert post_calls == []
+    assert send_calls == []
+    assert store["emby_seen_users"]["ids"] == ["1"]
+
+    plugin.poll_emby_registrations()
+    assert len(post_calls) == 1
+    assert post_calls[0]["mtype"].value == "插件"
+    assert post_calls[0]["title"] == "Emby 新用户注册通知"
+    assert "newbie" in post_calls[0]["text"]
+    assert "new@example.com" in post_calls[0]["text"]
+    assert len(send_calls) == 1
+    assert send_calls[0][0] == "admin-openid"
+    assert "newbie" in send_calls[0][1]
+    assert store["emby_seen_users"]["ids"] == ["1", "2"]
+    assert plugin._get_last_result("admin-openid") is not None
+
+    # 同一批用户不会重复通知
+    plugin.poll_emby_registrations()
+    assert len(post_calls) == 1
+    assert len(send_calls) == 1
+
+
+def test_get_service_registers_notification_poll() -> None:
+    """启用 Wizarr 注册通知时注册周期轮询服务。"""
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_notify=True,
+    )
+    services = plugin.get_service()
+    assert len(services) == 1
+    service = services[0]
+    assert service["id"] == "WechatSubscribe.EmbyRegisterNotify"
+    assert service["func"] == plugin.poll_emby_registrations
+    assert service["trigger"].interval.total_seconds() == 60
+
+    plugin._emby_notify = False
+    assert len(plugin.get_service()) == 1
+    plugin._emby_auto_authorize = False
+    assert plugin.get_service() == []
+    plugin._emby_auto_authorize = True
+    plugin._wizarr_api_key = ""
+    assert plugin.get_service() == []
+
+
+def test_notify_test_button_and_api(monkeypatch) -> None:
+    """插件详情页和配置页提供测试通知按钮，接口可向管理员发送测试通知。"""
+    plugin = _make_plugin(
+        appid="wx-app",
+        appsecret="wx-secret",
+        emby_notify_openid="admin-openid",
+    )
+    def _collect_buttons(nodes: List[Any]) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if node.get("component") == "VBtn":
+                found.append(node)
+            content = node.get("content")
+            if isinstance(content, list):
+                found.extend(_collect_buttons(content))
+        return found
+
+    page_buttons = _collect_buttons(plugin.get_page() or [])
+    form_buttons = _collect_buttons(plugin.get_form()[0] or [])
+    for buttons in (page_buttons, form_buttons):
+        assert any(
+            btn.get("events", {}).get("click", {}).get("api")
+            == "plugin/WechatSubscribe/notify/test"
+            for btn in buttons
+        )
+    apis = plugin.get_api()
+    api = next(item for item in apis if item["path"] == "/notify/test")
+    assert api["methods"] == ["POST"]
+    assert api["auth"] == "bear"
+
+    post_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        plugin, "post_message", lambda **kwargs: post_calls.append(kwargs)
+    )
+    send_calls: List[tuple] = []
+    monkeypatch.setattr(
+        plugin,
+        "_send_custom_message",
+        lambda target, text: send_calls.append((target, text)) or True,
+    )
+    result = plugin.api_notify_test()
+    assert result["success"] is True
+    assert "公众号客服消息已发送" in result["message"]
+    assert post_calls[0]["title"] == "公众号订阅测试通知"
+    assert send_calls[0][0] == "admin-openid"
+    assert "测试通知" in send_calls[0][1]
+
+
+def test_notify_test_reports_missing_openid(monkeypatch) -> None:
+    """未配置通知 OpenID 时返回明确失败原因。"""
+    plugin = _make_plugin(appid="wx-app", appsecret="wx-secret")
+    monkeypatch.setattr(plugin, "post_message", lambda **kwargs: None)
+    result = plugin.api_notify_test()
+    assert result["success"] is False
+    assert "未配置" in result["message"]
+
+
+def test_get_api_exposes_anonymous_callback() -> None:
+    """回调路由允许匿名访问并在端点内验签。"""
+    plugin = _make_plugin()
+    apis = plugin.get_api()
+    callback = next(item for item in apis if item["path"] == "/callback")
+    assert callback["allow_anonymous"] is True
+    assert set(callback["methods"]) == {"GET", "POST"}
+
+
+class _FakeRequest:
+    """模拟 FastAPI Request 的最小字段。"""
+
+    def __init__(self, method: str, query: Dict[str, str], body: bytes = b"") -> None:
+        self.method = method
+        self.query_params = query
+        self._body = body
+
+    async def body(self) -> bytes:
+        return self._body
+
+
+def _signed_query(token: str, **extra: str) -> Dict[str, str]:
+    """生成带微信签名的查询参数。"""
+    timestamp, nonce = "1700000000", "n1"
+    signature = hashlib.sha1(
+        "".join(sorted([token, timestamp, nonce])).encode("utf-8")
+    ).hexdigest()
+    return {"signature": signature, "timestamp": timestamp, "nonce": nonce, **extra}
+
+
+def test_callback_get_verifies_signature_and_returns_echostr() -> None:
+    """GET 请求验签通过后原样返回 echostr。"""
+    plugin = _make_plugin()
+    request = _FakeRequest("GET", _signed_query("test-token", echostr="hello"))
+    response = asyncio.run(plugin.api_callback(request))
+    assert response.status_code == 200
+    assert response.body == b"hello"
+
+    bad = _FakeRequest("GET", {"signature": "bad", "timestamp": "1", "nonce": "2", "echostr": "x"})
+    response = asyncio.run(plugin.api_callback(bad))
+    assert response.status_code == 403
+
+
+def test_callback_post_replies_xml_for_id_command() -> None:
+    """POST 文本消息使用 /id 可得到被动回复 XML。"""
+    plugin = _make_plugin()
+    body = (
+        "<xml>"
+        "<ToUserName><![CDATA[gh_official]]></ToUserName>"
+        "<FromUserName><![CDATA[openid-1]]></FromUserName>"
+        "<CreateTime>1700000000</CreateTime>"
+        "<MsgType><![CDATA[text]]></MsgType>"
+        "<Content><![CDATA[/id]]></Content>"
+        "<MsgId>42</MsgId>"
+        "</xml>"
+    ).encode("utf-8")
+    request = _FakeRequest("POST", _signed_query("test-token"), body)
+    response = asyncio.run(plugin.api_callback(request))
+    assert response.status_code == 200
+    text = response.body.decode("utf-8")
+    assert "<ToUserName><![CDATA[openid-1]]></ToUserName>" in text
+    assert "你的 OpenID：openid-1" in text
+
+
+class _FakeResponse:
+    """最小 HTTP 响应替身。"""
+
+    def __init__(self, payload: Dict[str, Any], status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def json(self) -> Dict[str, Any]:
+        return self._payload
+
+
+class _FakeRequestUtils:
+    """模拟宿主 RequestUtils 的 token 与客服消息调用。"""
+
+    token_requests: List[str] = []
+    sends: List[Dict[str, Any]] = []
+
+    def __init__(self, **_: Any) -> None:
+        pass
+
+    def get_res(self, url: str) -> _FakeResponse:
+        type(self).token_requests.append(url)
+        return _FakeResponse({"access_token": "wx-token", "expires_in": 7200})
+
+    def post_res(self, url: str, **kwargs: Any) -> _FakeResponse:
+        type(self).sends.append({"url": url, **kwargs})
+        return _FakeResponse({"errcode": 0, "errmsg": "ok"})
+
+
+def test_custom_message_push_uses_cached_token(monkeypatch) -> None:
+    """配置 AppID/AppSecret 后通过客服消息接口推送结果。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    _FakeRequestUtils.token_requests = []
+    _FakeRequestUtils.sends = []
+    monkeypatch.setattr(plugin_module, "RequestUtils", _FakeRequestUtils)
+    plugin = _make_plugin(appid="wx-app", appsecret="wx-secret")
+
+    assert plugin._send_custom_message("openid-1", "已添加订阅：三体") is True
+    assert plugin._send_custom_message("openid-1", "重复使用缓存 token") is True
+    assert len(_FakeRequestUtils.token_requests) == 1
+    token_query = parse_qs(urlparse(_FakeRequestUtils.token_requests[0]).query)
+    assert token_query["appid"] == ["wx-app"]
+    assert token_query["secret"] == ["wx-secret"]
+    assert len(_FakeRequestUtils.sends) == 2
+    send = _FakeRequestUtils.sends[0]
+    assert send["json"]["touser"] == "openid-1"
+    assert send["json"]["msgtype"] == "text"
+    assert send["json"]["text"]["content"] == "已添加订阅：三体"
+
+
+def test_init_plugin_parses_config_and_limits() -> None:
+    """配置解析支持多种分隔符，并初始化 Wizarr 相关配置。"""
+    plugin = object.__new__(WechatSubscribe)
+    plugin.init_plugin({
+        "enabled": False,
+        "token": "  tok  ",
+        "openids": "id-1, id-2\nid-3；id-4",
+        "max_results": "99",
+        "wizarr_url": " http://wizarr:5690/ ",
+        "wizarr_api_key": " wiz-key ",
+        "wizarr_public_url": " https://join.example.com/ ",
+        "wizarr_server_ids": "2, 3;x",
+        "wizarr_expires_days": "30",
+        "wizarr_duration": "30",
+        "emby_register_code": " CODE123 ",
+        "emby_notify": False,
+        "emby_notify_openid": " admin-openid ",
+        "emby_auto_authorize": False,
+        "welcome_reply": " 欢迎关注 ",
+    })
+    try:
+        assert plugin._token == "tok"
+        assert plugin._openids == {"id-1", "id-2", "id-3", "id-4"}
+        assert plugin._max_results == 10
+        assert plugin._wizarr_url == "http://wizarr:5690"
+        assert plugin._wizarr_api_key == "wiz-key"
+        assert plugin._wizarr_public_url == "https://join.example.com"
+        assert plugin._wizarr_server_ids == (2, 3)
+        assert plugin._wizarr_expires_days == 30
+        assert plugin._wizarr_duration == "30"
+        assert plugin._emby_register_code == "CODE123"
+        assert plugin._emby_notify is False
+        assert plugin._emby_notify_openid == "admin-openid"
+        assert plugin._emby_auto_authorize is False
+        assert plugin._welcome_reply == "欢迎关注"
+        assert plugin.get_state() is False
+    finally:
+        plugin.stop_service()
+
+
+def test_wechat_api_uses_configured_proxy(monkeypatch) -> None:
+    """获取 access_token 和发送客服消息时使用配置的代理地址。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    seen: List[Dict[str, Any]] = []
+
+    class _ProxyHttp:
+        """记录 RequestUtils 初始化参数并返回成功响应。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(kwargs)
+
+        def get_res(self, url: str) -> _FakeResponse:
+            return _FakeResponse({"access_token": "token-1", "expires_in": 7200})
+
+        def post_res(self, url: str, **kwargs: Any) -> _FakeResponse:
+            return _FakeResponse({"errcode": 0})
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _ProxyHttp)
+    plugin = _make_plugin(
+        appid="wx-app",
+        appsecret="wx-secret",
+        wechat_proxy="1.2.3.4:7890",
+    )
+    plugin._get_access_token()
+    assert plugin._send_custom_message("openid-1", "hi") is True
+    expected = {"http": "http://1.2.3.4:7890", "https": "http://1.2.3.4:7890"}
+    assert seen[0]["proxies"] == expected
+    assert seen[1]["proxies"] == expected
+
+
+def test_unlisted_openid_can_request_emby_registration_with_code() -> None:
+    """不在订阅白名单的粉丝也能凭认证码申请 Emby 注册链接。"""
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_register_code="REGCODE",
+    )
+    prompt = plugin._dispatch_message(
+        _message("/emby注册", openid="stranger", msg_id="e1")
+    )
+    assert "认证码" in prompt["reply"]
+    assert "job" not in prompt
+    verified = plugin._dispatch_message(
+        _message("REGCODE", openid="stranger", msg_id="e2")
+    )
+    assert "job" in verified
+    assert plugin._is_allowed("stranger") is False
+
+
+def test_emby_command_without_wizarr_returns_hint() -> None:
+    """/emby 未配置 Wizarr 时提示管理员配置。"""
+    plugin = _make_plugin()
+    dispatched = plugin._dispatch_message(_message("/emby"))
+    assert "尚未配置" in dispatched["reply"]
+    assert "job" not in dispatched
+
+
+def test_emby_command_requires_code_before_creating_invite(monkeypatch) -> None:
+    """发送 /emby 后必须先通过认证码，认证通过才返回后台任务。"""
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_register_code="REGCODE",
+    )
+    prompt = plugin._dispatch_message(_message("/emby", msg_id="e1"))
+    assert "认证码" in prompt["reply"]
+    assert "job" not in prompt
+
+    wrong = plugin._dispatch_message(_message("WRONG", msg_id="e2"))
+    assert "认证码错误" in wrong["reply"]
+    assert "job" not in wrong
+
+    ok = plugin._dispatch_message(_message("REGCODE", msg_id="e3"))
+    assert "job" in ok
+
+    # 也支持直接带认证码发送，且认证通过后清除等待状态
+    plugin._start_emby_auth("openid-1")
+    direct = plugin._dispatch_message(_message("/emby REGCODE", msg_id="e4"))
+    assert "job" in direct
+    assert plugin._has_pending_emby_auth("openid-1") is False
+
+
+def test_emby_command_requires_configured_auth_code() -> None:
+    """未配置认证码时禁用 Emby 注册，避免任意白名单用户领取链接。"""
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_register_code="",
+    )
+    prompted = plugin._dispatch_message(_message("/emby"))
+    assert "尚未配置认证码" in prompted["reply"]
+    assert "job" not in prompted
+    direct = plugin._dispatch_message(_message("/emby anything", msg_id="2"))
+    assert "尚未配置认证码" in direct["reply"]
+
+
+def test_emby_auth_code_attempts_are_rate_limited() -> None:
+    """连续输错认证码达到上限后锁定，避免暴力猜测。"""
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_register_code="REGCODE",
+    )
+    plugin._start_emby_auth("openid-1")
+    for attempt in range(5):
+        result = plugin._dispatch_message(_message("WRONG", msg_id=f"w{attempt}"))
+        assert "认证码错误" in result["reply"] or "上限" in result["reply"]
+    locked = plugin._dispatch_message(_message("REGCODE", msg_id="locked"))
+    assert "过多" in locked["reply"]
+    assert "job" not in locked
+
+
+def test_emby_command_accepts_slash_combined_forms(monkeypatch) -> None:
+    """/emby注册、/注册 等带斜杠写法与组合写法都能进入认证流程。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    class _NoNetworkHttp:
+        """本用例不应访问 Wizarr。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            raise AssertionError(url)
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _NoNetworkHttp)
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_register_code="REGCODE",
+    )
+
+    for index, command in enumerate(("/emby注册", "/注册", "/emby 注册")):
+        result = plugin._dispatch_message(_message(command, msg_id=f"c{index}"))
+        assert "认证码" in result["reply"], (command, result)
+        assert "job" not in result
+        plugin._emby_auth_pending.clear()
+
+    direct = plugin._dispatch_message(_message("/emby注册 REGCODE", msg_id="c-direct"))
+    assert "job" in direct
+
+
+def test_subscribe_event_welcome_reply_is_configurable() -> None:
+    """关注事件默认不自动回复，配置欢迎语后按配置文本回复。"""
+    event = {
+        "ToUserName": "gh_official",
+        "FromUserName": "openid-1",
+        "CreateTime": "1700000000",
+        "MsgType": "event",
+        "Event": "subscribe",
+    }
+    default_plugin = _make_plugin()
+    assert default_plugin._dispatch_message(dict(event)) == {"silent": True}
+
+    custom_plugin = _make_plugin(welcome_reply="欢迎来到我的 Emby")
+    result = custom_plugin._dispatch_message(dict(event, CreateTime="1700000001"))
+    assert result == {"reply": "欢迎来到我的 Emby"}
+
+
+def test_emby_command_creates_single_use_wizarr_invite(monkeypatch) -> None:
+    """配置 Wizarr 后自动选择 Emby 服务器并创建单人邀请链接。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    captured: List[Any] = []
+
+    class _WizarrHttpStub:
+        """模拟 Wizarr REST API。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def get_res(self, url: str) -> _FakeResponse:
+            captured.append(("GET", url, self.kwargs))
+            return _FakeResponse({
+                "servers": [
+                    {"id": 3, "name": "Emby", "server_type": "emby", "verified": True},
+                ]
+            })
+
+        def post_res(self, url: str, **kwargs: Any) -> _FakeResponse:
+            captured.append(("POST", url, self.kwargs, kwargs))
+            return _FakeResponse(
+                {
+                    "message": "Invitation created successfully",
+                    "invitation": {
+                        "id": 1,
+                        "code": "ABC123",
+                        "url": "/j/ABC123",
+                        "expires": "2027-01-05T00:00:00+00:00",
+                    },
+                },
+                status_code=201,
+            )
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _WizarrHttpStub)
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        wizarr_public_url="https://join.example.com",
+    )
+    store: Dict[str, Any] = {}
+    plugin.get_data = lambda key: store.get(key)
+    plugin.save_data = lambda key, value: store.__setitem__(key, value)
+    dispatched = plugin._dispatch_message(_message("/emby REGCODE"))
+    assert "job" in dispatched
+    result = dispatched["job"]()
+
+    assert "限 1 人使用" in result
+    assert "https://join.example.com/j/ABC123" in result
+    assert "7 天内有效" in result
+    assert "账号长期有效" in result
+    assert captured[0][0] == "GET"
+    assert captured[0][1] == "http://wizarr:5690/api/servers"
+    assert captured[0][2]["headers"]["X-API-Key"] == "wiz-key"
+    assert captured[1][0] == "POST"
+    assert captured[1][1] == "http://wizarr:5690/api/invitations"
+    assert captured[1][2]["headers"]["Content-Type"] == "application/json"
+    payload = captured[1][3]["json"]
+    assert payload["server_ids"] == [3]
+    assert payload["expires_in_days"] == 7
+    assert payload["duration"] == "unlimited"
+    assert payload["unlimited"] is False
+    assert payload["label"] == "公众号 openid-1"
+    assert store["emby_invitation_codes"]["ABC123"]["openid"] == "openid-1"
+
+
+def test_emby_command_uses_configured_server_ids(monkeypatch) -> None:
+    """配置了 Wizarr 服务器 ID 时无需请求服务器列表。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    methods: List[str] = []
+
+    class _WizarrHttpStub:
+        """只响应创建邀请请求。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            methods.append("GET")
+            return _FakeResponse({"error": "unexpected"}, status_code=500)
+
+        def post_res(self, url: str, **kwargs: Any) -> _FakeResponse:
+            methods.append("POST")
+            return _FakeResponse(
+                {"invitation": {"id": 2, "code": "XYZ789", "url": "/j/XYZ789"}},
+                status_code=201,
+            )
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _WizarrHttpStub)
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        wizarr_server_ids=(9,),
+        wizarr_expires_days=30,
+        wizarr_duration="30",
+    )
+    result = plugin._register_emby("openid-1")
+    assert methods == ["POST"]
+    assert "http://wizarr:5690/j/XYZ789" in result
+    assert "30 天内有效" in result
+    assert "账号有效期 30 天" in result
+
+
+def test_emby_command_reports_wizarr_errors(monkeypatch) -> None:
+    """Wizarr 鉴权失败或无 Emby 服务器时返回可读错误，不泄露 API Key。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    class _AuthFailedHttp:
+        """模拟 API Key 无效。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            return _FakeResponse({"error": "Unauthorized"}, status_code=401)
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _AuthFailedHttp)
+    plugin = _make_plugin(
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="secret-wiz-key",
+    )
+    result = plugin._register_emby("openid-1")
+    assert result.startswith("获取 Emby 注册链接失败")
+    assert "API Key 无效" in result
+    assert "secret-wiz-key" not in result
+
+    class _NoEmbyHttp:
+        """模拟 Wizarr 只有非 Emby 服务器。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            return _FakeResponse({
+                "servers": [
+                    {"id": 1, "name": "Jellyfin", "server_type": "jellyfin", "verified": True},
+                ]
+            })
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _NoEmbyHttp)
+    result = plugin._register_emby("openid-1")
+    assert "没有可用的 Emby 服务器" in result
+
+
+def test_emby_registration_links_openid_and_enables_subscription(monkeypatch) -> None:
+    """已使用的公众号邀请会关联 OpenID 与 Emby 用户，删除用户后收回权限。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    user_batches = [
+        [
+            {"id": 5, "username": "alice", "server": "Emby",
+             "server_type": "emby", "email": "alice@example.com",
+             "expires": None, "created_at": ""},
+        ],
+        [],
+    ]
+    invitations = [
+        {
+            "id": 1,
+            "label": "公众号 openid-new",
+            "status": "used",
+            "used_by": "alice",
+            "server_names": ["Emby"],
+        }
+    ]
+
+    class _WizarrLinkHttp:
+        """模拟 Wizarr 用户列表与邀请列表。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            if url.endswith("/api/invitations"):
+                return _FakeResponse({"invitations": invitations})
+            if url.endswith("/api/users"):
+                return _FakeResponse({"users": user_batches.pop(0)})
+            raise AssertionError(url)
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _WizarrLinkHttp)
+    plugin = _make_plugin(
+        openids=("admin-openid",),
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_notify=False,
+        emby_auto_authorize=True,
+    )
+    store: Dict[str, Any] = {}
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(
+        plugin, "save_data", lambda key, value: store.__setitem__(key, value)
+    )
+
+    assert plugin._is_allowed("openid-new") is False
+    plugin.poll_emby_registrations()
+    identities = store["emby_identities"]
+    assert identities["openid-new"]["username"] == "alice"
+    assert identities["openid-new"]["wizarr_user_id"] == "5"
+    assert identities["openid-new"]["server"] == "Emby"
+    assert plugin._is_allowed("openid-new") is True
+
+    # Wizarr 中删除该用户后，下次轮询自动收回订阅权限
+    plugin.poll_emby_registrations()
+    assert "openid-new" not in store.get("emby_identities", {})
+    assert plugin._is_allowed("openid-new") is False
+
+
+def test_emby_code_mapping_links_without_label(monkeypatch) -> None:
+    """Wizarr 未保存 label 时，通过本地邀请码映射仍能关联 OpenID。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    users = [
+        {"id": 5, "username": "alice", "server": "Emby",
+         "server_type": "emby", "email": "", "expires": None,
+         "created_at": ""},
+    ]
+    invitations = [
+        {
+            "id": 1,
+            "url": "/j/ABC123",
+            "label": None,
+            "status": "used",
+            "used_by": "alice",
+            "server_names": ["Emby"],
+        }
+    ]
+
+    class _WizarrCodeHttp:
+        """模拟 Wizarr 用户与邀请列表接口。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            if url.endswith("/api/invitations"):
+                return _FakeResponse({"invitations": invitations})
+            if url.endswith("/api/users"):
+                return _FakeResponse({"users": users})
+            raise AssertionError(url)
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _WizarrCodeHttp)
+    plugin = _make_plugin(
+        openids=("admin-openid",),
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_notify=False,
+        emby_auto_authorize=True,
+    )
+    store: Dict[str, Any] = {
+        "emby_invitation_codes": {
+            "ABC123": {"openid": "openid-new", "created_at": int(time.time())}
+        }
+    }
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(
+        plugin, "save_data", lambda key, value: store.__setitem__(key, value)
+    )
+
+    assert plugin._is_allowed("openid-new") is False
+    plugin.poll_emby_registrations()
+    assert store["emby_identities"]["openid-new"]["username"] == "alice"
+    assert "ABC123" not in store["emby_invitation_codes"]
+    assert plugin._is_allowed("openid-new") is True
+
+
+def test_emby_used_by_user_object_matches_by_id(monkeypatch) -> None:
+    """Wizarr 返回 used_by="<User 16>" 时按用户 ID 匹配并保留关联。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    users = [
+        {"id": 16, "username": "test", "server": "aBER Emby",
+         "server_type": "emby", "email": "", "expires": None,
+         "created_at": ""},
+    ]
+    invitations = [
+        {
+            "id": 3,
+            "code": "KAS8DD1A0B",
+            "label": None,
+            "status": "used",
+            "used_by": "<User 16>",
+            "server_names": ["aBER Emby"],
+        }
+    ]
+
+    class _WizarrReprHttp:
+        """模拟新版 Wizarr 返回对象字符串的邀请列表。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_res(self, url: str) -> _FakeResponse:
+            if url.endswith("/api/invitations"):
+                return _FakeResponse({"invitations": invitations})
+            if url.endswith("/api/users"):
+                return _FakeResponse({"users": users})
+            raise AssertionError(url)
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _WizarrReprHttp)
+    plugin = _make_plugin(
+        openids=("admin-openid",),
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+        emby_notify=False,
+        emby_auto_authorize=True,
+    )
+    store: Dict[str, Any] = {
+        "emby_invitation_codes": {
+            "KAS8DD1A0B": {"openid": "openid-new", "created_at": int(time.time())}
+        }
+    }
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(
+        plugin, "save_data", lambda key, value: store.__setitem__(key, value)
+    )
+
+    plugin.poll_emby_registrations()
+    entry = store["emby_identities"]["openid-new"]
+    assert entry["username"] == "test"
+    assert entry["wizarr_user_id"] == "16"
+    assert plugin._is_allowed("openid-new") is True
+
+    # 下一次轮询不应再误判用户消失并收回权限
+    plugin.poll_emby_registrations()
+    assert store["emby_identities"]["openid-new"]["username"] == "test"
+    assert plugin._is_allowed("openid-new") is True
+
+
+def test_unlisted_user_triggers_link_sync_before_search(monkeypatch) -> None:
+    """已注册但尚未轮询同步的 OpenID 发送片名时会立即同步并继续搜索。"""
+    plugin = _make_plugin(
+        openids=("openid-1",),
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+    )
+
+    def fake_poll() -> None:
+        plugin._emby_linked_openids = {"stranger"}
+
+    monkeypatch.setattr(plugin, "poll_emby_registrations", fake_poll)
+    monkeypatch.setattr(
+        plugin,
+        "_search_and_subscribe",
+        lambda openid, title, season: f"search:{openid}:{title}:{season}",
+    )
+    dispatched = plugin._dispatch_message(
+        _message("搜 三体 第二季", openid="stranger", msg_id="u1")
+    )
+    assert "job" in dispatched
+    assert dispatched["job"]() == "search:stranger:三体:2"
+
+
+def test_unlisted_user_still_denied_without_emby_link(monkeypatch) -> None:
+    """未关联有效 Emby 账号的非白名单用户同步后仍无结果，静默忽略。"""
+    plugin = _make_plugin(
+        openids=("openid-1",),
+        wizarr_url="http://wizarr:5690",
+        wizarr_api_key="wiz-key",
+    )
+    monkeypatch.setattr(plugin, "poll_emby_registrations", lambda: None)
+    dispatched = plugin._dispatch_message(
+        _message("搜 三体", openid="stranger", msg_id="u2")
+    )
+    assert "job" in dispatched
+    assert dispatched["job"]() == ""
+
+
+class _PortalRequest:
+    """模拟门户接口的 FastAPI Request。"""
+
+    def __init__(
+        self,
+        method: str = "GET",
+        *,
+        body: Any = None,
+        headers: Dict[str, str] | None = None,
+        query: Dict[str, str] | None = None,
+        client_host: str = "127.0.0.1",
+    ) -> None:
+        self.method = method
+        self._json = body if body is not None else {}
+        self.headers = headers or {}
+        self.query_params = query or {}
+        self.client = SimpleNamespace(host=client_host)
+
+    async def json(self) -> Any:
+        return self._json
+
+
+def _portal_plugin(monkeypatch, *, identities: Dict[str, Any] | None = None) -> tuple[WechatSubscribe, Dict[str, Any]]:
+    """构造带门户关联数据的插件替身。"""
+    plugin = _make_plugin(openids=("openid-1",), emby_notify=False)
+    store: Dict[str, Any] = {
+        "emby_identities": identities
+        if identities is not None
+        else {
+            "openid-1": {
+                "openid": "openid-1",
+                "username": "alice",
+                "server": "Emby",
+                "wizarr_user_id": "1",
+            }
+        }
+    }
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(
+        plugin, "save_data", lambda key, value: store.__setitem__(key, value)
+    )
+    return plugin, store
+
+
+def _portal_token(plugin: WechatSubscribe, openid: str = "openid-1") -> str:
+    """通过绑定码流程生成门户会话 Token。"""
+    code = plugin._issue_portal_bind_code(openid)
+    response = asyncio.run(
+        plugin.api_portal_login(_PortalRequest("POST", body={"code": code}))
+    )
+    payload = json.loads(response.body)
+    assert payload["success"] is True
+    return payload["data"]["token"]
+
+
+def test_portal_bind_command_generates_six_digit_code(monkeypatch) -> None:
+    """已关联 Emby 的用户发送 /绑定 获得 6 位一次性绑定码。"""
+    plugin, _store = _portal_plugin(monkeypatch)
+    dispatched = plugin._dispatch_message(_message("/绑定", msg_id="bind-1"))
+    reply = dispatched["reply"]
+    assert "Emby 门户登录绑定码" in reply
+    match = re.search(r"\d{6}", reply)
+    assert match is not None
+    assert "5 分钟内有效" in reply
+
+    stranger = plugin._dispatch_message(
+        _message("/绑定", openid="stranger", msg_id="bind-2")
+    )
+    assert stranger == {"silent": True}
+
+
+def test_portal_bind_command_allows_whitelist_without_emby_identity(monkeypatch) -> None:
+    """白名单账号即使未关联 Emby 也可以生成门户绑定码并登录。"""
+    plugin, _store = _portal_plugin(monkeypatch, identities={})
+    dispatched = plugin._dispatch_message(_message("/绑定", msg_id="bind-3"))
+    reply = dispatched["reply"]
+    assert "Emby 门户登录绑定码" in reply
+    match = re.search(r"\d{6}", reply)
+    assert match is not None
+    code = match.group(0)
+    response = asyncio.run(
+        plugin.api_portal_login(_PortalRequest("POST", body={"code": code}))
+    )
+    assert response.status_code == 200
+    payload = json.loads(response.body)
+    assert payload["data"]["user"] == {"username": "已授权用户", "server": ""}
+    token = payload["data"]["token"]
+    me = asyncio.run(
+        plugin.api_portal_me(
+            _PortalRequest("GET", headers={"authorization": f"Bearer {token}"})
+        )
+    )
+    assert me.status_code == 200
+    assert json.loads(me.body)["data"]["username"] == "已授权用户"
+
+
+def test_portal_login_session_and_logout(monkeypatch) -> None:
+    """绑定码只能消费一次，登录后可访问 me 并退出。"""
+    plugin, _store = _portal_plugin(monkeypatch)
+    code = plugin._issue_portal_bind_code("openid-1")
+    response = asyncio.run(
+        plugin.api_portal_login(_PortalRequest("POST", body={"code": code}))
+    )
+    assert response.status_code == 200
+    payload = json.loads(response.body)
+    assert payload["data"]["user"] == {"username": "alice", "server": "Emby"}
+    token = payload["data"]["token"]
+    headers = {"authorization": f"Bearer {token}"}
+
+    reused = asyncio.run(
+        plugin.api_portal_login(_PortalRequest("POST", body={"code": code}))
+    )
+    assert reused.status_code == 401
+
+    me = asyncio.run(
+        plugin.api_portal_me(_PortalRequest("GET", headers=headers))
+    )
+    assert me.status_code == 200
+    assert json.loads(me.body)["data"]["username"] == "alice"
+
+    logout = asyncio.run(
+        plugin.api_portal_logout(_PortalRequest("POST", headers=headers))
+    )
+    assert logout.status_code == 200
+    after = asyncio.run(
+        plugin.api_portal_me(_PortalRequest("GET", headers=headers))
+    )
+    assert after.status_code == 401
+
+
+def test_portal_session_revoked_when_emby_identity_removed(monkeypatch) -> None:
+    """非白名单用户被收回 Emby 关联后，已有门户会话立即失效。"""
+    plugin, store = _portal_plugin(monkeypatch)
+    plugin._openids = set()
+    token = _portal_token(plugin)
+    store["emby_identities"] = {}
+    response = asyncio.run(
+        plugin.api_portal_me(
+            _PortalRequest("GET", headers={"authorization": f"Bearer {token}"})
+        )
+    )
+    assert response.status_code == 401
+
+
+def _mini_portal(monkeypatch):
+    """仅替换微信服务端；从插件路由进入实际绑定、登录和会话校验。"""
+    import app.plugins.wechatsubscribe as module
+
+    plugin, store = _portal_plugin(monkeypatch, identities={})
+    plugin._mini_appid = "wx-test"
+    plugin._mini_appsecret = "mini-secret"
+    plugin._appid = "official"
+    plugin._appsecret = "official-secret"
+    plugin._wechat_proxy = "http://proxy:7890"
+    responses = {
+        "first": "mini-a", "again": "mini-a", "other": "mini-b",
+        "invalid": None, "broken": "", "offline": "unavailable",
+    }
+    exchanges = []
+
+    class Wechat:
+        def __init__(self, **kwargs):
+            assert kwargs["verify"] and kwargs["proxies"]["https"] == "http://proxy:7890"
+
+        def get_res(self, url, *, params, allow_redirects):
+            assert url == "https://api.weixin.qq.com/sns/jscode2session"
+            assert not allow_redirects
+            assert params["appid"] == "wx-test" and params["secret"] == "mini-secret"
+            assert params["grant_type"] == "authorization_code"
+            exchanges.append(params["js_code"])
+            value = responses[params["js_code"]]
+            if value == "unavailable":
+                raise OSError("mini-secret")
+            result = {"openid": value, "session_key": "never-store-this"}
+            if value is None:
+                result = {"errcode": 40029, "errmsg": "mini-secret"}
+            return SimpleNamespace(status_code=200, json=lambda: result)
+
+    monkeypatch.setattr(module, "RequestUtils", Wechat)
+    routes = {route["path"]: route["endpoint"] for route in plugin.get_api()}
+
+    def call(path, body=None, token=""):
+        request = _PortalRequest("POST", body=body, headers={"Authorization": f"Bearer {token}"})
+        response = asyncio.run(routes["/portal/api/" + path](request))
+        assert b"mini-secret" not in response.body and b"never-store-this" not in response.body
+        return response.status_code, json.loads(response.body)
+
+    return plugin, store, exchanges, call
+
+
+def test_portal_wechat_first_bind_login_unlink(monkeypatch):
+    plugin, store, exchanges, call = _mini_portal(monkeypatch)
+    assert call("wechat/login", {"js_code": "first", "openid": "openid-1"})[0] == 403
+    code = plugin._issue_portal_bind_code("openid-1")
+    status, result = call("wechat/login", {"js_code": "first", "code": code})
+    assert status == 200 and result["data"]["user"]["wechat_linked"] is True
+    token = result["data"]["token"]
+    assert call("login", {"code": code})[0] == 401
+    assert call("logout", token=token)[0] == 200
+    assert call("me", token=token)[0] == 401
+    status, again = call("wechat/login", {"js_code": "again"})
+    assert status == 200 and again["data"]["token"] != token
+    token = again["data"]["token"]
+    assert call("me", token=token)[1]["data"]["wechat_linked"] is True
+    assert "never-store-this" not in str(store) and "mini-a" not in str(store)
+    assert exchanges == ["first", "first", "again"]
+    assert call("wechat/unlink")[0] == 401
+    assert call("wechat/unlink", token=token)[0] == 200
+    assert call("me", token=token)[0] == 401
+    assert call("wechat/login", {"js_code": "again"})[0] == 403
+    assert call("me", token=_portal_token(plugin))[0] == 200
+
+
+def test_portal_wechat_errors_preserve_code_and_fallback(monkeypatch):
+    plugin, _, exchanges, call = _mini_portal(monkeypatch)
+    code = plugin._issue_portal_bind_code("openid-1")
+    assert call("wechat/login", {"openid": "openid-1", "code": code})[0] == 400
+    for js_code in ("invalid", "broken", "offline"):
+        assert call("wechat/login", {"js_code": js_code, "code": code})[0] >= 400
+    plugin._mini_appsecret = ""
+    assert call("wechat/login", {"js_code": "first", "code": code})[0] == 503
+    assert exchanges == ["invalid", "broken", "offline"]
+    assert call("login", {"code": code})[0] == 200
+
+
+def test_portal_wechat_no_reassignment_or_stale_authorization(monkeypatch):
+    plugin, _, _, call = _mini_portal(monkeypatch)
+    plugin._openids.add("openid-2")
+    def link(user, js):
+        return call("wechat/login", {"js_code": js, "code": plugin._issue_portal_bind_code(user)})
+    status, result = link("openid-1", "first")
+    assert status == 200
+    assert link("openid-2", "again")[0] == 409
+    assert link("openid-1", "other")[0] == 409
+    assert call("wechat/login", {"js_code": "other"})[0] == 403
+    plugin._openids.remove("openid-1")
+    assert call("wechat/login", {"js_code": "again"})[0] == 403
+    assert call("me", token=result["data"]["token"])[0] == 401
+
+
+def test_portal_wechat_official_unlink_and_disabled_auto_auth(monkeypatch):
+    plugin, store, _, call = _mini_portal(monkeypatch)
+    store["emby_identities"] = {"openid-1": {"username": "alice"}}
+    plugin._openids.clear()
+    def bind():
+        code = plugin._issue_portal_bind_code("openid-1")
+        return call("wechat/login", {"js_code": "first", "code": code})[1]["data"]["token"]
+    token = bind()
+    assert plugin._dispatch_message(_message("/解绑小程序", openid="unknown")) == {"silent": True}
+    assert call("me", token=token)[0] == 200
+    plugin._dispatch_message(_message("/解绑小程序", msg_id="unlink"))
+    assert call("me", token=token)[0] == 401
+    assert call("wechat/login", {"js_code": "again"})[0] == 403
+    token = bind()
+    plugin._emby_auto_authorize = False
+    assert call("me", token=token)[0] == 401
+    assert call("wechat/login", {"js_code": "again"})[0] == 403
+
+
+def test_portal_subscriptions_maps_snapshot(monkeypatch) -> None:
+    """订阅列表接口返回快照字段并将海报转换为图片代理地址。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    token = _portal_token(plugin)
+    snapshot = SimpleNamespace(
+        model_dump=lambda: {
+            "id": 7,
+            "name": "三体",
+            "year": "2023",
+            "type": "电视剧",
+            "season": 1,
+            "poster": "https://image.tmdb.org/t/p/w500/a.jpg",
+            "backdrop": None,
+            "vote": 8.7,
+            "description": "科幻",
+            "state": "订阅中",
+            "last_update": "2026-12-30",
+            "date": "2026-12-29",
+            "total_episode": 30,
+            "lack_episode": 2,
+            "media_source": "themoviedb",
+            "media_id": "100",
+        }
+    )
+    result = SimpleNamespace(items=[snapshot], total=1)
+    monkeypatch.setattr(
+        plugin_module, "list_subscriptions", lambda **kwargs: result
+    )
+    response = asyncio.run(
+        plugin.api_portal_subscriptions(
+            _PortalRequest(
+                "GET", headers={"authorization": f"Bearer {token}"}
+            )
+        )
+    )
+    assert response.status_code == 200
+    data = json.loads(response.body)["data"]
+    assert data["total"] == 1
+    item = data["items"][0]
+    assert item["name"] == "三体"
+    assert item["type"] == "电视剧"
+    assert item["lack_episode"] == 2
+    assert item["poster"].startswith(
+        "/api/v1/plugin/WechatSubscribe/portal/image?u="
+    )
+
+
+def test_portal_media_search_and_subscribe(monkeypatch) -> None:
+    """门户搜索返回候选，订阅接口调用订阅链并区分新增与已存在。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    token = _portal_token(plugin)
+    headers = {"authorization": f"Bearer {token}"}
+
+    class _Chain:
+        def search_medias(self, meta: Any, media_source: Any) -> List[Any]:
+            return [
+                SimpleNamespace(
+                    title="三体",
+                    year="2023",
+                    type=MediaType.TV,
+                    media_source=MediaSource.TMDB,
+                    media_id="100",
+                    number_of_seasons=2,
+                    poster_path="https://image.tmdb.org/t/p/original/a.jpg",
+                    backdrop_path=None,
+                    overview="科幻剧集",
+                    vote_average=8.7,
+                )
+            ]
+
+    calls: List[Dict[str, Any]] = []
+
+    class _Subscriber:
+        def add(self, **kwargs: Any) -> tuple:
+            calls.append(kwargs)
+            return (1, "新增订阅成功")
+
+    monkeypatch.setattr(plugin_module, "MetaInfo", _MetaStub)
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: _Chain())
+    monkeypatch.setattr(plugin_module, "SubscribeChain", lambda: _Subscriber())
+
+    search = asyncio.run(
+        plugin.api_portal_media_search(
+            _PortalRequest("POST", body={"keyword": "三体"}, headers=headers)
+        )
+    )
+    assert search.status_code == 200
+    candidate = json.loads(search.body)["data"]["items"][0]
+    assert candidate["media_source"] == "themoviedb"
+    assert candidate["poster"].startswith(
+        "/api/v1/plugin/WechatSubscribe/portal/image?u="
+    )
+
+    subscribe = asyncio.run(
+        plugin.api_portal_media_subscribe(
+            _PortalRequest(
+                "POST",
+                body={
+                    "title": "三体",
+                    "year": "2023",
+                    "type": "电视剧",
+                    "media_source": "themoviedb",
+                    "media_id": "100",
+                    "season": 2,
+                },
+                headers=headers,
+            )
+        )
+    )
+    assert subscribe.status_code == 200
+    data = json.loads(subscribe.body)["data"]
+    assert data["added"] is True
+    assert calls[0]["season"] == 2
+    assert calls[0]["mtype"] == MediaType.TV
+
+
+def test_portal_emby_libraries_and_items(monkeypatch) -> None:
+    """门户媒体库接口读取 Emby 配置并转换媒体库和条目字段。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    token = _portal_token(plugin)
+    headers = {"authorization": f"Bearer {token}"}
+
+    class _Conf:
+        def __init__(self, name: str, type_name: str, enabled: bool = True) -> None:
+            self.name = name
+            self.type = type_name
+            self.enabled = enabled
+
+    class _Helper:
+        def get_configs(self) -> Dict[str, Any]:
+            return {"Emby": _Conf("Emby", "emby")}
+
+    class _Library:
+        def model_dump(self) -> Dict[str, Any]:
+            return {
+                "id": "lib-1",
+                "item_id": "lib-1",
+                "name": "电影",
+                "type": "电影",
+                "item_count": 12,
+                "image": "http://emby.local/lib.jpg",
+            }
+
+    class _BrowseItem:
+        def model_dump(self) -> Dict[str, Any]:
+            return {
+                "item_id": "item-1",
+                "title": "沙丘",
+                "year": 2024,
+                "media_type": "电影",
+                "item_type": "Movie",
+                "poster": "http://emby.local/poster.jpg",
+                "overview": "沙漠星球",
+            }
+
+    class _Page:
+        items = [_BrowseItem()]
+        total_count = 1
+        has_more = False
+        next_start_index = None
+
+    class _MediaServerChain:
+        def librarys(self, server: str, **kwargs: Any) -> List[Any]:
+            assert server == "Emby"
+            return [_Library()]
+
+        def browse_items(self, server: str, **kwargs: Any) -> Any:
+            assert server == "Emby"
+            assert kwargs["library_id"] == "lib-1"
+            return _Page()
+
+    monkeypatch.setattr(plugin_module, "MediaServerHelper", lambda: _Helper())
+    monkeypatch.setattr(
+        plugin_module, "MediaServerChain", lambda: _MediaServerChain()
+    )
+
+    libraries = asyncio.run(
+        plugin.api_portal_emby_libraries(
+            _PortalRequest("GET", headers=headers)
+        )
+    )
+    assert libraries.status_code == 200
+    server = json.loads(libraries.body)["data"]["servers"][0]
+    assert server["name"] == "Emby"
+    assert server["libraries"][0]["id"] == "lib-1"
+    assert server["libraries"][0]["image"].startswith(
+        "/api/v1/plugin/WechatSubscribe/portal/image?u="
+    )
+
+    items = asyncio.run(
+        plugin.api_portal_emby_items(
+            _PortalRequest(
+                "GET",
+                headers=headers,
+                query={"server": "Emby", "library_id": "lib-1"},
+            )
+        )
+    )
+    assert items.status_code == 200
+    data = json.loads(items.body)["data"]
+    assert data["items"][0]["title"] == "沙丘"
+    assert data["items"][0]["image"].startswith(
+        "/api/v1/plugin/WechatSubscribe/portal/image?u="
+    )
+
+
+def test_portal_image_proxy_verifies_signature(monkeypatch) -> None:
+    """图片代理只接受插件签名的地址，并返回上游图片内容。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    signed = plugin._portal_image_url("https://example.com/a.jpg")
+    assert signed is not None
+    parsed = urlparse(signed)
+    query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+
+    class _Response:
+        status_code = 200
+        headers = {"Content-Type": "image/jpeg"}
+        content = b"jpeg-bytes"
+
+    fetched: List[str] = []
+
+    class _Http:
+        def get_res(self, url: str) -> _Response:
+            fetched.append(url)
+            return _Response()
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _Http)
+
+    class _Request:
+        def __init__(self, params: Dict[str, str]) -> None:
+            self.query_params = params
+
+    response = plugin.api_portal_image(_Request(query))
+    assert response.status_code == 200
+    assert response.body == b"jpeg-bytes"
+    assert fetched == ["https://example.com/a.jpg"]
+
+    bad = plugin.api_portal_image(_Request({**query, "s": "bad"}))
+    assert bad.status_code == 403
