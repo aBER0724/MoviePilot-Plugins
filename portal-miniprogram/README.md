@@ -66,7 +66,7 @@ portal-miniprogram/
 
 ## 从源码构建
 
-需要：Rust 工具链 `1.98.0`（构建 nsh CLI 与 platform CLI）、`nightly` 工具链及 `wasm32-unknown-unknown` 目标（编译小程序 WASM）、`nsh` CLI **0.6.1**（不要用当前系统的其他版本，`platform 0.1.0` 对应 NSH 0.6.x）。
+需要：Rust 工具链 `1.98.0`（构建 nsh CLI 与 platform CLI）、`nightly` 工具链及 `wasm32-unknown-unknown` 目标（编译小程序 WASM）、`binaryen`（`wasm-opt`，用于将预编译 `std` 残留指令降级为 iOS `WXWebAssembly` 所需的 MVP + mutable-globals）、`nsh` CLI **0.6.1**（不要用当前系统的其他版本，`platform 0.1.0` 对应 NSH 0.6.x）。
 
 ```sh
 rustup toolchain install 1.98.0

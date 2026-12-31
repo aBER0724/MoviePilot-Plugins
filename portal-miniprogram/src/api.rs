@@ -11,10 +11,12 @@ pub const API_ORIGIN: &str = match option_env!("PORTAL_API_ORIGIN") {
 };
 pub const API_BASE: &str = "/api/v1/plugin/WechatSubscribe/portal";
 pub const TOKEN_KEY: &str = "emby_portal_token";
+pub const SUBS_VIEW_KEY: &str = "emby_portal_subs_view";
 
 #[derive(Clone, Debug)]
 pub struct ApiError {
     pub unauthorized: bool,
+    pub not_found: bool,
     pub message: String,
 }
 
@@ -22,6 +24,7 @@ impl ApiError {
     fn other(message: impl Into<String>) -> Self {
         Self {
             unauthorized: false,
+            not_found: false,
             message: message.into(),
         }
     }
@@ -92,6 +95,14 @@ pub struct Candidate {
 pub struct SearchData {
     pub items: Vec<Candidate>,
     pub keyword: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TrendingData {
+    pub items: Vec<Candidate>,
+    pub category: String,
+    pub page: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -211,8 +222,16 @@ async fn request<T: for<'de> Deserialize<'de>>(
         .map_err(|err| ApiError::other(format!("网络连接失败：{err}")))?;
     let status = response.status();
     let text = response.text();
-    let envelope: Value = serde_json::from_str(&text)
-        .map_err(|_| ApiError::other(format!("服务器返回异常（HTTP {status}）")))?;
+    let envelope: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(ApiError {
+                unauthorized: status == 401,
+                not_found: status == 404,
+                message: format!("服务器返回异常（HTTP {status}）"),
+            });
+        }
+    };
     let success = envelope
         .get("success")
         .and_then(Value::as_bool)
@@ -226,6 +245,7 @@ async fn request<T: for<'de> Deserialize<'de>>(
             .unwrap_or_else(|| format!("请求失败（HTTP {status}）"));
         return Err(ApiError {
             unauthorized: status == 401,
+            not_found: status == 404,
             message,
         });
     }
@@ -268,6 +288,24 @@ pub async fn fetch_subscriptions(token: &str) -> Result<SubscriptionsData, ApiEr
     request(
         Some(token),
         "/api/subscriptions?page=1&count=100",
+        "GET",
+        None,
+    )
+    .await
+}
+
+pub async fn fetch_trending(
+    token: &str,
+    category: &str,
+    refresh: bool,
+) -> Result<TrendingData, ApiError> {
+    let mut query = format!("category={}&page=1", url_encode(category));
+    if refresh {
+        query.push_str("&refresh=1");
+    }
+    request(
+        Some(token),
+        &format!("/api/media/trending?{query}"),
         "GET",
         None,
     )

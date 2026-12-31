@@ -1669,3 +1669,116 @@ def test_portal_image_proxy_verifies_signature(monkeypatch) -> None:
 
     bad = plugin.api_portal_image(_Request({**query, "s": "bad"}))
     assert bad.status_code == 403
+
+
+def test_portal_append_image_api_key_uses_proper_separator(monkeypatch) -> None:
+    """无 query 参数的 Emby 图片地址应使用 ? 拼接 api_key，已有 query 时使用 &。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+
+    class _Helper:
+        def get_configs(self) -> Dict[str, Any]:
+            return {
+                "Emby": SimpleNamespace(
+                    config={"host": "http://emby.local:8096", "apikey": "secret-key"}
+                )
+            }
+
+    monkeypatch.setattr(plugin_module, "MediaServerHelper", lambda: _Helper())
+    assert (
+        plugin._portal_append_image_api_key(
+            "http://emby.local:8096/Items/1/Images/Primary"
+        )
+        == "http://emby.local:8096/Items/1/Images/Primary?api_key=secret-key"
+    )
+    assert (
+        plugin._portal_append_image_api_key(
+            "http://emby.local:8096/Items/1/Images/Primary?tag=abc"
+        )
+        == "http://emby.local:8096/Items/1/Images/Primary?tag=abc&api_key=secret-key"
+    )
+
+
+def test_portal_media_trending_maps_and_falls_back(monkeypatch) -> None:
+    """热门影视接口支持 TMDB/豆瓣回退、签名图片代理与缓存。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    token = _portal_token(plugin)
+    headers = {"authorization": f"Bearer {token}"}
+    calls: List[tuple] = []
+
+    class _Recommend:
+        def tmdb_trending(self, page: int = 1) -> List[Dict[str, Any]]:
+            calls.append(("tmdb_trending", page))
+            return [
+                {
+                    "title": "沙丘2",
+                    "year": "2024",
+                    "type": "电影",
+                    "tmdb_id": 693134,
+                    "poster_path": "https://image.tmdb.org/t/p/original/dune.jpg",
+                    "overview": "沙漠史诗",
+                    "vote_average": 8.4,
+                }
+            ]
+
+        def tmdb_movies(self, page: int = 1) -> List[Dict[str, Any]]:
+            calls.append(("tmdb_movies", page))
+            return []
+
+        def douban_movie_hot(self, page: int = 1) -> List[Dict[str, Any]]:
+            calls.append(("douban_movie_hot", page))
+            return [
+                {
+                    "title": "热辣滚烫",
+                    "release_date": "2024-02-10",
+                    "douban_id": "36081094",
+                    "poster_path": "https://img.doubanio.com/a.jpg",
+                    "vote_average": 7.8,
+                }
+            ]
+
+    monkeypatch.setattr(plugin_module, "RecommendChain", lambda: _Recommend())
+
+    unauth = asyncio.run(plugin.api_portal_media_trending(_PortalRequest("GET")))
+    assert unauth.status_code == 401
+
+    first = asyncio.run(
+        plugin.api_portal_media_trending(
+            _PortalRequest("GET", headers=headers, query={"category": "all"})
+        )
+    )
+    assert first.status_code == 200
+    data = json.loads(first.body)["data"]
+    assert data["category"] == "all"
+    assert len(data["items"]) == 1
+    assert data["items"][0]["title"] == "沙丘2"
+    assert data["items"][0]["media_source"] == "themoviedb"
+    assert data["items"][0]["media_id"] == "693134"
+    assert data["items"][0]["poster"].startswith(
+        "/api/v1/plugin/WechatSubscribe/portal/image?u="
+    )
+
+    # 命中缓存不再重复调用 RecommendChain
+    second = asyncio.run(
+        plugin.api_portal_media_trending(
+            _PortalRequest("GET", headers=headers, query={"category": "all"})
+        )
+    )
+    assert second.status_code == 200
+    assert calls == [("tmdb_trending", 1)]
+
+    # TMDB 热门电影为空时自动回退豆瓣热门电影
+    fallback = asyncio.run(
+        plugin.api_portal_media_trending(
+            _PortalRequest("GET", headers=headers, query={"category": "movie"})
+        )
+    )
+    assert fallback.status_code == 200
+    fb_items = json.loads(fallback.body)["data"]["items"]
+    assert fb_items[0]["title"] == "热辣滚烫"
+    assert fb_items[0]["year"] == "2024"
+    assert fb_items[0]["media_source"] == "douban"
+    assert fb_items[0]["media_id"] == "36081094"

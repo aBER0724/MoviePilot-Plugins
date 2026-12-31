@@ -14,32 +14,6 @@ function startErrorText(error) {
   return error.errMsg || error.message || String(error)
 }
 
-function diagStats(page) {
-  const stats = page.__nshStats
-  if (!stats) return 'noStats'
-  return 'b=' + stats.batches + ' o=' + stats.ops + ' fl=' + stats.flushes +
-    ' init=' + stats.initResult + '/ist=' + stats.initStage +
-    ' start=' + stats.startResult + ' st=' + stats.stage +
-    ' p=' + stats.probeAdd + '/' + stats.probe3 + '/' + stats.probe5 + '/' + stats.probeState +
-    ' imp=' + stats.importProbe + (stats.memLog ? ' mem=' + stats.memLog : '') +
-    (stats.dbg ? ' dbg=' + stats.dbg : '') +
-    (stats.bootNote ? ' note=' + stats.bootNote : '') +
-    (stats.lastError ? ' err=' + stats.lastError : '')
-}
-
-function diagDevice() {
-  try {
-    const info = typeof wx.getWindowInfo === 'function' ? wx.getWindowInfo() || {} : {}
-    const sys = typeof wx.getSystemInfoSync === 'function' ? wx.getSystemInfoSync() || {} : {}
-    const dpr = info.pixelRatio || sys.pixelRatio
-    const w = info.windowWidth || sys.windowWidth
-    const h = info.windowHeight || sys.windowHeight
-    return 'dev=' + w + 'x' + h + '@' + dpr + ' SDK=' + (sys.SDKVersion || '?')
-  } catch (e) {
-    return 'devErr=' + (e && e.message)
-  }
-}
-
 function startEnvText() {
   const parts = []
   try {
@@ -54,7 +28,7 @@ function startEnvText() {
 }
 
 Page({
-  data: { root: { id: 1, c: [] }, ov: [], screen: false, booting: false, bootError: '', bootEnv: '', diag: 'page:init' },
+  data: { root: { id: 1, c: [] }, ov: [], screen: false, booting: false, bootError: '', bootEnv: '' },
 
   onLoad(query) {
     if (query && query.screen) {
@@ -69,7 +43,7 @@ Page({
 
   boot() {
     // Startup failures stay visible on the page instead of a blank white screen.
-    this.setData({ root: { id: 1, c: [] }, ov: [], booting: true, bootError: '', bootEnv: '', diag: 'page:starting' })
+    this.setData({ root: { id: 1, c: [] }, ov: [], booting: true, bootError: '', bootEnv: '' })
     const failed = (error) => {
       console.error('nsh: the app did not start', error)
       this.app = null
@@ -77,23 +51,13 @@ Page({
         booting: false,
         bootError: startErrorText(error),
         bootEnv: startEnvText(),
-        diag: 'failed: ' + startErrorText(error) + ' | ' + diagStats(this),
       })
     }
     try {
       start(this)
         .then((app) => {
           this.app = app
-          this.setData({ booting: false, diag: 'started | ' + diagStats(this) })
-          setTimeout(() => {
-            if (!this.app) return
-            const root = this.data.root || {}
-            const first = root.c && root.c[0]
-            this.setData({
-              diag: 'ready root=' + ((root.c || []).length) + ' first=' + (first ? first.k : 'none') +
-                ' | ' + diagStats(this) + ' | ' + diagDevice(),
-            })
-          }, 800)
+          this.setData({ booting: false })
         })
         .catch(failed)
     } catch (error) {

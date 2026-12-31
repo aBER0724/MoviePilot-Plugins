@@ -80,10 +80,6 @@ fn os_of(code: u32) -> nsh_core::platform::Os {
 }
 
 /// Sets the app [`nsh_mp_start`] starts ([`crate::app!`]).
-pub fn mark_stage(code: u32) {
-    stage(code);
-}
-
 pub fn set_app(sets: Vec<Registry>, root: Root) -> u32 {
     // SAFETY: single-threaded Mini Program logic layer.
     unsafe { *APP.0.get() = Some((sets, root)) };
@@ -150,59 +146,6 @@ fn with_runtime(f: impl FnOnce(&mut Runtime<HostMeasure>) -> Pumped) {
     }
 }
 
-/// Diagnostic probes for real-device export/call behavior (not used by the app UI).
-static PROBE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe_state() -> u32 {
-    PROBE_STATE.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe_add(a: i32, b: i32) -> i32 {
-    a + b
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe3(a: i32, b: i32, c: i32) -> i32 {
-    a + b + c
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe5(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
-    a + b + c + d + e
-}
-
-static PROBE_STAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe_stage() -> u32 {
-    PROBE_STAGE.load(Ordering::Relaxed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe_import() -> u32 {
-    report_error("probe-import");
-    42
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe_grow(pages: u32) -> i32 {
-    let prev = core::arch::wasm32::memory_grow::<0>(pages as usize);
-    if prev == usize::MAX { -1 } else { prev as i32 }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_mp_probe_alloc(kb: u32) -> u32 {
-    let len = (kb as usize) * 1024;
-    let v = vec![7u8; len.max(1)];
-    let ok = v.len() == len && v[0] == 7 && v[v.len() - 1] == 7;
-    if ok { 14 } else { 0 }
-}
-
-fn stage(code: u32) {
-    PROBE_STAGE.store(code, Ordering::Relaxed);
-}
 
 /// Reads five i32 parameters from memory the Mini Program wrote.
 unsafe fn read_params(params: *const i32) -> Option<[i32; 5]> {
@@ -243,7 +186,6 @@ fn fixed(value: i32) -> f32 {
 /// WXWebAssembly runtimes mis-marshal `f32` parameters of exported functions.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_mp_start(params: *const i32) -> u32 {
-    stage(1);
     let Some(values) = (unsafe { read_params(params) }) else {
         return 104;
     };
@@ -252,7 +194,6 @@ pub extern "C" fn nsh_mp_start(params: *const i32) -> u32 {
     let pixel_ratio = fixed(values[2]);
     let dark = values[3] as u32;
     let os = values[4] as u32;
-    stage(2);
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let _ = log::set_logger(&LOGGER);
@@ -261,26 +202,17 @@ pub extern "C" fn nsh_mp_start(params: *const i32) -> u32 {
             report_error(&format!("nsh panicked: {info}"))
         }));
     });
-    stage(30);
     // Failure codes instead of only 0: some real WeChat runtimes may drop
-    // JS import calls made during an export, so do not rely on report_error
-    // in failure paths (it stays after the stage markers below).
+    // JS import calls made during an export, so return distinct codes directly.
     // SAFETY: single-threaded Mini Program logic layer.
     let set_flag = APP_SET.load(Ordering::Relaxed);
     let has_app = unsafe { (*APP.0.get()).is_some() };
-    stage(31);
     if !has_app {
-        stage(if set_flag { 101 } else { 102 });
         return if set_flag { 101 } else { 102 };
     }
-    stage(32);
-    let app = unsafe { (*APP.0.get()).take() };
-    stage(33);
-    let Some((sets, root)) = app else {
-        stage(105);
+    let Some((sets, root)) = (unsafe { (*APP.0.get()).take() }) else {
         return 105;
     };
-    stage(4);
     let device = Device {
         width,
         height,
@@ -289,14 +221,11 @@ pub extern "C" fn nsh_mp_start(params: *const i32) -> u32 {
         os: os_of(os),
     };
     let Some(runtime) = Runtime::start(root, sets, device, HostMeasure) else {
-        stage(103);
         return 103;
     };
-    stage(5);
     // SAFETY: single-threaded; no pump is running yet.
     unsafe { *RUNTIME.0.get() = Some(runtime) };
     with_runtime(Runtime::pump);
-    stage(6);
     1
 }
 

@@ -26,6 +26,7 @@ from fastapi.responses import Response
 
 from app.chain.media import MediaChain
 from app.chain.mediaserver import MediaServerChain
+from app.chain.recommend import RecommendChain
 from app.chain.subscribe import SubscribeChain
 from app.schemas.types import MediaSource, MediaType, MessageType
 from app.sdk.logging import logger
@@ -55,7 +56,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -79,6 +80,8 @@ class WechatSubscribe(_PluginBase):
     PORTAL_LOGIN_FAILURE_WINDOW = 600.0
     PORTAL_PAGE_SIZE = 100
     PORTAL_MAX_SESSIONS = 300
+    PORTAL_TRENDING_CACHE_TTL = 600.0
+    PORTAL_TRENDING_LIMIT = 24
     PORTAL_API_PREFIX = "/api/v1/plugin/WechatSubscribe"
     USERNAME = "公众号订阅"
     WECHAT_API_BASE = "https://api.weixin.qq.com"
@@ -125,6 +128,9 @@ class WechatSubscribe(_PluginBase):
         self._portal_bind_codes: Dict[str, Dict[str, Any]] = {}
         self._portal_login_failures: Dict[str, List[float]] = {}
         self._portal_secret_cache: Optional[str] = None
+        self._portal_trending_cache: Dict[
+            Tuple[str, int], Tuple[float, List[Dict[str, Any]]]
+        ] = {}
         self._access_token: Optional[str] = None
         self._access_token_expire_at: float = 0.0
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -831,6 +837,7 @@ class WechatSubscribe(_PluginBase):
             self._portal_api("/portal/api/logout", "POST", self.api_portal_logout, "门户退出登录"),
             self._portal_api("/portal/api/me", "GET", self.api_portal_me, "门户当前登录用户"),
             self._portal_api("/portal/api/subscriptions", "GET", self.api_portal_subscriptions, "门户订阅列表"),
+            self._portal_api("/portal/api/media/trending", "GET", self.api_portal_media_trending, "门户热门影视"),
             self._portal_api("/portal/api/media/search", "POST", self.api_portal_media_search, "门户媒体搜索"),
             self._portal_api("/portal/api/media/subscribe", "POST", self.api_portal_media_subscribe, "门户添加订阅"),
             self._portal_api("/portal/api/emby/libraries", "GET", self.api_portal_emby_libraries, "门户 Emby 媒体库"),
@@ -2397,7 +2404,7 @@ class WechatSubscribe(_PluginBase):
                 base_origin = f"{base_parsed.scheme}://{base_parsed.netloc}".lower()
                 if base_origin != target_origin:
                     continue
-                separator = "&" if parsed.query else ""
+                separator = "&" if parsed.query else "?"
                 return f"{target}{separator}api_key={quote(apikey, safe='')}"
         return target
 
@@ -2935,6 +2942,185 @@ class WechatSubscribe(_PluginBase):
             "media_source": source.value if source is not None else None,
             "media_id": str(data.get("media_id") or "").strip() or None,
         }
+
+    def _portal_trending_candidate(
+        self, raw: Any, default_type: Optional[MediaType] = None
+    ) -> Optional[Dict[str, Any]]:
+        """将 RecommendChain 返回的热门影视条目规整为门户 Candidate 结构。"""
+        data = self._portal_dump(raw)
+        if not isinstance(data, dict) or not data:
+            return None
+        title = str(data.get("title") or data.get("name") or "").strip()
+        if not title:
+            return None
+        mtype = (
+            self._media_type(data.get("type") or data.get("media_type"))
+            or default_type
+            or MediaType.UNKNOWN
+        )
+        source = self._media_source(
+            data.get("media_source") or data.get("source")
+        )
+        media_id = str(data.get("media_id") or "").strip()
+        if not media_id:
+            if data.get("tmdb_id") not in (None, ""):
+                media_id = str(data.get("tmdb_id")).strip()
+                source = source or MediaSource.TMDB
+            elif data.get("douban_id") not in (None, ""):
+                media_id = str(data.get("douban_id")).strip()
+                source = source or MediaSource.Douban
+            elif data.get("id") not in (None, ""):
+                media_id = str(data.get("id")).strip()
+        if source is None:
+            raw_source = str(data.get("source") or "").strip().lower()
+            if "douban" in raw_source:
+                source = MediaSource.Douban
+            elif "tmdb" in raw_source or "themoviedb" in raw_source:
+                source = MediaSource.TMDB
+            elif media_id.isdigit():
+                source = MediaSource.TMDB
+        year = str(data.get("year") or "").strip()
+        if not year:
+            date_text = str(
+                data.get("release_date") or data.get("first_air_date") or ""
+            ).strip()
+            if len(date_text) >= 4 and date_text[:4].isdigit():
+                year = date_text[:4]
+        poster = str(
+            data.get("poster_path")
+            or data.get("poster")
+            or data.get("thumb_path")
+            or ""
+        ).strip()
+        if poster and "/original/" in poster:
+            poster = poster.replace("/original/", "/w500/")
+        backdrop = str(
+            data.get("backdrop_path") or data.get("backdrop") or ""
+        ).strip()
+        if backdrop and "/original/" in backdrop:
+            backdrop = backdrop.replace("/original/", "/w1280/")
+        number_of_seasons = data.get("number_of_seasons")
+        try:
+            number_of_seasons = int(number_of_seasons) if number_of_seasons else None
+        except (TypeError, ValueError):
+            number_of_seasons = None
+        vote_raw = data.get("vote_average")
+        if vote_raw is None:
+            vote_raw = data.get("vote")
+        try:
+            vote = float(vote_raw) if vote_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            vote = None
+        return {
+            "title": title,
+            "year": year,
+            "type": mtype.value if mtype is not None else "未知",
+            "media_source": source.value if source is not None else "",
+            "media_id": media_id,
+            "number_of_seasons": number_of_seasons,
+            "poster": self._portal_image_url(poster) if poster else None,
+            "backdrop": self._portal_image_url(backdrop) if backdrop else None,
+            "overview": str(data.get("overview") or "").strip(),
+            "vote": vote,
+        }
+
+    def _fetch_portal_trending(
+        self, category: str, page: int
+    ) -> List[Dict[str, Any]]:
+        """通过宿主 RecommendChain 拉取热门影视，TMDB 不可用时回退豆瓣源。"""
+        plans: Dict[str, Tuple[Tuple[str, Optional[MediaType]], ...]] = {
+            "all": (
+                ("tmdb_trending", None),
+                ("douban_movie_showing", MediaType.MOVIE),
+                ("douban_tv_hot", MediaType.TV),
+            ),
+            "movie": (
+                ("tmdb_movies", MediaType.MOVIE),
+                ("douban_movie_hot", MediaType.MOVIE),
+                ("douban_movie_showing", MediaType.MOVIE),
+            ),
+            "tv": (
+                ("tmdb_tvs", MediaType.TV),
+                ("douban_tv_hot", MediaType.TV),
+            ),
+            "showing": (
+                ("douban_movie_showing", MediaType.MOVIE),
+                ("douban_movie_hot", MediaType.MOVIE),
+                ("tmdb_movies", MediaType.MOVIE),
+            ),
+        }
+        steps = plans.get(category, plans["all"])
+        chain = RecommendChain()
+        items: List[Dict[str, Any]] = []
+        seen: Set[Tuple[str, str]] = set()
+        for method_name, default_type in steps:
+            func = getattr(chain, method_name, None)
+            if not callable(func):
+                continue
+            try:
+                raw_list = func(page=page) or []
+            except Exception as err:
+                logger.warning(f"门户拉取热门影视失败：{method_name} {err}")
+                raw_list = []
+            added_this_step = 0
+            for raw in raw_list:
+                candidate = self._portal_trending_candidate(raw, default_type)
+                if candidate is None:
+                    continue
+                key = (
+                    (candidate["media_source"], candidate["media_id"])
+                    if candidate["media_id"]
+                    else (candidate["title"], candidate["year"])
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(candidate)
+                added_this_step += 1
+                if len(items) >= self.PORTAL_TRENDING_LIMIT:
+                    return items
+            # 主数据源已拿到有效结果时无需再叠加回退源
+            if added_this_step > 0 and not (
+                category == "all" and method_name == "douban_movie_showing"
+            ):
+                break
+        return items
+
+    async def api_portal_media_trending(self, request: Request) -> Response:
+        """返回门户首页热门影视列表（流行趋势 / 热门电影 / 热门剧集 / 正在热映）。"""
+        self._ensure_state()
+        _session, error = self._portal_authenticate(request)
+        if error is not None:
+            return error
+        category = str(request.query_params.get("category") or "all").strip().lower()
+        if category not in {"all", "movie", "tv", "showing"}:
+            category = "all"
+        try:
+            page = int(request.query_params.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, min(page, 5))
+        force = str(request.query_params.get("refresh") or "").strip() in {
+            "1",
+            "true",
+            "yes",
+        }
+        cache_key = (category, page)
+        now = time.time()
+        if not hasattr(self, "_portal_trending_cache") or self._portal_trending_cache is None:
+            self._portal_trending_cache = {}
+        if not force:
+            with self._lock:
+                cached = self._portal_trending_cache.get(cache_key)
+                if cached and now - cached[0] <= self.PORTAL_TRENDING_CACHE_TTL:
+                    return self._portal_ok(
+                        {"items": list(cached[1]), "category": category, "page": page}
+                    )
+        items = await asyncio.to_thread(self._fetch_portal_trending, category, page)
+        if items:
+            with self._lock:
+                self._portal_trending_cache[cache_key] = (time.time(), list(items))
+        return self._portal_ok({"items": items, "category": category, "page": page})
 
     async def api_portal_media_search(self, request: Request) -> Response:
         """搜索 MoviePilot 可订阅的媒体候选。"""

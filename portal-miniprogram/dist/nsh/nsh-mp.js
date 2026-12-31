@@ -205,10 +205,6 @@ function start(page, host = wxHost(), path = WASM_PATH) {
   let frameTimer = null
   let stopped = false
   const bootErrors = []
-  const stats = { batches: 0, ops: 0, flushes: 0, lastError: '', initResult: null, startResult: null,
-    probeState: '', probeAdd: null, probe3: null, probe5: null, stage: null, initStage: null,
-    importProbe: null, bootNote: '', memLog: '', dbg: '' }
-  try { page.__nshStats = stats } catch (_) {}
   const httpTasks = new Map()
   let storage = {}
   try {
@@ -272,15 +268,10 @@ function start(page, host = wxHost(), path = WASM_PATH) {
     flushQueued = false
     if (stopped) return
     const { pages: changes, overlays, titles } = tree.take()
-    stats.flushes += 1
     for (const [id, data] of changes) {
       const target = pages.get(id)
       if (target && Object.keys(data).length > 0) {
-        try {
-          target.setData(data)
-        } catch (error) {
-          stats.lastError = 'setData: ' + ((error && (error.errMsg || error.message)) || String(error))
-        }
+        target.setData(data)
       }
     }
     if (overlays) showOverlays(top())
@@ -294,8 +285,6 @@ function start(page, host = wxHost(), path = WASM_PATH) {
   // A batch's operations: the tree takes them now, the pages at the end of
   // the turn (one setData per page however many batches came).
   const apply = (ops) => {
-    stats.batches += 1
-    stats.ops += Array.isArray(ops) ? ops.length : 0
     tree.add(ops)
     if (tree.redraw.size > 0) {
       canvases.render(tree, tree.redraw, ratio, host.offscreenCanvas, (id, url) => tree.update(id, 'cv', url))
@@ -482,44 +471,9 @@ function start(page, host = wxHost(), path = WASM_PATH) {
   return Promise.resolve(instantiating).then((result) => {
     exports = (result.instance || result).exports
     withString(JSON.stringify(storage), (ptr, len) => exports.nsh_mp_set_storage(ptr, len))
-    stats.initResult = exports.nsh_mp_init()
-    if (exports.nsh_mp_probe_stage) stats.initStage = exports.nsh_mp_probe_stage()
-    if (exports.nsh_mp_probe_import) {
-      try {
-        stats.importProbe = exports.nsh_mp_probe_import()
-      } catch (error) {
-        stats.importProbe = 'err:' + ((error && (error.message || error.errMsg)) || error)
-      }
-    }
-    if (exports.nsh_mp_probe_add) {
-      stats.probeAdd = exports.nsh_mp_probe_add(20, 22)
-      if (exports.nsh_mp_probe3) stats.probe3 = exports.nsh_mp_probe3(1, 2, 3)
-      if (exports.nsh_mp_probe5) stats.probe5 = exports.nsh_mp_probe5(1, 2, 3, 4, 5)
-      if (exports.nsh_mp_probe_state) {
-        stats.probeState = exports.nsh_mp_probe_state() + ',' + exports.nsh_mp_probe_state()
-      }
-    }
+    exports.nsh_mp_init()
     const startResult = callWithParams(device(), (ptr) => exports.nsh_mp_start(ptr))
-    stats.startResult = startResult
-    if (exports.nsh_mp_probe_stage) stats.stage = exports.nsh_mp_probe_stage()
-    stats.bootNote = bootErrors.length ? bootErrors.join('|').slice(0, 80) : ''
     if (startResult !== 1) {
-      const log = []
-      const dbgOnly = []
-      const probe = (label, fn) => { try { log.push(label + ':' + fn()) } catch (_) { log.push(label + ':E') } }
-      const probe0 = (label, fn) => { try { dbgOnly.push(label + ':' + fn()) } catch (_) { dbgOnly.push(label + ':E') } }
-      if (exports.nsh_mp_probe_grow) {
-        probe('g1', () => exports.nsh_mp_probe_grow(1))
-        probe('g4', () => exports.nsh_mp_probe_grow(4))
-        probe('g16', () => exports.nsh_mp_probe_grow(16))
-      }
-      if (exports.nsh_mp_probe_alloc) {
-        for (const kb of [16, 64, 128, 256, 512]) probe('a' + kb, () => exports.nsh_mp_probe_alloc(kb))
-      }
-      log.push('pg' + Math.round(exports.memory.buffer.byteLength / 65536))
-      stats.memLog = log.join(',')
-      if (exports.nsh_mp_probe_app_stage) probe0('regst', () => exports.nsh_mp_probe_app_stage())
-      stats.dbg = dbgOnly.join(',')
       const reasons = {
         101: '应用状态未保留（init 后丢失）',
         102: '应用未注册（nsh_mp_init 未执行）',

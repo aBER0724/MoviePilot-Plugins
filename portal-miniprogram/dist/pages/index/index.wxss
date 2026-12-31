@@ -57,18 +57,3 @@
   color: #ffffff;
   background-color: #057a55;
 }
-
-.nsh-diag {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 9999;
-  padding: 6px 8px;
-  font-size: 11px;
-  line-height: 15px;
-  color: #ffffff;
-  background-color: rgba(17, 24, 39, 0.82);
-  word-break: break-all;
-  pointer-events: none;
-}

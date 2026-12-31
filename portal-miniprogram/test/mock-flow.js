@@ -19,6 +19,21 @@ const subs = {
   ],
   total: 2,
 }
+const trendingByCategory = {
+  all: [
+    { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: 'https://example.com/santi.jpg', backdrop: null, overview: '科幻剧集', vote: 8.7 },
+    { title: '奥本海默', year: '2023', type: '电影', media_source: 'tmdb', media_id: '872585', number_of_seasons: null, poster: 'https://example.com/opp.jpg', backdrop: null, overview: '传记电影', vote: 8.8 },
+  ],
+  movie: [
+    { title: '星际穿越', year: '2014', type: '电影', media_source: 'tmdb', media_id: '157336', number_of_seasons: null, poster: 'https://example.com/inter.jpg', backdrop: null, overview: '科幻电影', vote: 9.4 },
+  ],
+  tv: [
+    { title: '繁花', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '999', number_of_seasons: 1, poster: null, backdrop: null, overview: '上海往事', vote: 8.7 },
+  ],
+  showing: [
+    { title: '哪吒2', year: '2025', type: '电影', media_source: 'douban', media_id: '34780991', number_of_seasons: null, poster: null, backdrop: null, overview: '热映动画', vote: 8.6 },
+  ],
+}
 const servers = {
   servers: [{
     name: '家里 Emby', type: 'emby', libraries: [
@@ -30,7 +45,7 @@ const servers = {
 function embyItems(prefix) {
   return Array.from({ length: 6 }, (_, i) => ({
     item_id: `${prefix}-${i}`, server: '家里 Emby', title: `${prefix} ${i + 1}`, year: '2024',
-    type: 'Movie', item_type: 'Movie', image: null, backdrop: null, overview: '简介内容',
+    type: 'Movie', item_type: 'Movie', image: i === 0 ? 'https://example.com/emby0.jpg' : null, backdrop: null, overview: '简介内容',
     subtitle: i === 0 ? '第 1 季 · 第 2 集' : '', rating: 7.5, played: false, played_percentage: i === 0 ? 45.2 : 0,
     season_number: i === 0 ? 1 : null, episode_number: i === 0 ? 2 : null, percent: null,
   }))
@@ -85,6 +100,11 @@ global.wx = {
     }
     if (p === '/api/me') return respond(opts, 200, { success: true, data: {...user, wechat_linked: linked}, message: 'ok' })
     if (p === '/api/subscriptions') return respond(opts, 200, { success: true, data: subs, message: 'ok' })
+    if (p === '/api/media/trending') {
+      const cat = url.searchParams.get('category') || 'all'
+      const items = trendingByCategory[cat] || trendingByCategory.all
+      return respond(opts, 200, { success: true, data: { category: cat, items, total: items.length, source: 'tmdb' }, message: 'ok' })
+    }
     if (p === '/api/emby/libraries') return respond(opts, 200, { success: true, data: servers, message: 'ok' })
     if (p === '/api/emby/latest') return respond(opts, 200, { success: true, data: { items: embyItems('最近'), keyword: null }, message: 'ok' })
     if (p === '/api/emby/items') return respond(opts, 200, { success: true, data: { items: embyItems('剧集'), total_count: 6, has_more: false, next_start_index: null, server: '家里 Emby', library_id: url.searchParams.get('library_id') }, message: 'ok' })
@@ -146,6 +166,30 @@ function findPressable(label, index = 0) {
   assert(matches.length > index, `无法找到按钮「${label}」，当前按钮: ${JSON.stringify(pressables().filter(n=>n.text))}`)
   return matches[index]
 }
+function assertSaneFrames(stage, { expectGridPoster = false } = {}) {
+  const nodes = flatten(page.data.root)
+  let gridImages = 0
+  for (const n of nodes) {
+    if (Array.isArray(n.f) && n.f.length === 4) {
+      const [x, y, w, h] = n.f
+      assert(Number.isFinite(w) && Number.isFinite(h), `${stage}: 非有限尺寸 ${JSON.stringify(n.f)}`)
+      assert(w <= 395, `${stage}: 节点宽度超出屏幕 (${w}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
+      assert(h <= 5000, `${stage}: 节点高度异常 (${h}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
+      if (n.k === 'image' && n.im && n.im.src) {
+        assert(w >= 40 && w <= 220 && h >= 60 && h <= 360, `${stage}: 海报尺寸异常 ${w}x${h} src=${n.im.src}`)
+        if (w >= 120) gridImages++
+      }
+    }
+    if (n.k === 'scroll' && n.sc && Array.isArray(n.sc.cs)) {
+      const [cw, ch] = n.sc.cs
+      assert(cw <= 395, `${stage}: scroll 横向内容宽度溢出 (${cw})`)
+      assert(ch <= 5000, `${stage}: scroll 纵向内容高度异常 (${ch})`)
+    }
+  }
+  if (expectGridPoster) {
+    assert(gridImages > 0, `${stage}: 未渲染合理尺寸的网格海报图片`)
+  }
+}
 async function waitFor(fn, message, timeout = 1500) {
   const start = Date.now()
   while (Date.now() - start < timeout) {
@@ -163,41 +207,66 @@ const app = { event: null, text: null }
 
 ;(async () => {
   const running = await rt.start(page, host, path.join(project, 'nsh/app.wasm.br'))
-  // rt.start returns app; page.setData is used; our running holds methods
   Object.assign(app, running)
   await waitFor(() => pageText().includes('使用绑定码登录'), '登录页')
   assert(pageText().includes('Emby 门户'))
   assert.strictEqual(wxCalls, 0)
   await press('微信一键登录')
   await waitFor(() => pageText().includes('请先输入公众号绑定码'), '未关联引导')
-  // input binding
   const inputNode = flatten(page.data.root).find(n => n.k === 'input')
   assert(inputNode, '找不到绑定码输入框')
   app.text(inputNode.id, 'onChangeText', '123456')
   await sleep(30)
   await press('绑定微信并登录')
-  await waitFor(() => pageText().includes('我的订阅'), '登录后订阅页')
+  // Default landing tab: Home (热门影视)
+  await waitFor(() => pageText().includes('热门影视'), '登录后首页')
   assert(linked && wxCalls === 2)
   assert(!JSON.stringify(storage).includes('wx-temp-'))
-  await waitFor(() => pageText().includes('三体') && pageText().includes('沙丘2'), '订阅列表')
   assert(String(storage.__nsh_app_storage__ || '').includes('tok123') && String(storage.__nsh_app_storage__ || '').includes('emby_portal_token'), '登录 token 未写入存储: ' + JSON.stringify(storage))
+  await waitFor(() => pageText().includes('奥本海默') && pageText().includes('三体'), '首页热门列表')
+  assert(pageText().includes('已订阅') && pageText().includes('一键订阅'), '首页订阅状态按钮未显示')
+  assertSaneFrames('home-all', { expectGridPoster: true })
+  await press('一键订阅')
+  await waitFor(() => pageText().includes('订阅已添加'), '首页一键订阅反馈')
+  assert(subscribed.length === 1 && subscribed[0].media_id === '872585', '首页订阅参数不对: ' + JSON.stringify(subscribed))
+  await press('热门电影')
+  await waitFor(() => pageText().includes('星际穿越'), '热门电影分类')
+  assert(requests.some(r => r.path === '/api/media/trending' && r.url.includes('category=movie')), '未请求 movie 热门分类')
+  assertSaneFrames('home-movie', { expectGridPoster: true })
+  console.log('SUCCESS home trending')
+
+  // Subscriptions tab (defaults to grid view, toggleable to list view)
+  await press('订阅')
+  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('三体') && pageText().includes('沙丘2'), '订阅网格页')
   assert(pageText().includes('共 2 部订阅'))
   assert(pageText().includes('正在订阅'), '订阅状态未显示')
   assert(pageText().includes('已更新 25/30 集'), '订阅进度未显示')
-  const images = flatten(page.data.root).filter(n => n.k === 'image')
-  assert(images.some(n => n.im && n.im.src === 'https://example.com/p.jpg'), '海报图片节点未渲染')
-  console.log('SUCCESS subscriptions')
+  assert(pageText().includes('列表视图'), '默认应为网格视图并显示切换为列表按钮')
+  const gridSubImages = flatten(page.data.root).filter(n => n.k === 'image')
+  assert(gridSubImages.some(n => n.im && n.im.src === 'https://example.com/p.jpg'), '网格海报图片节点未渲染')
+  assertSaneFrames('subscriptions-grid', { expectGridPoster: true })
+  await press('列表视图')
+  await waitFor(() => pageText().includes('网格视图'), '切换到列表视图')
+  assert(String(storage.__nsh_app_storage__ || '').includes('emby_portal_subs_view') && String(storage.__nsh_app_storage__ || '').includes('list'), '视图偏好未持久化')
+  assertSaneFrames('subscriptions-list')
+  await press('网格视图')
+  await waitFor(() => pageText().includes('列表视图'), '切回网格视图')
+  assertSaneFrames('subscriptions-grid-again', { expectGridPoster: true })
+  console.log('SUCCESS subscriptions grid & list')
+
   // Emby tab
   await press('媒体库')
   await waitFor(() => pageText().includes('最近入库') && pageText().includes('家里 Emby'), '媒体库初始页')
   await waitFor(() => pageText().includes('最近 1'), '最近入库内容')
   assert(pageText().includes('电影') && pageText().includes('电视剧'), '媒体库筛选 chip 未显示')
   assert(pageText().includes('已看 45%'), '播放进度未显示')
-  const libRequestsBefore = requests.length
+  assertSaneFrames('emby-latest', { expectGridPoster: true })
   await press('电视剧')
   await waitFor(() => pageText().includes('剧集 1'), '电视剧媒体库条目')
   assert(requests.some(r => r.path === '/api/emby/items' && r.url.includes('library_id=lib-tv')), '未请求 lib-tv')
+  assertSaneFrames('emby-tv', { expectGridPoster: true })
   console.log('SUCCESS emby libraries')
+
   // Emby search via input submit
   const embyInput = flatten(page.data.root).find(n => n.k === 'input')
   assert(embyInput, '找不到媒体库搜索输入框')
@@ -207,9 +276,11 @@ const app = { event: null, text: null }
   await waitFor(() => pageText().includes('在全部媒体库中搜索'), '媒体库搜索模式')
   await waitFor(() => pageText().includes('搜索 1'), '媒体库搜索结果')
   assert(requests.some(r => r.path === '/api/emby/search' && r.url.includes('keyword=%E6%B5%8B%E8%AF%95')), '未请求 emby/search')
+  assertSaneFrames('emby-search', { expectGridPoster: true })
   await press('返回媒体库')
   await waitFor(() => pageText().includes('剧集 1'), '返回媒体库列表')
   console.log('SUCCESS emby search')
+
   // Search tab
   const navSearch = pressables().filter(n => n.text === '搜索' && n.h > 20 && n.h < 40)
   assert(navSearch.length === 1, '找不到底部搜索导航: ' + JSON.stringify(pressables().filter(n => n.text === '搜索')))
@@ -224,29 +295,36 @@ const app = { event: null, text: null }
   await sleep(20)
   await press('订阅第 2 季')
   await waitFor(() => pageText().includes('订阅已添加'), '订阅反馈')
-  assert(subscribed.length === 1, '订阅请求数不对: ' + JSON.stringify(subscribed))
-  assert(subscribed[0].season === 2 && subscribed[0].media_id === '1' && subscribed[0].type === '电视剧', '订阅请求参数不对: ' + JSON.stringify(subscribed[0]))
-  // second candidate movie subscribe
+  assert(subscribed.length === 2, '订阅请求数不对: ' + JSON.stringify(subscribed))
+  assert(subscribed[1].season === 2 && subscribed[1].media_id === '1' && subscribed[1].type === '电视剧', '订阅请求参数不对: ' + JSON.stringify(subscribed[1]))
   await press('添加订阅')
   await waitFor(() => pageText().includes('订阅已添加'), '电影订阅反馈')
   await sleep(40)
-  assert(subscribed.length === 2, '电影订阅请求未发出: ' + JSON.stringify(subscribed))
-  assert(subscribed[1].season === undefined || subscribed[1].season === null, '电影不应带 season: ' + JSON.stringify(subscribed[1]))
+  assert(subscribed.length === 3, '电影订阅请求未发出: ' + JSON.stringify(subscribed))
+  assert(subscribed[2].season === undefined || subscribed[2].season === null, '电影不应带 season: ' + JSON.stringify(subscribed[2]))
   console.log('SUCCESS search & subscribe')
+
   // Profile tab
   const navProfile = pressables().filter(n => n.text === '我的' && n.h > 20 && n.h < 40)
   assert(navProfile.length === 1)
   app.event(navProfile[0].id, 'onPress')
   await waitFor(() => pageText().includes('退出登录'), '我的页面')
   assert(pageText().includes('aBER') && pageText().includes('家里 Emby'), '用户信息未显示')
+  assert(pageText().includes('账号信息') && pageText().includes('Emby 账号关联') && pageText().includes('微信一键登录'), '账号详情未显示')
+  assert(pageText().includes('当前订阅') && pageText().includes('可用媒体库'), '个人概览未显示')
+  assert(!pageText().includes('你可以在这里做这些事') && !pageText().includes('使用说明'), '冗余说明卡片未清理')
+  await press('刷新')
+  await sleep(30)
+  assert(requests.some(r => r.path === '/api/me'), '刷新未调用 /api/me')
   await press('退出登录')
   await waitFor(() => pageText().includes('使用绑定码登录'), '退出后登录页')
   assert(!String(storage.__nsh_app_storage__ || '').includes('tok123'), '退出后 token 未清除: ' + JSON.stringify(storage))
   assert(requests.some(r => r.path === '/api/logout'), '未调用登出接口')
   console.log('SUCCESS profile & logout')
+
   assert(linked)
   await press('微信一键登录')
-  await waitFor(() => pageText().includes('我的订阅'), '退出后免码登录')
+  await waitFor(() => pageText().includes('热门影视'), '退出后免码登录')
   assert.strictEqual(wxCalls, 3)
   await press('我的')
   await press('解除微信关联')
@@ -260,6 +338,7 @@ const app = { event: null, text: null }
   await waitFor(() => pageText().includes('微信登录失败'), '微信不可用提示')
   assert.strictEqual(requests.length, beforeFailure)
   console.log('SUCCESS WeChat first link, passwordless login, unlink & failover')
+
   // wrong code error message
   const inputNode2 = flatten(page.data.root).find(n => n.k === 'input')
   app.text(inputNode2.id, 'onChangeText', '000000')
@@ -268,11 +347,11 @@ const app = { event: null, text: null }
   await waitFor(() => pageText().includes('绑定码无效或已过期'), '错误绑定码提示')
   app.text(inputNode2.id, 'onChangeText', '123456')
   await press('仅用绑定码登录')
-  await waitFor(() => pageText().includes('我的订阅'), '仅用绑定码登录')
+  await waitFor(() => pageText().includes('热门影视'), '仅用绑定码登录')
   assert(!linked && wxCalls === 4)
   console.log('SUCCESS login error')
-  const realErrors = errors.filter(e => e !== 'probe-import')
-  if (realErrors.length) throw new Error('宿主错误: ' + realErrors.join('; '))
+
+  if (errors.length) throw new Error('宿主错误: ' + errors.join('; '))
   console.log('ALL FLOW OK requests=' + requests.length)
   app.stop()
   process.exit(0)

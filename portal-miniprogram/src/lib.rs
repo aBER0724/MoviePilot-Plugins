@@ -12,13 +12,18 @@ const BG: u32 = 0xf5f7fa;
 const CARD: u32 = 0xffffff;
 const TEXT: u32 = 0x111827;
 const MUTED: u32 = 0x6b7280;
+const SUBTLE: u32 = 0x9ca3af;
 const BORDER: u32 = 0xe5e7eb;
 const ACCENT: u32 = 0x10b981;
 const ACCENT_DARK: u32 = 0x059669;
+const ACCENT_SOFT: u32 = 0xecfdf5;
+const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
+const APP_VERSION: &str = "1.4.3";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
+    Home,
     Subscriptions,
     Emby,
     Search,
@@ -31,12 +36,23 @@ struct State {
     user: Signal<Option<User>>,
     booting: Signal<bool>,
     login_code: Signal<String>,
+    show_bind_code: Signal<bool>,
     login_busy: Signal<bool>,
     login_error: Signal<String>,
     logout_busy: Signal<bool>,
+    profile_loading: Signal<bool>,
+    profile_error: Signal<String>,
     tab: Signal<Tab>,
 
+    home_category: Signal<String>,
+    home_items: Signal<Vec<Candidate>>,
+    home_loading: Signal<bool>,
+    home_loaded: Signal<bool>,
+    home_error: Signal<String>,
+    home_unsupported: Signal<bool>,
+
     subs: Signal<Vec<Subscription>>,
+    subs_grid: Signal<bool>,
     subs_loading: Signal<bool>,
     subs_error: Signal<String>,
 
@@ -67,11 +83,25 @@ impl State {
             user: signal(Option::<User>::None),
             booting: signal(true),
             login_code: signal(String::new()),
+            show_bind_code: signal(false),
             login_busy: signal(false),
             login_error: signal(String::new()),
             logout_busy: signal(false),
-            tab: signal(Tab::Subscriptions),
+            profile_loading: signal(false),
+            profile_error: signal(String::new()),
+            tab: signal(Tab::Home),
+            home_category: signal(String::from("all")),
+            home_items: signal(Vec::<Candidate>::new()),
+            home_loading: signal(false),
+            home_loaded: signal(false),
+            home_error: signal(String::new()),
+            home_unsupported: signal(false),
             subs: signal(Vec::<Subscription>::new()),
+            subs_grid: signal(
+                Storage::get_item(SUBS_VIEW_KEY)
+                    .map(|v| v.trim() != "list")
+                    .unwrap_or(true),
+            ),
             subs_loading: signal(false),
             subs_error: signal(String::new()),
             emby_servers: signal(Vec::<EmbyServer>::new()),
@@ -137,8 +167,9 @@ enum LoginMode {
 }
 
 fn do_login(s: State, mode: LoginMode) {
+    let is_wechat = matches!(mode, LoginMode::Wechat);
     let code = s.login_code.get();
-    if !matches!(mode, LoginMode::Wechat) && code.len() != 6 {
+    if !is_wechat && code.len() != 6 {
         s.login_error.set(String::from("请输入 6 位绑定码"));
         return;
     }
@@ -158,12 +189,18 @@ fn do_login(s: State, mode: LoginMode) {
             Ok(data) if !data.token.is_empty() => {
                 let _ = Storage::set_item(TOKEN_KEY, data.token.clone());
                 s.token.set(data.token);
-                s.tab.set(Tab::Subscriptions);
+                s.tab.set(Tab::Home);
                 s.login_code.set(String::new());
+                s.show_bind_code.set(false);
                 s.user.set(Some(data.user));
             }
             Ok(_) => s.login_error.set("未收到登录凭证，请重试".into()),
-            Err(err) => s.login_error.set(err.message),
+            Err(err) => {
+                if is_wechat {
+                    s.show_bind_code.set(true);
+                }
+                s.login_error.set(err.message);
+            }
         }
     });
 }
@@ -187,9 +224,19 @@ fn clear_session(s: State) {
     Storage::remove_item(TOKEN_KEY);
     s.token.set(String::new());
     s.user.set(None);
+    s.login_code.set(String::new());
+    s.show_bind_code.set(false);
     s.login_error.set(String::new());
     s.login_busy.set(false);
-    s.tab.set(Tab::Subscriptions);
+    s.profile_loading.set(false);
+    s.profile_error.set(String::new());
+    s.tab.set(Tab::Home);
+    s.home_category.set(String::from("all"));
+    s.home_items.set(Vec::new());
+    s.home_loading.set(false);
+    s.home_loaded.set(false);
+    s.home_error.set(String::new());
+    s.home_unsupported.set(false);
     s.subs.set(Vec::new());
     s.subs_loading.set(false);
     s.subs_error.set(String::new());
@@ -211,6 +258,55 @@ fn clear_session(s: State) {
     s.search_searched.set(false);
     s.search_error.set(String::new());
     s.logout_busy.set(false);
+}
+
+fn load_trending(s: State, category: String, force_refresh: bool) {
+    let token = s.token.get();
+    if token.is_empty() || s.home_loading.get() {
+        return;
+    }
+    s.home_category.set(category.clone());
+    s.home_loading.set(true);
+    s.home_error.set(String::new());
+    s.home_unsupported.set(false);
+    let _ = spawn(async move {
+        match api::fetch_trending(&token, &category, force_refresh).await {
+            Ok(data) => {
+                s.home_items.set(data.items);
+                s.home_loaded.set(true);
+                s.home_error.set(String::new());
+                s.home_unsupported.set(false);
+            }
+            Err(err) if err.not_found => {
+                s.home_items.set(Vec::new());
+                s.home_loaded.set(true);
+                s.home_unsupported.set(true);
+                s.home_error.set(String::new());
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.home_error.set(message);
+                s.home_loaded.set(true);
+            }
+        }
+        s.home_loading.set(false);
+    });
+}
+
+fn open_in_search(s: State, title: String) {
+    let keyword = title.trim().to_owned();
+    if keyword.is_empty() {
+        return;
+    }
+    s.tab.set(Tab::Search);
+    s.search_query.set(keyword.clone());
+    run_search(s, keyword);
+}
+
+fn toggle_subs_view(s: State) {
+    let next = !s.subs_grid.get();
+    s.subs_grid.set(next);
+    let _ = Storage::set_item(SUBS_VIEW_KEY, if next { "grid" } else { "list" });
 }
 
 fn load_subscriptions(s: State) {
@@ -467,16 +563,24 @@ fn refresh_emby(s: State) {
 
 fn refresh_profile(s: State) {
     let token = s.token.get();
-    if token.is_empty() {
+    if token.is_empty() || s.profile_loading.get() {
         return;
     }
+    s.profile_loading.set(true);
+    s.profile_error.set(String::new());
     let _ = spawn(async move {
         match api::me(&token).await {
-            Ok(user) => s.user.set(Some(user)),
+            Ok(user) => {
+                s.user.set(Some(user));
+                s.profile_error.set(String::new());
+                load_subscriptions_inner(s, &token).await;
+            }
             Err(err) => {
-                handle_unauthorized(s, err);
+                let message = handle_unauthorized(s, err);
+                s.profile_error.set(message);
             }
         }
+        s.profile_loading.set(false);
     });
 }
 
@@ -716,6 +820,45 @@ fn empty_state(icon: &'static str, title: &'static str, hint: &'static str) -> i
         )
 }
 
+fn two_col_rows<T>(items: Vec<T>) -> Vec<(T, Option<T>)> {
+    let mut rows = Vec::with_capacity(items.len().div_ceil(2));
+    let mut iter = items.into_iter();
+    while let Some(first) = iter.next() {
+        rows.push((first, iter.next()));
+    }
+    rows
+}
+
+fn grid_poster(src: Option<&str>, fallback_title: &str) -> impl IntoElement {
+    let mut poster = view()
+        .w_full()
+        .aspect_ratio(2.0 / 3.0)
+        .rounded(px(12.0))
+        .overflow_hidden()
+        .bg(rgb(0xe5e7eb))
+        .items_center()
+        .justify_center();
+    if let Some(url) = image_url(src) {
+        poster = poster.child(
+            image(url)
+                .w_full()
+                .h_full()
+                .object_fit(ResizeMode::Cover),
+        );
+    } else {
+        poster = poster.child(
+            text(fallback_title.to_owned())
+                .number_of_lines(3u32)
+                .px(px(8.0))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_center()
+                .text_color(rgb(MUTED)),
+        );
+    }
+    poster
+}
+
 fn poster_box(src: Option<&str>, width: f32, height: f32) -> impl IntoElement {
     let mut frame = view()
         .w(px(width))
@@ -802,16 +945,17 @@ fn login_screen(s: State) -> impl IntoElement {
     scroll().flex_1().child(
         view()
             .px(px(24.0))
-            .py(px(40.0))
-            .gap(px(18.0))
+            .pt(px(52.0))
+            .pb(px(36.0))
+            .gap(px(22.0))
             .child(
                 view()
                     .items_center()
                     .gap(px(10.0))
                     .child(
                         view()
-                            .h(px(62.0))
-                            .w(px(62.0))
+                            .h(px(64.0))
+                            .w(px(64.0))
                             .items_center()
                             .justify_center()
                             .rounded(px(18.0))
@@ -830,8 +974,8 @@ fn login_screen(s: State) -> impl IntoElement {
                             .text_color(rgb(TEXT)),
                     )
                     .child(
-                        text("订阅追踪 · 媒体库浏览 · 一键点片")
-                            .text_size(px(12.0))
+                        text("订阅追更 · 媒体库浏览")
+                            .text_size(px(13.0))
                             .text_color(rgb(MUTED)),
                     ),
             )
@@ -843,97 +987,128 @@ fn login_screen(s: State) -> impl IntoElement {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .px(px(18.0))
-                    .py(px(18.0))
+                    .py(px(20.0))
                     .child(
                         login_button("微信一键登录", true, s.login_busy, move || {
                             do_login(s, LoginMode::Wechat)
                         }),
-                    )
-                    .child(
-                        text("使用绑定码登录")
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT)),
-                    )
-                    .child(
-                        text("首次使用？在公众号发送「绑定」，输入 6 位绑定码关联当前微信。下次可直接微信登录。")
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(rgb(MUTED)),
-                    )
-                    .child(
-                        input()
-                            .value(s.login_code)
-                            .on_change(move |text: &str| {
-                                let digits: String = text
-                                    .chars()
-                                    .filter(|ch| ch.is_ascii_digit())
-                                    .take(6)
-                                    .collect();
-                                s.login_code.set(digits);
-                            })
-                            .placeholder("6 位绑定码")
-                            .max_length(6u32)
-                            .placeholder_color(rgb(0x9ca3af))
-                            .caret_color(rgb(ACCENT_DARK))
-                            .text_color(rgb(TEXT))
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .w_full()
-                            .h(px(52.0))
-                            .rounded(px(12.0))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(0xf9fafb))
-                            .px(px(14.0))
-                            .text_center(),
                     )
                     .child(when(
                         move || !s.login_error.get().trim().is_empty(),
                         move || {
                             text(move || s.login_error.get())
                                 .text_size(px(12.0))
+                                .line_height(px(18.0))
                                 .text_color(rgb(DANGER))
                         },
                     ))
-                    .child(login_button("绑定微信并登录", false, s.login_busy, move || {
-                        do_login(s, LoginMode::Link)
-                    }))
-                    .child(text_link("仅用绑定码登录", move || do_login(s, LoginMode::CodeOnly)))
                     .child(when(move || s.login_busy.get(), move || {
-                        text("正在验证身份…").text_sm().text_center().text_color(rgb(MUTED))
-                    })),
+                        text("正在验证身份…")
+                            .text_sm()
+                            .text_center()
+                            .text_color(rgb(MUTED))
+                    }))
+                    .child(when(
+                        move || !s.show_bind_code.get(),
+                        move || {
+                            view().items_center().pt(px(2.0)).child(text_link(
+                                "使用绑定码登录",
+                                move || s.show_bind_code.set(true),
+                            ))
+                        },
+                    ))
+                    .child(when(
+                        move || s.show_bind_code.get(),
+                        move || {
+                            view()
+                                .gap(px(12.0))
+                                .pt(px(4.0))
+                                .child(view().h(px(1.0)).w_full().bg(rgb(BORDER)))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            text("使用绑定码登录")
+                                                .text_size(px(15.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(TEXT)),
+                                        )
+                                        .child(text_link("收起", move || {
+                                            s.show_bind_code.set(false);
+                                        })),
+                                )
+                                .child(
+                                    text("首次使用请在公众号发送「绑定」，输入 6 位绑定码关联当前微信，之后可直接一键登录。")
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(MUTED)),
+                                )
+                                .child(
+                                    input()
+                                        .value(s.login_code)
+                                        .on_change(move |text: &str| {
+                                            let digits: String = text
+                                                .chars()
+                                                .filter(|ch| ch.is_ascii_digit())
+                                                .take(6)
+                                                .collect();
+                                            s.login_code.set(digits);
+                                        })
+                                        .placeholder("输入 6 位绑定码")
+                                        .max_length(6u32)
+                                        .placeholder_color(rgb(SUBTLE))
+                                        .caret_color(rgb(ACCENT_DARK))
+                                        .text_color(rgb(TEXT))
+                                        .text_size(px(20.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .w_full()
+                                        .h(px(50.0))
+                                        .rounded(px(12.0))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .bg(rgb(0xf9fafb))
+                                        .px(px(14.0))
+                                        .text_center(),
+                                )
+                                .child(login_button(
+                                    "绑定微信并登录",
+                                    false,
+                                    s.login_busy,
+                                    move || do_login(s, LoginMode::Link),
+                                ))
+                                .child(
+                                    view().items_center().child(text_link(
+                                        "仅用绑定码登录",
+                                        move || do_login(s, LoginMode::CodeOnly),
+                                    )),
+                                )
+                        },
+                    )),
             )
             .child(
-                view()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        text("公众号白名单用户或已关联 Emby 的用户可登录。绑定码 5 分钟内有效且只能使用一次。")
-                            .text_size(px(11.0))
-                            .line_height(px(17.0))
-                            .text_color(rgb(0x9ca3af))
-                            .text_center(),
-                    )
-                    .child(
-                        text("不在白名单？在公众号发送「/emby」完成 Emby 注册后即可使用。")
-                            .text_size(px(11.0))
-                            .line_height(px(17.0))
-                            .text_color(rgb(0x9ca3af))
-                            .text_center(),
-                    ),
+                view().items_center().child(
+                    text("支持公众号白名单，或在公众号发送「/emby」注册后登录")
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(rgb(SUBTLE))
+                        .text_center(),
+                ),
             ),
     )
 }
 
 fn main_screen(s: State) -> impl IntoElement {
     // 请求属于登录后的页面，不随登录表单卸载而取消。
+    load_trending(s, s.home_category.get(), false);
     load_subscriptions(s);
     view()
         .flex_1()
         .child(
             view()
                 .flex_1()
+                .child(when(move || s.tab.get() == Tab::Home, move || home_screen(s)))
                 .child(when(move || s.tab.get() == Tab::Subscriptions, move || subscriptions_screen(s)))
                 .child(when(move || s.tab.get() == Tab::Emby, move || emby_screen(s)))
                 .child(when(move || s.tab.get() == Tab::Search, move || search_screen(s)))
@@ -945,13 +1120,23 @@ fn main_screen(s: State) -> impl IntoElement {
 fn bottom_nav(s: State) -> impl IntoElement {
     view()
         .flex_row()
-        .gap(px(4.0))
+        .gap(px(2.0))
         .border_t_1()
         .border_t_color(rgb(BORDER))
         .bg(rgb(CARD))
-        .px(px(8.0))
-        .pt(px(7.0))
-        .pb(px(10.0))
+        .px(px(6.0))
+        .pt(px(8.0))
+        .pb(px(20.0))
+        .child(nav_item(
+            "首页",
+            move || s.tab.get() == Tab::Home,
+            move || {
+                s.tab.set(Tab::Home);
+                if !s.home_loaded.get() {
+                    load_trending(s, s.home_category.get(), false);
+                }
+            },
+        ))
         .child(nav_item(
             "订阅",
             move || s.tab.get() == Tab::Subscriptions,
@@ -994,9 +1179,9 @@ fn nav_item(
         .rounded(px(12.0))
         .bg(move || {
             if active_bg() {
-                rgb(0xecfdf5)
+                rgb(ACCENT_SOFT)
             } else {
-                rgb(0xffffff)
+                rgb(CARD)
             }
         })
         .active(|style| style.opacity(0.6))
@@ -1004,20 +1189,20 @@ fn nav_item(
         .child(
             view()
                 .h(px(3.0))
-                .w(px(16.0))
+                .w(px(18.0))
                 .rounded(px(2.0))
                 .bg(move || {
                     if active_dot() {
                         rgb(ACCENT)
                     } else {
-                        rgb(0xffffff)
+                        rgb(CARD)
                     }
                 }),
         )
         .child(
             text(label)
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if active() {
                         rgb(ACCENT_DARK)
@@ -1028,16 +1213,428 @@ fn nav_item(
         )
 }
 
+// ---------- Home screen (Trending movies & TV) ----------
+
+fn trending_category_label(category: &str) -> &'static str {
+    match category {
+        "movie" => "热门电影",
+        "tv" => "热门剧集",
+        "showing" => "正在热映",
+        _ => "全部热门",
+    }
+}
+
+fn is_candidate_subscribed(s: State, candidate: &Candidate) -> bool {
+    let subs = s.subs.get();
+    let cand_id = candidate.media_id.trim();
+    let cand_title = candidate.title.trim();
+    subs.iter().any(|sub| {
+        if !cand_id.is_empty() {
+            if let Some(sub_id) = sub.media_id.as_deref() {
+                if sub_id.trim() == cand_id {
+                    return true;
+                }
+            }
+        }
+        !cand_title.is_empty() && sub.name.trim() == cand_title
+    })
+}
+
+fn candidate_key(item: &Candidate) -> String {
+    format!(
+        "{}|{}|{}|{}|{:?}",
+        item.media_source, item.media_id, item.title, item.year, item.poster
+    )
+}
+
+fn home_screen(s: State) -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(page_header(
+            "热门影视",
+            move || {
+                let label = trending_category_label(&s.home_category.get());
+                let count = s.home_items.get().len();
+                if count > 0 {
+                    format!("{label} · 共 {count} 部")
+                } else {
+                    format!("{label} · 发现电影与剧集")
+                }
+            },
+            move || load_trending(s, s.home_category.get(), true),
+        ))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(7.0))
+                .px(px(18.0))
+                .pb(px(10.0))
+                .child(choice_chip(
+                    String::from("全部热门"),
+                    s.home_category,
+                    String::from("all"),
+                    move || load_trending(s, String::from("all"), false),
+                ))
+                .child(choice_chip(
+                    String::from("热门电影"),
+                    s.home_category,
+                    String::from("movie"),
+                    move || load_trending(s, String::from("movie"), false),
+                ))
+                .child(choice_chip(
+                    String::from("热门剧集"),
+                    s.home_category,
+                    String::from("tv"),
+                    move || load_trending(s, String::from("tv"), false),
+                ))
+                .child(choice_chip(
+                    String::from("正在热映"),
+                    s.home_category,
+                    String::from("showing"),
+                    move || load_trending(s, String::from("showing"), false),
+                )),
+        )
+        .child(error_banner(s.home_error, move || {
+            load_trending(s, s.home_category.get(), true)
+        }))
+        .child(when(
+            move || s.home_loading.get() && s.home_items.get().is_empty(),
+            move || loading_hint("正在获取热门影视…"),
+        ))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .px(px(18.0))
+                    .pb(px(24.0))
+                    .gap(px(12.0))
+                    .child(when(
+                        move || s.home_unsupported.get(),
+                        move || {
+                            view()
+                                .gap(px(12.0))
+                                .rounded(px(16.0))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(CARD))
+                                .p(px(18.0))
+                                .child(
+                                    text("服务端插件待升级")
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT)),
+                                )
+                                .child(
+                                    text("更新 MoviePilot 里的「公众号订阅」插件到 v1.0.5 及以上版本后，首页将自动展示 TMDB / 豆瓣热门影视。")
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(MUTED)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .px(px(14.0))
+                                                .py(px(8.0))
+                                                .rounded(px(10.0))
+                                                .bg(rgb(ACCENT))
+                                                .active(|style| style.opacity(0.8))
+                                                .on_press(move || s.tab.set(Tab::Search))
+                                                .child(
+                                                    text("去搜索订阅")
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xffffff)),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .px(px(14.0))
+                                                .py(px(8.0))
+                                                .rounded(px(10.0))
+                                                .border_1()
+                                                .border_color(rgb(BORDER))
+                                                .bg(rgb(CARD))
+                                                .active(|style| style.opacity(0.75))
+                                                .on_press(move || s.tab.set(Tab::Subscriptions))
+                                                .child(
+                                                    text("查看订阅")
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT)),
+                                                ),
+                                        ),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            s.home_loaded.get()
+                                && !s.home_loading.get()
+                                && !s.home_unsupported.get()
+                                && s.home_items.get().is_empty()
+                                && s.home_error.get().trim().is_empty()
+                        },
+                        move || {
+                            empty_state(
+                                "🔥",
+                                "暂无热门影视数据",
+                                "可切换其他分类，或点击右上角刷新重试。",
+                            )
+                        },
+                    ))
+                    .child(each(
+                        move || two_col_rows(s.home_items.get()),
+                        |(first, second)| match second {
+                            Some(sec) => format!("{}##{}", candidate_key(first), candidate_key(sec)),
+                            None => candidate_key(first),
+                        },
+                        move |pair, _| {
+                            let (first, second) = pair.get();
+                            view()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(trending_grid_card(s, first)),
+                                )
+                                .child(match second {
+                                    Some(item) => view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(trending_grid_card(s, item)),
+                                    None => view().flex_1().min_w(px(0.0)),
+                                })
+                        },
+                    )),
+            ),
+        )
+}
+
+fn trending_grid_card(s: State, candidate: Candidate) -> impl IntoElement {
+    let busy = signal(false);
+    let feedback = signal(String::new());
+    let feedback_ok = signal(true);
+    let is_tv = candidate.media_type == "电视剧";
+    let can_direct_sub = !candidate.media_id.trim().is_empty()
+        && !candidate.media_source.trim().is_empty();
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !candidate.year.trim().is_empty() {
+        meta_parts.push(candidate.year.clone());
+    }
+    let media_label = localize_media_type(&candidate.media_type);
+    if !media_label.is_empty() && media_label != "未知" {
+        meta_parts.push(media_label);
+    }
+    let meta = meta_parts.join(" · ");
+    let vote = vote_text(candidate.vote);
+
+    let title_for_poster = candidate.title.clone();
+    let title_for_text = candidate.title.clone();
+    let cand_for_sub_check = candidate.clone();
+    let cand_for_sub_btn = candidate.clone();
+    let cand_for_label = candidate.clone();
+
+    let mut meta_row = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(4.0))
+        .child(
+            text(meta)
+                .number_of_lines(1u32)
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED)),
+        );
+    if !vote.is_empty() {
+        meta_row = meta_row.child(
+            text(vote)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(AMBER)),
+        );
+    }
+
+    view()
+        .gap(px(6.0))
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(CARD))
+        .p(px(8.0))
+        .child(
+            view()
+                .active(|style| style.opacity(0.85))
+                .on_press(move || open_in_search(s, title_for_poster.clone()))
+                .child(grid_poster(candidate.poster.as_deref(), &candidate.title)),
+        )
+        .child(
+            view()
+                .gap(px(3.0))
+                .child(
+                    view()
+                        .active(|style| style.opacity(0.75))
+                        .on_press(move || open_in_search(s, title_for_text.clone()))
+                        .child(
+                            text(candidate.title.clone())
+                                .number_of_lines(1u32)
+                                .text_size(px(13.0))
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT)),
+                        ),
+                )
+                .child(meta_row),
+        )
+        .child(
+            view()
+                .h(px(32.0))
+                .w_full()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.0))
+                .bg(move || {
+                    if is_candidate_subscribed(s, &cand_for_sub_check) {
+                        rgb(ACCENT_SOFT)
+                    } else {
+                        rgb(ACCENT)
+                    }
+                })
+                .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
+                .active(|style| style.opacity(0.78))
+                .on_press(move || {
+                    if busy.get() || is_candidate_subscribed(s, &cand_for_sub_btn) {
+                        return;
+                    }
+                    if !can_direct_sub {
+                        open_in_search(s, cand_for_sub_btn.title.clone());
+                        return;
+                    }
+                    let season = if is_tv { Some(1) } else { None };
+                    subscribe_candidate(
+                        s,
+                        cand_for_sub_btn.clone(),
+                        season,
+                        busy,
+                        feedback,
+                        feedback_ok,
+                    );
+                })
+                .child(
+                    text(move || {
+                        if busy.get() {
+                            String::from("处理中…")
+                        } else if is_candidate_subscribed(s, &cand_for_label) {
+                            String::from("已订阅")
+                        } else if can_direct_sub {
+                            String::from("一键订阅")
+                        } else {
+                            String::from("去搜索")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if is_candidate_subscribed(s, &candidate) {
+                            rgb(ACCENT_DARK)
+                        } else {
+                            rgb(0xffffff)
+                        }
+                    }),
+                ),
+        )
+        .child(when(
+            move || !feedback.get().trim().is_empty(),
+            move || {
+                text(move || feedback.get())
+                    .number_of_lines(2u32)
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .text_color(move || {
+                        if feedback_ok.get() {
+                            rgb(ACCENT_DARK)
+                        } else {
+                            rgb(DANGER)
+                        }
+                    })
+            },
+        ))
+}
+
 // ---------- Subscriptions screen ----------
+
+fn subscription_key(item: &Subscription) -> String {
+    format!(
+        "{:?}|{}|{}|{}|{:?}|{:?}",
+        item.id, item.state, item.last_update, item.date, item.total_episode, item.lack_episode
+    )
+}
 
 fn subscriptions_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
-        .child(page_header(
-            "我的订阅",
-            move || format!("共 {} 部订阅", s.subs.get().len()),
-            move || load_subscriptions(s),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_end()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(18.0))
+                .pt(px(16.0))
+                .pb(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(3.0))
+                        .child(
+                            text("我的订阅")
+                                .text_size(px(24.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(
+                            text(move || format!("共 {} 部订阅", s.subs.get().len()))
+                                .number_of_lines(1u32)
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(CARD))
+                                .active(|style| style.opacity(0.65))
+                                .on_press(move || toggle_subs_view(s))
+                                .child(
+                                    text(move || {
+                                        if s.subs_grid.get() {
+                                            "列表视图"
+                                        } else {
+                                            "网格视图"
+                                        }
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT)),
+                                ),
+                        )
+                        .child(text_link("刷新", move || load_subscriptions(s))),
+                ),
+        )
         .child(error_banner(s.subs_error, move || load_subscriptions(s)))
         .child(when(
             move || s.subs_loading.get() && s.subs.get().is_empty(),
@@ -1061,7 +1658,7 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                 .child(empty_state(
                                     "🍿",
                                     "还没有订阅",
-                                    "去搜索一部想看的电影或剧集，添加后会自动追更。",
+                                    "去首页热门影视或搜索挑一部想看的电影和剧集吧。",
                                 ))
                                 .child(
                                     view()
@@ -1080,46 +1677,167 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                 )
                         },
                     ))
-                    .child(each(
-                        move || s.subs.get(),
-                        |item| {
-                            format!(
-                                "{:?}|{}|{}|{}|{:?}|{:?}",
-                                item.id,
-                                item.state,
-                                item.last_update,
-                                item.date,
-                                item.total_episode,
-                                item.lack_episode
-                            )
+                    .child(when(
+                        move || s.subs_grid.get(),
+                        move || {
+                            view().gap(px(10.0)).child(each(
+                                move || two_col_rows(s.subs.get()),
+                                |(first, second)| match second {
+                                    Some(sec) => {
+                                        format!("{}##{}", subscription_key(first), subscription_key(sec))
+                                    }
+                                    None => subscription_key(first),
+                                },
+                                move |pair, _| {
+                                    let (first, second) = pair.get();
+                                    view()
+                                        .flex_row()
+                                        .gap(px(10.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(subscription_grid_card(first)),
+                                        )
+                                        .child(match second {
+                                            Some(item) => view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(subscription_grid_card(item)),
+                                            None => view().flex_1().min_w(px(0.0)),
+                                        })
+                                },
+                            ))
                         },
-                        move |item, _| subscription_card(item.get()),
+                    ))
+                    .child(when(
+                        move || !s.subs_grid.get(),
+                        move || {
+                            view().gap(px(10.0)).child(each(
+                                move || s.subs.get(),
+                                subscription_key,
+                                move |item, _| subscription_card(item.get()),
+                            ))
+                        },
                     )),
             ),
         )
 }
 
-fn subscription_card(sub: Subscription) -> impl IntoElement {
-    let mut meta = String::new();
-    if !sub.year.is_empty() {
-        meta.push_str(&sub.year);
-        meta.push_str(" · ");
+fn subscription_grid_card(sub: Subscription) -> impl IntoElement {
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !sub.year.trim().is_empty() {
+        meta_parts.push(sub.year.clone());
     }
-    meta.push_str(if sub.media_type.is_empty() {
-        "未知"
+    if !sub.media_type.trim().is_empty() {
+        meta_parts.push(sub.media_type.clone());
+    }
+    if sub.media_type == "电视剧" {
+        if let Some(season) = sub.season {
+            meta_parts.push(format!("第 {season} 季"));
+        }
+    }
+    let meta = meta_parts.join(" · ");
+    let vote = vote_text(sub.vote);
+    let progress = match (sub.total_episode, sub.lack_episode) {
+        (Some(total), Some(lack)) if total > 0 => {
+            format!("已更新 {}/{} 集", (total - lack).max(0), total)
+        }
+        (Some(total), _) if total > 0 => format!("目标 {total} 集"),
+        (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
+        _ => String::new(),
+    };
+    let title = if sub.name.trim().is_empty() {
+        String::from("未命名订阅")
     } else {
-        &sub.media_type
+        sub.name.clone()
+    };
+
+    let mut info = view().gap(px(4.0)).child(
+        text(title.clone())
+            .number_of_lines(1u32)
+            .text_size(px(13.0))
+            .line_height(px(18.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(TEXT)),
+    );
+    if !meta.is_empty() {
+        info = info.child(
+            text(meta)
+                .number_of_lines(1u32)
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED)),
+        );
+    }
+    if !sub.state.trim().is_empty() || !vote.is_empty() {
+        let mut badge_row = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0));
+        if !sub.state.trim().is_empty() {
+            badge_row = badge_row.child(
+                view()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .bg(rgb(ACCENT_SOFT))
+                    .child(
+                        text(sub.state.clone())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(ACCENT_DARK)),
+                    ),
+            );
+        }
+        if !vote.is_empty() {
+            badge_row = badge_row.child(
+                text(vote)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(AMBER)),
+            );
+        }
+        info = info.child(badge_row);
+    }
+    if !progress.is_empty() {
+        info = info.child(
+            text(progress)
+                .number_of_lines(1u32)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(ACCENT_DARK)),
+        );
+    }
+
+    view()
+        .gap(px(7.0))
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(CARD))
+        .p(px(8.0))
+        .child(grid_poster(sub.poster.as_deref(), &title))
+        .child(info)
+}
+
+fn subscription_card(sub: Subscription) -> impl IntoElement {
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !sub.year.trim().is_empty() {
+        meta_parts.push(sub.year.clone());
+    }
+    meta_parts.push(if sub.media_type.trim().is_empty() {
+        String::from("未知")
+    } else {
+        sub.media_type.clone()
     });
     if sub.media_type == "电视剧" {
         if let Some(season) = sub.season {
-            meta.push_str(&format!(" · 第 {season} 季"));
+            meta_parts.push(format!("第 {season} 季"));
         }
     }
+    let meta = meta_parts.join(" · ");
     let vote = vote_text(sub.vote);
-    if !vote.is_empty() {
-        meta.push_str(" · ");
-        meta.push_str(&vote);
-    }
     let progress = match (sub.total_episode, sub.lack_episode) {
         (Some(total), Some(lack)) if total > 0 => {
             format!("已更新 {}/{} 集", (total - lack).max(0), total)
@@ -1129,37 +1847,53 @@ fn subscription_card(sub: Subscription) -> impl IntoElement {
         _ => String::new(),
     };
 
-    let mut info = view()
+    let mut header_row = view().flex_row().items_start().gap(px(8.0)).child(
+        text(if sub.name.is_empty() {
+            String::from("未命名订阅")
+        } else {
+            sub.name.clone()
+        })
         .flex_1()
-        .gap(px(4.0))
-        .child(
+        .number_of_lines(2u32)
+        .text_size(px(15.0))
+        .line_height(px(20.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT)),
+    );
+    if !sub.state.trim().is_empty() {
+        header_row = header_row.child(
             view()
-                .flex_row()
-                .items_start()
-                .gap(px(8.0))
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(999.0))
+                .bg(rgb(ACCENT_SOFT))
                 .child(
-                    text(if sub.name.is_empty() {
-                        String::from("未命名订阅")
-                    } else {
-                        sub.name.clone()
-                    })
-                    .flex_1()
-                    .number_of_lines(2u32)
-                    .text_size(px(15.0))
-                    .line_height(px(20.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT)),
+                    text(sub.state.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ACCENT_DARK)),
                 ),
         );
-    if !sub.state.is_empty() {
-        info = info.child(
-            text(format!("状态：{}", sub.state))
+    }
+
+    let mut meta_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(text(meta).text_size(px(11.0)).text_color(rgb(MUTED)));
+    if !vote.is_empty() {
+        meta_row = meta_row.child(
+            text(vote)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_DARK)),
+                .text_color(rgb(AMBER)),
         );
     }
-    info = info.child(text(meta).text_size(px(11.0)).text_color(rgb(MUTED)));
+
+    let mut info = view().flex_1().gap(px(5.0)).child(header_row).child(meta_row);
+
     if !progress.is_empty() {
         info = info.child(
             text(progress)
@@ -1186,7 +1920,7 @@ fn subscription_card(sub: Subscription) -> impl IntoElement {
         info = info.child(
             text(format!("更新于 {updated}"))
                 .text_size(px(11.0))
-                .text_color(rgb(0x9ca3af)),
+                .text_color(rgb(SUBTLE)),
         );
     }
 
@@ -1198,7 +1932,7 @@ fn subscription_card(sub: Subscription) -> impl IntoElement {
         .border_color(rgb(BORDER))
         .bg(rgb(CARD))
         .p(px(12.0))
-        .child(poster_box(sub.poster.as_deref(), 68.0, 102.0))
+        .child(poster_box(sub.poster.as_deref(), 72.0, 108.0))
         .child(info)
 }
 
@@ -1241,26 +1975,29 @@ fn emby_screen(s: State) -> impl IntoElement {
                     .gap(px(8.0))
                     .px(px(18.0))
                     .pb(px(8.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(7.0))
-                            .child(each(
-                                move || s.emby_servers.get(),
-                                |server| server.name.clone(),
-                                move |server, _| {
-                                    let item = server.get();
-                                    let name = item.name.clone();
-                                    choice_chip(
-                                        item.name.clone(),
-                                        s.selected_server,
-                                        item.name.clone(),
-                                        move || select_emby_server(s, name.clone()),
-                                    )
-                                },
-                            )),
-                    )
+                    .child(when(
+                        move || s.emby_servers.get().len() > 1,
+                        move || {
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(7.0))
+                                .child(each(
+                                    move || s.emby_servers.get(),
+                                    |server| server.name.clone(),
+                                    move |server, _| {
+                                        let item = server.get();
+                                        let name = item.name.clone();
+                                        choice_chip(
+                                            item.name.clone(),
+                                            s.selected_server,
+                                            item.name.clone(),
+                                            move || select_emby_server(s, name.clone()),
+                                        )
+                                    },
+                                ))
+                        },
+                    ))
                     .child(
                         view()
                             .flex_row()
@@ -1439,91 +2176,92 @@ fn emby_screen(s: State) -> impl IntoElement {
                             )
                         },
                     ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(10.0))
-                            .child(each(
-                                move || s.emby_items.get(),
-                                |item| {
-                                    format!(
-                                        "{}|{}|{}|{:?}|{}|{}|{:?}|{:?}",
-                                        item.item_id,
-                                        item.server,
-                                        item.title,
-                                        item.image,
-                                        item.year,
-                                        item.media_type,
-                                        item.season_number,
-                                        item.episode_number
-                                    )
-                                },
-                                move |item, _| emby_grid_card(item.get()),
-                            )),
-                    ),
+                    .child(each(
+                        move || two_col_rows(s.emby_items.get()),
+                        |(first, second)| match second {
+                            Some(sec) => format!("{}##{}", emby_item_key(first), emby_item_key(sec)),
+                            None => emby_item_key(first),
+                        },
+                        move |pair, _| {
+                            let (first, second) = pair.get();
+                            view()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(emby_grid_card(first)),
+                                )
+                                .child(match second {
+                                    Some(item) => view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(emby_grid_card(item)),
+                                    None => view().flex_1().min_w(px(0.0)),
+                                })
+                        },
+                    )),
             ),
         )
 }
 
-fn emby_grid_card(item: EmbyCard) -> impl IntoElement {
-    let mut poster = view()
-        .w(percentage(100.0))
-        .aspect_ratio(2.0 / 3.0)
-        .rounded(px(14.0))
-        .overflow_hidden()
-        .bg(rgb(0xe5e7eb))
-        .items_center()
-        .justify_center();
-    if let Some(url) = image_url(item.image.as_deref()) {
-        poster = poster.child(
-            image(url)
-                .w_full()
-                .h_full()
-                .object_fit(ResizeMode::Cover),
-        );
-    } else {
-        poster = poster.child(
-            text(item.title.clone())
-                .number_of_lines(3u32)
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_center()
-                .text_color(rgb(MUTED)),
-        );
-    }
+fn emby_item_key(item: &EmbyCard) -> String {
+    format!(
+        "{}|{}|{}|{:?}|{}|{}|{:?}|{:?}",
+        item.item_id,
+        item.server,
+        item.title,
+        item.image,
+        item.year,
+        item.media_type,
+        item.season_number,
+        item.episode_number
+    )
+}
 
+fn localize_media_type(raw: &str) -> String {
+    match raw.trim() {
+        "Movie" | "movie" => String::from("电影"),
+        "Series" | "series" => String::from("剧集"),
+        "Episode" | "episode" => String::from("单集"),
+        "Season" | "season" => String::from("季"),
+        other => other.to_owned(),
+    }
+}
+
+fn emby_grid_card(item: EmbyCard) -> impl IntoElement {
     let mut meta_parts: Vec<String> = Vec::new();
     if !item.year.trim().is_empty() {
         meta_parts.push(item.year.clone());
     }
-    if !item.media_type.trim().is_empty() {
-        meta_parts.push(item.media_type.clone());
+    let media_label = localize_media_type(&item.media_type);
+    if !media_label.is_empty() {
+        meta_parts.push(media_label);
     }
-    if let Some(season) = item.season_number {
-        if season > 0 {
-            meta_parts.push(format!("S{season}"));
+    let subtitle = item.subtitle.trim();
+    if !subtitle.is_empty() {
+        meta_parts.push(subtitle.to_owned());
+    } else {
+        match (
+            item.season_number.filter(|v| *v > 0),
+            item.episode_number.filter(|v| *v > 0),
+        ) {
+            (Some(s), Some(e)) => meta_parts.push(format!("S{s}E{e}")),
+            (Some(s), None) => meta_parts.push(format!("第 {s} 季")),
+            (None, Some(e)) => meta_parts.push(format!("第 {e} 集")),
+            (None, None) => {}
         }
     }
-    if let Some(episode) = item.episode_number {
-        if episode > 0 {
-            meta_parts.push(format!("E{episode}"));
-        }
-    }
-    let mut meta = meta_parts.join(" · ");
-    if !item.subtitle.trim().is_empty() {
-        if !meta.is_empty() {
-            meta.push_str(" · ");
-        }
-        meta.push_str(item.subtitle.trim());
-    }
+    let meta = meta_parts.join(" · ");
     let rating = vote_text(item.rating);
     let progress = item
         .played_percentage
+        .or(item.percent)
         .filter(|value| *value > 0.0)
         .map(|value| format!("已看 {}%", value.round() as i64));
 
-    let mut info = view().gap(px(2.0)).child(
+    let mut info = view().gap(px(3.0)).child(
         text(item.title.clone())
             .number_of_lines(2u32)
             .text_size(px(13.0))
@@ -1539,27 +2277,35 @@ fn emby_grid_card(item: EmbyCard) -> impl IntoElement {
                 .text_color(rgb(MUTED)),
         );
     }
-    if !rating.is_empty() {
-        info = info.child(
-            text(rating)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xd97706)),
-        );
-    }
-    if let Some(progress) = progress {
-        info = info.child(
-            text(progress)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_DARK)),
-        );
+    if !rating.is_empty() || progress.is_some() {
+        let mut foot = view().flex_row().items_center().gap(px(8.0));
+        if !rating.is_empty() {
+            foot = foot.child(
+                text(rating)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(AMBER)),
+            );
+        }
+        if let Some(progress) = progress {
+            foot = foot.child(
+                text(progress)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(ACCENT_DARK)),
+            );
+        }
+        info = info.child(foot);
     }
 
     view()
-        .w(percentage(48.0))
-        .gap(px(6.0))
-        .child(poster)
+        .gap(px(7.0))
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(CARD))
+        .p(px(8.0))
+        .child(grid_poster(item.image.as_deref(), &item.title))
         .child(info)
 }
 
@@ -1710,31 +2456,30 @@ fn search_screen(s: State) -> impl IntoElement {
 
 fn search_how_to(s: State) -> impl IntoElement {
     view()
-        .gap(px(8.0))
-        .rounded(px(18.0))
+        .gap(px(10.0))
+        .rounded(px(16.0))
         .border_1()
-        .border_color(rgb(0xd1fae5))
-        .border_dashed()
+        .border_color(rgb(BORDER))
         .bg(rgb(CARD))
         .px(px(16.0))
         .py(px(16.0))
         .child(
             text("怎么用")
-                .text_size(px(15.0))
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(TEXT)),
         )
         .child(
-            text("输入片名搜索，选择电影或具体季数后点击「添加订阅」。添加成功后，MoviePilot 会自动寻找资源并下载入库。")
+            text("输入片名搜索电影或剧集，选择季数后一键添加到 MoviePilot 自动追更。")
                 .text_size(px(12.0))
-                .line_height(px(19.0))
+                .line_height(px(18.0))
                 .text_color(rgb(MUTED)),
         )
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(7.0))
+                .gap(px(8.0))
                 .child(quick_search_chip(s, "三体"))
                 .child(quick_search_chip(s, "沙丘"))
                 .child(quick_search_chip(s, "繁花")),
@@ -1783,8 +2528,23 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         candidate.media_type.clone()
     });
     let vote = vote_text(candidate.vote);
+    let mut meta_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(meta_parts.join(" · "))
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED)),
+        );
     if !vote.is_empty() {
-        meta_parts.push(vote);
+        meta_row = meta_row.child(
+            text(vote)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(AMBER)),
+        );
     }
 
     let mut info = view()
@@ -1798,11 +2558,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(TEXT)),
         )
-        .child(
-            text(meta_parts.join(" · "))
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED)),
-        );
+        .child(meta_row);
     if !candidate.overview.trim().is_empty() {
         info = info.child(
             text(candidate.overview.clone())
@@ -1949,69 +2705,216 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
 
 // ---------- Profile screen ----------
 
+fn is_real_emby_user(user: &User) -> bool {
+    let name = user.username.trim();
+    !name.is_empty() && name != "已授权用户"
+}
+
+fn resolved_server_name(s: State) -> String {
+    if let Some(user) = s.user.get() {
+        let server = user.server.trim();
+        if !server.is_empty() {
+            return server.to_owned();
+        }
+    }
+    let servers = s.emby_servers.get();
+    if !servers.is_empty() {
+        return servers
+            .into_iter()
+            .map(|server| server.name)
+            .collect::<Vec<_>>()
+            .join(" / ");
+    }
+    String::new()
+}
+
+fn profile_stat_card(
+    value: impl IntoReactive<SharedString> + 'static,
+    label: impl IntoReactive<SharedString> + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_1()
+        .gap(px(4.0))
+        .rounded(px(16.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(CARD))
+        .px(px(14.0))
+        .py(px(14.0))
+        .active(|style| style.opacity(0.75))
+        .on_press(on_press)
+        .child(
+            text(value)
+                .text_size(px(22.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(TEXT)),
+        )
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .text_color(rgb(MUTED)),
+        )
+}
+
+fn profile_info_row(
+    label: &'static str,
+    value: impl IntoReactive<SharedString> + 'static,
+    accent: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .py(px(9.0))
+        .child(
+            text(label)
+                .text_size(px(13.0))
+                .text_color(rgb(MUTED)),
+        )
+        .child(
+            text(value)
+                .number_of_lines(1u32)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if accent() { rgb(ACCENT_DARK) } else { rgb(TEXT) }),
+        )
+}
+
 fn wechat_account(s: State) -> impl IntoElement {
     let confirming = signal(false);
     let error = signal(String::new());
-    view().gap(px(8.0)).rounded(px(18.0)).bg(rgb(CARD)).p(px(16.0))
-        .child(text("微信一键登录已开启").text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)))
-        .child(text(move || if confirming.get() {
-            "解除后，所有通过此关联登录的设备都会退出。下次需重新输入绑定码。"
-        } else {
-            "退出登录会保留关联，换手机后可用同一个微信号登录。"
-        }).text_xs().text_color(rgb(MUTED)))
-        .child(view().flex_row().items_center().justify_between()
-            .child(view().py(px(8.0)).on_press(move || {
-                if s.logout_busy.get() { return; }
-                if !confirming.get() {
-                    confirming.set(true);
-                    return;
+    view()
+        .gap(px(8.0))
+        .rounded(px(16.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(CARD))
+        .px(px(16.0))
+        .py(px(14.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("微信一键登录")
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT)),
+                )
+                .child(
+                    view()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(ACCENT_SOFT))
+                        .child(
+                            text("已开启")
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ACCENT_DARK)),
+                        ),
+                ),
+        )
+        .child(
+            text(move || {
+                if confirming.get() {
+                    "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。"
+                } else {
+                    "下次打开免绑定码登录；退出登录会保留微信关联。"
                 }
-                s.logout_busy.set(true);
-                error.set(String::new());
-                let token = s.token.get();
-                let _ = spawn(async move {
-                    match api::unlink(&token).await {
-                        Ok(_) => clear_session(s),
-                        Err(err) if err.unauthorized => { handle_unauthorized(s, err); }
-                        Err(err) => {
-                            s.logout_busy.set(false);
-                            error.set(err.message);
-                        }
-                    }
-                });
-            }).child(text(move || if confirming.get() { "确认解除" } else { "解除微信关联" })
-                .text_sm().text_color(rgb(DANGER))))
-            .child(when(move || confirming.get(), move || text_link("取消", move || {
-                if !s.logout_busy.get() { confirming.set(false); error.set(String::new()); }
-            }))))
-        .child(when(move || !error.get().is_empty(), move || text(move || error.get()).text_xs().text_color(rgb(DANGER))))
+            })
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(rgb(MUTED)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .py(px(6.0))
+                        .active(|style| style.opacity(0.6))
+                        .on_press(move || {
+                            if s.logout_busy.get() {
+                                return;
+                            }
+                            if !confirming.get() {
+                                confirming.set(true);
+                                return;
+                            }
+                            s.logout_busy.set(true);
+                            error.set(String::new());
+                            let token = s.token.get();
+                            let _ = spawn(async move {
+                                match api::unlink(&token).await {
+                                    Ok(_) => clear_session(s),
+                                    Err(err) if err.unauthorized => {
+                                        handle_unauthorized(s, err);
+                                    }
+                                    Err(err) => {
+                                        s.logout_busy.set(false);
+                                        error.set(err.message);
+                                    }
+                                }
+                            });
+                        })
+                        .child(
+                            text(move || {
+                                if confirming.get() {
+                                    "确认解除"
+                                } else {
+                                    "解除微信关联"
+                                }
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(DANGER)),
+                        ),
+                )
+                .child(when(
+                    move || confirming.get(),
+                    move || {
+                        text_link("取消", move || {
+                            if !s.logout_busy.get() {
+                                confirming.set(false);
+                                error.set(String::new());
+                            }
+                        })
+                    },
+                )),
+        )
+        .child(when(
+            move || !error.get().is_empty(),
+            move || {
+                text(move || error.get())
+                    .text_size(px(12.0))
+                    .text_color(rgb(DANGER))
+            },
+        ))
 }
 
 fn profile_screen(s: State) -> impl IntoElement {
     cleanup(move || s.logout_busy.set(false));
-    let username = s
-        .user
-        .get()
-        .map(|user| user.username)
-        .unwrap_or_default();
-    let server = s
-        .user
-        .get()
-        .map(|user| user.server)
-        .unwrap_or_default();
-    let initial = username
-        .chars()
-        .next()
-        .map(|ch| ch.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| String::from("E"));
 
     view()
         .flex_1()
         .child(page_header(
             "我的",
-            "Emby 账号与门户设置",
+            move || {
+                if s.profile_loading.get() {
+                    String::from("正在刷新账号信息…")
+                } else {
+                    String::from("个人账号与授权状态")
+                }
+            },
             move || refresh_profile(s),
         ))
+        .child(error_banner(s.profile_error, move || refresh_profile(s)))
         .child(
             scroll().flex_1().child(
                 view()
@@ -2022,7 +2925,7 @@ fn profile_screen(s: State) -> impl IntoElement {
                         view()
                             .flex_row()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(14.0))
                             .rounded(px(18.0))
                             .border_1()
                             .border_color(rgb(BORDER))
@@ -2030,111 +2933,247 @@ fn profile_screen(s: State) -> impl IntoElement {
                             .p(px(16.0))
                             .child(
                                 view()
-                                    .h(px(52.0))
-                                    .w(px(52.0))
+                                    .h(px(54.0))
+                                    .w(px(54.0))
+                                    .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(999.0))
                                     .bg(rgb(ACCENT))
                                     .child(
-                                        text(initial)
-                                            .text_size(px(22.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xffffff)),
+                                        text(move || {
+                                            s.user
+                                                .get()
+                                                .and_then(|u| {
+                                                    u.username.trim().chars().next().map(|ch| {
+                                                        ch.to_uppercase().collect::<String>()
+                                                    })
+                                                })
+                                                .unwrap_or_else(|| String::from("E"))
+                                        })
+                                        .text_size(px(22.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff)),
                                     ),
                             )
                             .child(
                                 view()
                                     .flex_1()
-                                    .gap(px(4.0))
+                                    .gap(px(5.0))
                                     .child(
-                                        text(if username.trim().is_empty() {
-                                            String::from("Emby 用户")
-                                        } else {
-                                            username
-                                        })
-                                        .number_of_lines(1u32)
-                                        .text_size(px(17.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT)),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                text(move || {
+                                                    let name = s
+                                                        .user
+                                                        .get()
+                                                        .map(|u| u.username.trim().to_owned())
+                                                        .unwrap_or_default();
+                                                    if name.is_empty() {
+                                                        String::from("Emby 用户")
+                                                    } else {
+                                                        name
+                                                    }
+                                                })
+                                                .number_of_lines(1u32)
+                                                .text_size(px(18.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(TEXT)),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_shrink_0()
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(move || {
+                                                        if s.user
+                                                            .get()
+                                                            .as_ref()
+                                                            .is_some_and(is_real_emby_user)
+                                                        {
+                                                            rgb(ACCENT_SOFT)
+                                                        } else {
+                                                            rgb(0xf3f4f6)
+                                                        }
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            if s.user
+                                                                .get()
+                                                                .as_ref()
+                                                                .is_some_and(is_real_emby_user)
+                                                            {
+                                                                "Emby 账号"
+                                                            } else {
+                                                                "白名单授权"
+                                                            }
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || {
+                                                            if s.user
+                                                                .get()
+                                                                .as_ref()
+                                                                .is_some_and(is_real_emby_user)
+                                                            {
+                                                                rgb(ACCENT_DARK)
+                                                            } else {
+                                                                rgb(MUTED)
+                                                            }
+                                                        }),
+                                                    ),
+                                            ),
                                     )
                                     .child(
-                                        text(if server.trim().is_empty() {
-                                            String::from("已授权门户访问")
-                                        } else {
-                                            format!("Emby 服务器：{server}")
+                                        text(move || {
+                                            let server = resolved_server_name(s);
+                                            if !server.is_empty() {
+                                                format!("Emby 服务器：{server}")
+                                            } else if s
+                                                .user
+                                                .get()
+                                                .as_ref()
+                                                .is_some_and(is_real_emby_user)
+                                            {
+                                                String::from("已关联 Emby 账号")
+                                            } else {
+                                                String::from("在公众号发送 /emby 可绑定个人 Emby 账号")
+                                            }
                                         })
+                                        .number_of_lines(2u32)
                                         .text_size(px(12.0))
+                                        .line_height(px(17.0))
                                         .text_color(rgb(MUTED)),
-                                    )
-                                    .child(
-                                        text("Emby 门户会话有效")
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(ACCENT_DARK)),
                                     ),
                             ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(10.0))
+                            .child(profile_stat_card(
+                                move || s.subs.get().len().to_string(),
+                                "当前订阅",
+                                move || s.tab.set(Tab::Subscriptions),
+                            ))
+                            .child(profile_stat_card(
+                                move || {
+                                    if s.emby_loaded.get() {
+                                        s.emby_libraries.get().len().to_string()
+                                    } else {
+                                        String::from("浏览")
+                                    }
+                                },
+                                move || {
+                                    if s.emby_loaded.get() {
+                                        String::from("可用媒体库")
+                                    } else {
+                                        String::from("进入 Emby 媒体库")
+                                    }
+                                },
+                                move || {
+                                    s.tab.set(Tab::Emby);
+                                    if !s.emby_loaded.get() {
+                                        load_emby_initial(s);
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        view()
+                            .rounded(px(16.0))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(CARD))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(
+                                view().pb(px(4.0)).child(
+                                    text("账号信息")
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT)),
+                                ),
+                            )
+                            .child(profile_info_row(
+                                "Emby 账号",
+                                move || match s.user.get() {
+                                    Some(user) if is_real_emby_user(&user) => user.username,
+                                    _ => String::from("未绑定（白名单模式）"),
+                                },
+                                move || false,
+                            ))
+                            .child(view().h(px(1.0)).w_full().bg(rgb(0xf3f4f6)))
+                            .child(profile_info_row(
+                                "媒体服务器",
+                                move || {
+                                    let server = resolved_server_name(s);
+                                    if server.is_empty() {
+                                        String::from("进入媒体库后同步")
+                                    } else {
+                                        server
+                                    }
+                                },
+                                move || false,
+                            ))
+                            .child(view().h(px(1.0)).w_full().bg(rgb(0xf3f4f6)))
+                            .child(profile_info_row(
+                                "授权方式",
+                                move || {
+                                    if s.user.get().as_ref().is_some_and(is_real_emby_user) {
+                                        String::from("Emby 账号关联")
+                                    } else {
+                                        String::from("公众号白名单")
+                                    }
+                                },
+                                move || false,
+                            ))
+                            .child(view().h(px(1.0)).w_full().bg(rgb(0xf3f4f6)))
+                            .child(profile_info_row(
+                                "登录方式",
+                                move || {
+                                    if s.user.get().is_some_and(|u| u.wechat_linked) {
+                                        String::from("微信一键登录")
+                                    } else {
+                                        String::from("绑定码登录")
+                                    }
+                                },
+                                move || s.user.get().is_some_and(|u| u.wechat_linked),
+                            )),
                     )
                     .child(when(
                         move || s.user.get().is_some_and(|user| user.wechat_linked),
                         move || wechat_account(s),
                     ))
-                    .child(
-                        view()
-                            .gap(px(10.0))
-                            .rounded(px(18.0))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(CARD))
-                            .px(px(16.0))
-                            .py(px(14.0))
-                            .child(
-                                text("你可以在这里做这些事")
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT)),
-                            )
-                            .child(profile_feature(
-                                "📺",
-                                "我的订阅",
-                                "查看 MoviePilot 当前订阅的进度与更新情况。",
-                            ))
-                            .child(profile_feature(
-                                "📚",
-                                "媒体库",
-                                "浏览 Emby 最近入库与各媒体库内容，并可在库内搜索。",
-                            ))
-                            .child(profile_feature(
-                                "🔎",
-                                "搜索订阅",
-                                "搜索电影或剧集，选择季数后一键添加到 MoviePilot 订阅。",
-                            )),
-                    )
-                    .child(
-                        view()
-                            .gap(px(8.0))
-                            .rounded(px(18.0))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(CARD))
-                            .px(px(16.0))
-                            .py(px(14.0))
-                            .child(
-                                text("使用说明")
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT)),
-                            )
-                            .child(profile_tip(
-                                "绑定码失效或需要重新登录时，在微信公众号发送「绑定」获取新的 6 位绑定码。",
-                            ))
-                            .child(profile_tip(
-                                "仅用绑定码登录不会关联微信。要开启一键登录，请退出后选择「绑定微信并登录」。",
-                            ))
-                            .child(profile_tip(
-                                "也可在公众号发送 /解绑小程序，解除微信登录关联，不影响 Emby 账号。",
-                            )),
-                    )
+                    .child(when(
+                        move || s.user.get().is_some_and(|user| !user.wechat_linked),
+                        move || {
+                            view()
+                                .gap(px(6.0))
+                                .rounded(px(16.0))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(CARD))
+                                .px(px(16.0))
+                                .py(px(14.0))
+                                .child(
+                                    text("未开启微信一键登录")
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT)),
+                                )
+                                .child(
+                                    text("退出后选择「绑定微信并登录」，下次打开即可免绑定码直接登录。")
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(MUTED)),
+                                )
+                        },
+                    ))
                     .child(
                         view()
                             .h(px(46.0))
@@ -2156,54 +3195,12 @@ fn profile_screen(s: State) -> impl IntoElement {
                             ),
                     )
                     .child(
-                        view()
-                            .items_center()
-                            .pt(px(4.0))
-                            .child(
-                                text("Emby 门户 · v1.1.0")
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(0x9ca3af)),
-                            ),
+                        view().items_center().pt(px(4.0)).child(
+                            text(format!("Emby 门户 · v{APP_VERSION}"))
+                                .text_size(px(11.0))
+                                .text_color(rgb(SUBTLE)),
+                        ),
                     ),
             ),
         )
-}
-
-fn profile_feature(icon: &'static str, title: &'static str, desc: &'static str) -> impl IntoElement {
-    view()
-        .flex_row()
-        .gap(px(10.0))
-        .items_start()
-        .child(text(icon).text_size(px(18.0)))
-        .child(
-            view()
-                .flex_1()
-                .gap(px(2.0))
-                .child(
-                    text(title)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT)),
-                )
-                .child(
-                    text(desc)
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
-                        .text_color(rgb(MUTED)),
-                ),
-        )
-}
-
-fn profile_tip(text_value: &'static str) -> impl IntoElement {
-    view().flex_row().gap(px(6.0)).items_start().child(
-        text("•")
-            .text_size(px(12.0))
-            .text_color(rgb(ACCENT_DARK)),
-    ).child(
-        text(text_value)
-            .flex_1()
-            .text_size(px(12.0))
-            .line_height(px(18.0))
-            .text_color(rgb(MUTED)),
-    )
 }

@@ -141,12 +141,13 @@ pub(crate) fn write(dir: &Path, rust_app: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Builds the runner in `dir`; the module's path.
+/// Builds the runner in `dir`; the module's path (lowered to MVP + mutable globals).
 pub(crate) fn build(dir: &Path, verbose: bool) -> anyhow::Result<PathBuf> {
     println!("• building the app's WebAssembly module (cargo build --release)");
-    // Keep the Mini Program module within WebAssembly MVP + mutable globals:
-    // some Mini Program engines reject or mis-handle newer extensions.
-    let compat = "-C target-feature=-bulk-memory,-sign-ext,-nontrapping-fptoint,-reference-types,-multivalue,-simd128,-relaxed-simd,-tail-call,-gc,-exception-handling,-extended-const,-atomics";
+    // iOS WXWebAssembly only supports WebAssembly MVP + mutable globals and
+    // rejects LLVM's default `call-indirect-overlong` (5-byte table index) and
+    // post-MVP instructions.
+    let compat = "-C target-cpu=mvp -C target-feature=+mutable-globals";
     let rustflags = match std::env::var("RUSTFLAGS") {
         Ok(v) if !v.trim().is_empty() => format!("{v} {compat}"),
         _ => compat.to_string(),
@@ -192,7 +193,47 @@ pub(crate) fn build(dir: &Path, verbose: bool) -> anyhow::Result<PathBuf> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("the module did not build (rustup target add wasm32-unknown-unknown?)\n{stderr}");
     }
-    module.context("cargo built no .wasm")
+    let module = module.context("cargo built no .wasm")?;
+    lower_to_mvp(&module)
+}
+
+/// Lowers post-MVP instructions and encodings left by prebuilt `std`
+/// (`memory.copy`/`memory.fill`, `trunc_sat`, `sign-ext`, overlong `call_indirect`
+/// table indices) to WebAssembly MVP + mutable globals via Binaryen's `wasm-opt`.
+fn lower_to_mvp(module: &Path) -> anyhow::Result<PathBuf> {
+    let wasm_opt = std::env::var_os("WASM_OPT").unwrap_or_else(|| "wasm-opt".into());
+    let out = module.with_extension("mvp.wasm");
+    println!("• lowering WebAssembly module to MVP (wasm-opt)");
+    let output = Command::new(&wasm_opt)
+        .args([
+            "--mvp-features",
+            "--enable-mutable-globals",
+            "--enable-bulk-memory",
+            "--enable-bulk-memory-opt",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-reference-types",
+            "--llvm-memory-copy-fill-lowering",
+            "--llvm-nontrapping-fptoint-lowering",
+            "--signext-lowering",
+            "--strip-target-features",
+            "-Oz",
+        ])
+        .arg(module)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .with_context(|| {
+            format!(
+                "running {:?} (install binaryen, e.g. `brew install binaryen`, or set WASM_OPT)",
+                wasm_opt
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("wasm-opt MVP lowering failed\n{stderr}");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

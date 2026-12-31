@@ -16,3 +16,9 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
 cargo run --quiet --release --locked --manifest-path platform/Cargo.toml \
   --bin nsh-platform-miniprogram -- package --out "$OUT" "$@"
 cmp platform/runtime/nsh/nsh-mp.js "$OUT/nsh/nsh-mp.js"
+if command -v wasm-validate >/dev/null 2>&1; then
+  MVP_WASM=".nsh/miniprogram/runner/target/wasm32-unknown-unknown/release/nsh_miniprogram_runner.mvp.wasm"
+  if [[ -f "$MVP_WASM" ]]; then
+    wasm-validate       --disable-reference-types       --disable-bulk-memory       --disable-saturating-float-to-int       --disable-sign-extension       --disable-multi-value       --disable-simd       --disable-relaxed-simd       --disable-tail-call       --disable-exceptions       --disable-extended-const       --disable-memory64       --disable-multi-memory       "$MVP_WASM"
+  fi
+fi

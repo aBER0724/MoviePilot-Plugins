@@ -14,5 +14,4 @@
     <text wx:if="{{bootEnv}}" class="nsh-boot-env" user-select="{{true}}">{{bootEnv}}</text>
     <button class="nsh-boot-retry" bindtap="onRetry">重试</button>
   </view>
-  <view class="nsh-diag">{{diag}}</view>
 </view>

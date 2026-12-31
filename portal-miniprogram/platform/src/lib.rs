@@ -337,11 +337,8 @@ macro_rules! app {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
         pub extern "C" fn nsh_mp_init() -> u32 {
-            $crate::ffi::mark_stage(20);
             let sets = $sets;
-            $crate::ffi::mark_stage(21);
             let root = $root;
-            $crate::ffi::mark_stage(22);
             $crate::ffi::set_app(sets, root)
         }
     };
