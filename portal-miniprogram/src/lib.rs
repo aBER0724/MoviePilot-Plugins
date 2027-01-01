@@ -22,7 +22,7 @@ const ACCENT_DARK: u32 = 0x047857;
 const ACCENT_SOFT: u32 = 0xd1fae5;
 const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.7.0";
+const APP_VERSION: &str = "1.8.0";
 const SUBS_PAGE_SIZE: i64 = 20;
 const EMBY_LATEST_STEP: i64 = 24;
 const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
@@ -105,6 +105,10 @@ struct State {
     detail_sub_ok: Signal<bool>,
 
     subs: Signal<Vec<Subscription>>,
+    subs_scope: Signal<String>,
+    subs_req_seq: Signal<u64>,
+    subs_history_req_seq: Signal<u64>,
+    my_subs_total: Signal<i64>,
     subs_total: Signal<i64>,
     subs_page: Signal<i64>,
     subs_has_more: Signal<bool>,
@@ -198,6 +202,10 @@ impl State {
             detail_sub_feedback: signal(String::new()),
             detail_sub_ok: signal(true),
             subs: signal(Vec::<Subscription>::new()),
+            subs_scope: signal(String::from("mine")),
+            subs_req_seq: signal(0_u64),
+            subs_history_req_seq: signal(0_u64),
+            my_subs_total: signal(0_i64),
             subs_total: signal(0_i64),
             subs_page: signal(1_i64),
             subs_has_more: signal(false),
@@ -387,6 +395,11 @@ fn clear_session(s: State) {
     s.detail_sub_feedback.set(String::new());
     s.detail_sub_ok.set(true);
     s.subs.set(Vec::new());
+    s.subs_scope.set(String::from("mine"));
+    s.subs_req_seq.set(s.subs_req_seq.get().wrapping_add(1));
+    s.subs_history_req_seq
+        .set(s.subs_history_req_seq.get().wrapping_add(1));
+    s.my_subs_total.set(0);
     s.subs_total.set(0);
     s.subs_page.set(1);
     s.subs_has_more.set(false);
@@ -845,6 +858,32 @@ fn toggle_subs_view(s: State) {
     let _ = Storage::set_item(SUBS_VIEW_KEY, if next { "grid" } else { "list" });
 }
 
+fn switch_subs_scope(s: State, scope: &'static str) {
+    let next_scope = if scope == "all" { "all" } else { "mine" };
+    if s.subs_scope.get() == next_scope {
+        return;
+    }
+    s.subs_scope.set(String::from(next_scope));
+    s.subs_req_seq.set(s.subs_req_seq.get().wrapping_add(1));
+    s.subs_history_req_seq
+        .set(s.subs_history_req_seq.get().wrapping_add(1));
+    s.subs.set(Vec::new());
+    s.subs_total.set(0);
+    s.subs_page.set(1);
+    s.subs_has_more.set(false);
+    s.subs_loading.set(false);
+    s.subs_loading_more.set(false);
+    s.subs_error.set(String::new());
+    s.subs_history.set(Vec::new());
+    s.subs_history_total.set(0);
+    s.subs_history_page.set(1);
+    s.subs_history_has_more.set(false);
+    s.subs_history_loading.set(false);
+    s.subs_history_loading_more.set(false);
+    s.subs_history_error.set(String::new());
+    refresh_all_subscriptions(s);
+}
+
 fn load_subscriptions(s: State) {
     let token = s.token.get();
     if token.is_empty() || s.subs_loading.get() {
@@ -856,26 +895,40 @@ fn load_subscriptions(s: State) {
 }
 
 async fn load_subscriptions_inner(s: State, token: &str) {
-    if token.is_empty() || s.subs_loading.get() {
+    if token.is_empty() {
         return;
     }
+    let req_scope = s.subs_scope.get();
+    let seq = s.subs_req_seq.get().wrapping_add(1);
+    s.subs_req_seq.set(seq);
     s.subs_loading.set(true);
-    match api::fetch_subscriptions(token, 1, SUBS_PAGE_SIZE).await {
+    match api::fetch_subscriptions(token, 1, SUBS_PAGE_SIZE, &req_scope).await {
         Ok(data) => {
+            if s.subs_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                return;
+            }
             let loaded = data.items.len() as i64;
             let total = data.total.max(loaded);
             s.subs.set(data.items);
             s.subs_total.set(total);
+            if req_scope == "mine" {
+                s.my_subs_total.set(total);
+            }
             s.subs_page.set(1);
             s.subs_has_more.set(loaded < total && loaded > 0);
             s.subs_error.set(String::new());
         }
         Err(err) => {
+            if s.subs_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                return;
+            }
             let message = handle_unauthorized(s, err);
             s.subs_error.set(message);
         }
     }
-    s.subs_loading.set(false);
+    if s.subs_req_seq.get() == seq {
+        s.subs_loading.set(false);
+    }
 }
 
 fn short_date_text(raw: &str) -> String {
@@ -897,6 +950,9 @@ fn read_seen_history_id() -> Option<i64> {
 }
 
 fn mark_subs_history_seen(s: State) {
+    if s.subs_scope.get() != "mine" {
+        return;
+    }
     if let Some(max_id) = max_history_id(&s.subs_history.get()) {
         let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
     }
@@ -934,43 +990,57 @@ fn load_subscription_history(s: State) {
 }
 
 async fn load_subscription_history_inner(s: State, token: &str) {
-    if token.is_empty() || s.subs_history_loading.get() {
+    if token.is_empty() {
         return;
     }
+    let req_scope = s.subs_scope.get();
+    let seq = s.subs_history_req_seq.get().wrapping_add(1);
+    s.subs_history_req_seq.set(seq);
     s.subs_history_loading.set(true);
-    match api::fetch_subscription_history(token, 1, SUBS_PAGE_SIZE).await {
+    match api::fetch_subscription_history(token, 1, SUBS_PAGE_SIZE, &req_scope).await {
         Ok(data) => {
+            if s.subs_history_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                return;
+            }
             let loaded = data.items.len() as i64;
             let total = data.total.max(loaded);
-            let latest_id = max_history_id(&data.items);
-            let unseen = match read_seen_history_id() {
-                None => {
-                    if let Some(max_id) = latest_id {
-                        let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+            if req_scope == "mine" {
+                let latest_id = max_history_id(&data.items);
+                let unseen = match read_seen_history_id() {
+                    None => {
+                        if let Some(max_id) = latest_id {
+                            let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+                        }
+                        0
                     }
-                    0
-                }
-                Some(_) if s.tab.get() == Tab::Subscriptions && s.subs_tab.get() == "completed" => {
-                    if let Some(max_id) = latest_id {
-                        let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+                    Some(_)
+                        if s.tab.get() == Tab::Subscriptions
+                            && s.subs_tab.get() == "completed" =>
+                    {
+                        if let Some(max_id) = latest_id {
+                            let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+                        }
+                        0
                     }
-                    0
-                }
-                Some(seen) => data
-                    .items
-                    .iter()
-                    .filter(|item| item.id.unwrap_or(0) > seen)
-                    .count() as i64,
-            };
+                    Some(seen) => data
+                        .items
+                        .iter()
+                        .filter(|item| item.id.unwrap_or(0) > seen)
+                        .count() as i64,
+                };
+                s.subs_history_unseen.set(unseen);
+            }
             s.subs_history.set(data.items);
             s.subs_history_total.set(total);
             s.subs_history_page.set(1);
             s.subs_history_has_more.set(loaded < total && loaded > 0);
             s.subs_history_error.set(String::new());
             s.subs_history_unsupported.set(false);
-            s.subs_history_unseen.set(unseen);
         }
         Err(err) => {
+            if s.subs_history_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                return;
+            }
             if err.not_found {
                 s.subs_history_unsupported.set(true);
                 s.subs_history_error.set(String::new());
@@ -980,7 +1050,9 @@ async fn load_subscription_history_inner(s: State, token: &str) {
             }
         }
     }
-    s.subs_history_loading.set(false);
+    if s.subs_history_req_seq.get() == seq {
+        s.subs_history_loading.set(false);
+    }
 }
 
 fn load_more_subscription_history(s: State) {
@@ -993,10 +1065,15 @@ fn load_more_subscription_history(s: State) {
         return;
     }
     let next_page = s.subs_history_page.get() + 1;
+    let req_scope = s.subs_scope.get();
+    let seq = s.subs_history_req_seq.get();
     s.subs_history_loading_more.set(true);
     let _ = spawn(async move {
-        match api::fetch_subscription_history(&token, next_page, SUBS_PAGE_SIZE).await {
+        match api::fetch_subscription_history(&token, next_page, SUBS_PAGE_SIZE, &req_scope).await {
             Ok(data) => {
+                if s.subs_history_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                    return;
+                }
                 let mut merged = s.subs_history.get();
                 let prev_len = merged.len();
                 for item in data.items {
@@ -1015,30 +1092,46 @@ fn load_more_subscription_history(s: State) {
                 s.subs_history_error.set(String::new());
             }
             Err(err) => {
+                if s.subs_history_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                    return;
+                }
                 let message = handle_unauthorized(s, err);
                 s.subs_history_error.set(message);
             }
         }
-        s.subs_history_loading_more.set(false);
+        if s.subs_history_req_seq.get() == seq {
+            s.subs_history_loading_more.set(false);
+        }
     });
 }
 
 fn load_more_subscriptions(s: State) {
     let token = s.token.get();
-    if token.is_empty() || s.subs_loading.get() || s.subs_loading_more.get() || !s.subs_has_more.get() {
+    if token.is_empty()
+        || s.subs_loading.get()
+        || s.subs_loading_more.get()
+        || !s.subs_has_more.get()
+    {
         return;
     }
     let next_page = s.subs_page.get() + 1;
+    let req_scope = s.subs_scope.get();
+    let seq = s.subs_req_seq.get();
     s.subs_loading_more.set(true);
     let _ = spawn(async move {
-        match api::fetch_subscriptions(&token, next_page, SUBS_PAGE_SIZE).await {
+        match api::fetch_subscriptions(&token, next_page, SUBS_PAGE_SIZE, &req_scope).await {
             Ok(data) => {
+                if s.subs_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                    return;
+                }
                 let mut existing = s.subs.get();
                 let mut added = 0_usize;
                 for item in data.items {
                     let dup = existing.iter().any(|cur| {
                         (cur.id.is_some() && cur.id == item.id)
-                            || (cur.id.is_none() && cur.name == item.name && cur.season == item.season)
+                            || (cur.id.is_none()
+                                && cur.name == item.name
+                                && cur.season == item.season)
                     });
                     if !dup {
                         existing.push(item);
@@ -1049,16 +1142,24 @@ fn load_more_subscriptions(s: State) {
                 let total = data.total.max(loaded);
                 s.subs.set(existing);
                 s.subs_total.set(total);
+                if req_scope == "mine" {
+                    s.my_subs_total.set(total);
+                }
                 s.subs_page.set(next_page);
                 s.subs_has_more.set(loaded < total && added > 0);
                 s.subs_error.set(String::new());
             }
             Err(err) => {
+                if s.subs_req_seq.get() != seq || s.subs_scope.get() != req_scope {
+                    return;
+                }
                 let message = handle_unauthorized(s, err);
                 s.subs_error.set(message);
             }
         }
-        s.subs_loading_more.set(false);
+        if s.subs_req_seq.get() == seq {
+            s.subs_loading_more.set(false);
+        }
     });
 }
 
@@ -1448,17 +1549,51 @@ fn subscribe_candidate(
     let _ = spawn(async move {
         match api::subscribe_media(&token, &candidate, season).await {
             Ok(data) => {
+                let ok = data.added || data.exists || data.my_added || data.already_mine;
                 let message = if !data.message.trim().is_empty() {
                     data.message
-                } else if data.exists {
-                    String::from("已在订阅列表中")
+                } else if data.my_added && data.exists {
+                    String::from("已加入我的订阅（全站追更中）")
+                } else if data.already_mine {
+                    String::from("已在我的订阅列表中")
                 } else if data.added {
                     String::from("已添加订阅")
+                } else if data.exists {
+                    String::from("已在订阅列表中")
                 } else {
                     String::from("操作完成")
                 };
-                feedback_ok.set(data.added || data.exists);
+                feedback_ok.set(ok);
                 feedback.set(message);
+                if ok {
+                    let cand_id = candidate.media_id.trim();
+                    let cand_title = candidate.title.trim();
+                    if let Some(mut cur_detail) = s.detail_data.get() {
+                        let matched = (!cand_id.is_empty()
+                            && cur_detail.media_id.trim() == cand_id)
+                            || (!cand_title.is_empty()
+                                && cur_detail.title.trim() == cand_title);
+                        if matched {
+                            cur_detail.subscribed = true;
+                            cur_detail.my_subscribed = true;
+                            s.detail_data.set(Some(cur_detail));
+                        }
+                    }
+                    let mut search_list = s.search_results.get();
+                    let mut search_changed = false;
+                    for item in &mut search_list {
+                        let matched = (!cand_id.is_empty() && item.media_id.trim() == cand_id)
+                            || (!cand_title.is_empty() && item.title.trim() == cand_title);
+                        if matched && (!item.subscribed || !item.my_subscribed) {
+                            item.subscribed = true;
+                            item.my_subscribed = true;
+                            search_changed = true;
+                        }
+                    }
+                    if search_changed {
+                        s.search_results.set(search_list);
+                    }
+                }
                 load_subscriptions_inner(s, &token).await;
             }
             Err(err) => {
@@ -1912,6 +2047,13 @@ fn vote_short(vote: Option<f64>) -> String {
     }
 }
 
+fn is_near_scroll_bottom(ev: &ScrollEvent) -> bool {
+    let content_h = ev.content_size.height.0;
+    let view_h = ev.size.height.0;
+    let offset_y = ev.offset.y.0;
+    content_h > 0.0 && offset_y + view_h + 240.0 >= content_h
+}
+
 fn load_more_footer(
     has_more: Signal<bool>,
     busy: Signal<bool>,
@@ -2285,8 +2427,6 @@ fn bottom_nav(s: State) -> impl IntoElement {
         .left(px(16.0))
         .right(px(16.0))
         .bottom(px(16.0))
-        .flex_row()
-        .gap(px(4.0))
         .rounded(px(999.0))
         .border_1()
         .border_color(move || {
@@ -2306,59 +2446,102 @@ fn bottom_nav(s: State) -> impl IntoElement {
         .backdrop_blur(px(14.0))
         .backdrop_saturate(1.5)
         .shadow_md()
-        .px(px(6.0))
-        .py(px(5.0))
-        .child(nav_item(
-            s,
-            "首页",
-            "asset:/icons/home-active.png",
-            "asset:/icons/home-line.png",
-            move || active_main_tab(s) == Tab::Home,
-            || false,
-            move || {
-                switch_main_tab(s, Tab::Home);
-                if !s.home_loaded.get() {
-                    load_home_all(s, false);
-                }
-            },
-        ))
-        .child(nav_item(
-            s,
-            "订阅",
-            "asset:/icons/bookmark-active.png",
-            "asset:/icons/bookmark-line.png",
-            move || active_main_tab(s) == Tab::Subscriptions,
-            move || s.subs_history_unseen.get() > 0,
-            move || {
-                switch_main_tab(s, Tab::Subscriptions);
-                if s.subs_tab.get() == "completed" {
-                    mark_subs_history_seen(s);
-                }
-            },
-        ))
-        .child(nav_item(
-            s,
-            "媒体库",
-            "asset:/icons/film-active.png",
-            "asset:/icons/film-line.png",
-            move || active_main_tab(s) == Tab::Emby,
-            || false,
-            move || {
-                switch_main_tab(s, Tab::Emby);
-                if !s.emby_loaded.get() {
-                    load_emby_initial(s);
-                }
-            },
-        ))
-        .child(nav_item(
-            s,
-            "我的",
-            "asset:/icons/user-active.png",
-            "asset:/icons/user-line.png",
-            move || active_main_tab(s) == Tab::Profile,
-            || false,
-            move || switch_main_tab(s, Tab::Profile),
-        ))
+        .p(px(5.0))
+        .child(
+            view()
+                .relative()
+                .w_full()
+                .flex_row()
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(relative(0.25))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(move || {
+                            if is_dark() {
+                                rgba(0xffffff30)
+                            } else {
+                                rgba(0x10b98132)
+                            }
+                        })
+                        .bg(move || {
+                            if is_dark() {
+                                rgba(0xffffff22)
+                            } else {
+                                rgba(0x10b9811f)
+                            }
+                        })
+                        .shadow_xs()
+                        .translate_x(move || {
+                            let idx = match active_main_tab(s) {
+                                Tab::Home => 0.0_f32,
+                                Tab::Subscriptions => 1.0_f32,
+                                Tab::Emby => 2.0_f32,
+                                Tab::Profile => 3.0_f32,
+                                _ => 0.0_f32,
+                            };
+                            relative(idx)
+                        })
+                        .transition_transform()
+                        .duration(260.0)
+                        .ease_out(),
+                )
+                .child(nav_item(
+                    s,
+                    "首页",
+                    "asset:/icons/home-active.png",
+                    "asset:/icons/home-line.png",
+                    move || active_main_tab(s) == Tab::Home,
+                    || false,
+                    move || {
+                        switch_main_tab(s, Tab::Home);
+                        if !s.home_loaded.get() {
+                            load_home_all(s, false);
+                        }
+                    },
+                ))
+                .child(nav_item(
+                    s,
+                    "订阅",
+                    "asset:/icons/bookmark-active.png",
+                    "asset:/icons/bookmark-line.png",
+                    move || active_main_tab(s) == Tab::Subscriptions,
+                    move || s.subs_history_unseen.get() > 0,
+                    move || {
+                        switch_main_tab(s, Tab::Subscriptions);
+                        if s.subs_tab.get() == "completed" {
+                            mark_subs_history_seen(s);
+                        }
+                    },
+                ))
+                .child(nav_item(
+                    s,
+                    "媒体库",
+                    "asset:/icons/film-active.png",
+                    "asset:/icons/film-line.png",
+                    move || active_main_tab(s) == Tab::Emby,
+                    || false,
+                    move || {
+                        switch_main_tab(s, Tab::Emby);
+                        if !s.emby_loaded.get() {
+                            load_emby_initial(s);
+                        }
+                    },
+                ))
+                .child(nav_item(
+                    s,
+                    "我的",
+                    "asset:/icons/user-active.png",
+                    "asset:/icons/user-line.png",
+                    move || active_main_tab(s) == Tab::Profile,
+                    || false,
+                    move || switch_main_tab(s, Tab::Profile),
+                )),
+        )
 }
 
 fn nav_item(
@@ -2370,26 +2553,15 @@ fn nav_item(
     show_dot: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let active_bg = active.clone();
     let active_on = active.clone();
     let active_off = active.clone();
     view()
+        .relative()
         .flex_1()
         .items_center()
         .gap(px(2.0))
         .py(px(6.0))
         .rounded(px(999.0))
-        .bg(move || {
-            if active_bg() {
-                if s.tab.get() == Tab::Detail {
-                    rgba(0xffffff20)
-                } else {
-                    rgba(0x10b9811e)
-                }
-            } else {
-                rgba(0x00000000)
-            }
-        })
         .on_press(on_press)
         .child(
             view()
@@ -2461,9 +2633,13 @@ fn trending_category_label(category: &str) -> &'static str {
 
 fn is_media_subscribed(s: State, media_id: &str, title: &str) -> bool {
     let subs = s.subs.get();
+    let is_mine_scope = s.subs_scope.get() != "all";
     let cand_id = media_id.trim();
     let cand_title = title.trim();
     subs.iter().any(|sub| {
+        if !is_mine_scope && !sub.my_subscribed {
+            return false;
+        }
         if !cand_id.is_empty() {
             if let Some(sub_id) = sub.media_id.as_deref() {
                 if sub_id.trim() == cand_id {
@@ -2476,7 +2652,7 @@ fn is_media_subscribed(s: State, media_id: &str, title: &str) -> bool {
 }
 
 fn is_candidate_subscribed(s: State, candidate: &Candidate) -> bool {
-    is_media_subscribed(s, &candidate.media_id, &candidate.title)
+    candidate.my_subscribed || is_media_subscribed(s, &candidate.media_id, &candidate.title)
 }
 
 fn candidate_key(item: &Candidate) -> String {
@@ -2982,7 +3158,18 @@ fn category_more_screen(s: State) -> impl IntoElement {
             move || loading_hint("正在加载分类内容…"),
         ))
         .child(
-            scroll().flex_1().child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |ev: &ScrollEvent| {
+                    if is_near_scroll_bottom(ev)
+                        && s.more_has_more.get()
+                        && !s.more_loading.get()
+                    {
+                        let next_page = s.more_page.get() + 1;
+                        load_category_more_page(s, s.more_category.get(), next_page, true, false);
+                    }
+                })
+                .child(
                 view()
                     .px(px(16.0))
                     .pb(px(102.0))
@@ -3138,6 +3325,7 @@ struct ResolvedDetail {
     credits: Vec<CreditPerson>,
     in_library: bool,
     subscribed: bool,
+    my_subscribed: bool,
     number_of_seasons: Option<i64>,
     number_of_episodes: Option<i64>,
     seasons: Vec<SeasonInfo>,
@@ -3238,6 +3426,7 @@ fn resolve_detail(s: State) -> ResolvedDetail {
             credits,
             in_library: d.in_library,
             subscribed: d.subscribed,
+            my_subscribed: d.my_subscribed,
             number_of_seasons: d.number_of_seasons.or(target.number_of_seasons),
             number_of_episodes: d.number_of_episodes,
             seasons: d.seasons,
@@ -3346,6 +3535,8 @@ fn submit_detail_subscribe(s: State) {
         overview: info.overview,
         vote: info.vote,
         release_date: info.release_date,
+        subscribed: info.subscribed,
+        my_subscribed: info.my_subscribed,
     };
     subscribe_candidate(
         s,
@@ -3789,14 +3980,14 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         let info = resolve_detail(s);
                                         let multi = detail_is_tv(&info)
                                             && detail_season_numbers(&info).len() > 1;
-                                        let already_sub = info.subscribed
+                                        let my_sub = info.my_subscribed
                                             || (!multi
                                                 && is_media_subscribed(
                                                     s,
                                                     &info.media_id,
                                                     &info.title,
                                                 ));
-                                        if already_sub {
+                                        if my_sub {
                                             rgba(0x34d39955)
                                         } else {
                                             rgb(0x059669)
@@ -3806,14 +3997,14 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         let info = resolve_detail(s);
                                         let multi = detail_is_tv(&info)
                                             && detail_season_numbers(&info).len() > 1;
-                                        let already_sub = info.subscribed
+                                        let my_sub = info.my_subscribed
                                             || (!multi
                                                 && is_media_subscribed(
                                                     s,
                                                     &info.media_id,
                                                     &info.title,
                                                 ));
-                                        if already_sub {
+                                        if my_sub {
                                             rgba(0x10b9812e)
                                         } else {
                                             rgb(0x059669)
@@ -3842,21 +4033,27 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             }
                                             let multi = detail_is_tv(&info)
                                                 && detail_season_numbers(&info).len() > 1;
+                                            let my_sub = info.my_subscribed
+                                                || (!multi
+                                                    && is_media_subscribed(
+                                                        s,
+                                                        &info.media_id,
+                                                        &info.title,
+                                                    ));
+                                            let global_sub = info.subscribed || my_sub;
                                             if multi {
                                                 let sn = s.detail_season.get().max(1);
-                                                if info.subscribed {
+                                                if my_sub {
                                                     format!("第 {sn} 季已订阅")
+                                                } else if global_sub {
+                                                    format!("第 {sn} 季加入我的订阅")
                                                 } else {
                                                     format!("订阅第 {sn} 季")
                                                 }
-                                            } else if info.subscribed
-                                                || is_media_subscribed(
-                                                    s,
-                                                    &info.media_id,
-                                                    &info.title,
-                                                )
-                                            {
+                                            } else if my_sub {
                                                 String::from("已订阅")
+                                            } else if global_sub {
+                                                String::from("加入我的订阅")
                                             } else {
                                                 String::from("订阅")
                                             }
@@ -3867,14 +4064,14 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             let info = resolve_detail(s);
                                             let multi = detail_is_tv(&info)
                                                 && detail_season_numbers(&info).len() > 1;
-                                            let already_sub = info.subscribed
+                                            let my_sub = info.my_subscribed
                                                 || (!multi
                                                     && is_media_subscribed(
                                                         s,
                                                         &info.media_id,
                                                         &info.title,
                                                     ));
-                                            if already_sub {
+                                            if my_sub {
                                                 rgb(0xa7f3d0)
                                             } else {
                                                 rgb(0xffffff)
@@ -3882,6 +4079,36 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         }),
                                     ),
                             )
+                            .child(when(
+                                move || {
+                                    let info = resolve_detail(s);
+                                    let multi = detail_is_tv(&info)
+                                        && detail_season_numbers(&info).len() > 1;
+                                    let my_sub = info.my_subscribed
+                                        || (!multi
+                                            && is_media_subscribed(
+                                                s,
+                                                &info.media_id,
+                                                &info.title,
+                                            ));
+                                    info.subscribed && !my_sub
+                                },
+                                move || {
+                                    view()
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .rounded(px(999.0))
+                                        .border_1()
+                                        .border_color(rgba(0x38bdf844))
+                                        .bg(rgba(0x38bdf81c))
+                                        .child(
+                                            text("全站追更中 · 点击加入我的订阅列表")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xbae6fd)),
+                                        )
+                                },
+                            ))
                             // Centered secondary Liquid Glass actions directly underneath primary pill
                             .child(
                                 view()
@@ -5342,6 +5569,36 @@ fn subs_segment_button(
         ))
 }
 
+fn subs_scope_button(s: State, scope_value: &'static str, label: &'static str) -> impl IntoElement {
+    view()
+        .h(px(34.0))
+        .px(px(12.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(999.0))
+        .bg(move || {
+            if s.subs_scope.get() == scope_value {
+                rgb(CARD)
+            } else {
+                rgba(0x00000000)
+            }
+        })
+        .style_when(move || s.subs_scope.get() == scope_value, |st| st.shadow_xs())
+        .on_press(move || switch_subs_scope(s, scope_value))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if s.subs_scope.get() == scope_value {
+                        rgb(ACCENT_DARK)
+                    } else {
+                        rgb(MUTED)
+                    }
+                }),
+        )
+}
+
 fn subscriptions_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
@@ -5359,10 +5616,16 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         .flex_1()
                         .gap(px(3.0))
                         .child(
-                            text("我的订阅")
-                                .text_size(px(24.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT)),
+                            text(move || {
+                                if s.subs_scope.get() == "all" {
+                                    "全站订阅"
+                                } else {
+                                    "我的订阅"
+                                }
+                            })
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT)),
                         )
                         .child(
                             text(move || subscriptions_subtitle(s))
@@ -5411,13 +5674,17 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         .child(search_icon_button(move || open_search(s))),
                 ),
         )
-        // Segmented switch: 追更中 | 已入库
+        // Segmented controls: (追更中 | 已入库) + (我的 | 全部)
         .child(
             view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
                 .px(px(18.0))
                 .pb(px(10.0))
                 .child(
                     view()
+                        .flex_1()
                         .flex_row()
                         .p(px(3.0))
                         .rounded(px(999.0))
@@ -5445,8 +5712,24 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                     format!("已入库 {n}")
                                 }
                             },
-                            move || s.subs_history_unseen.get(),
+                            move || {
+                                if s.subs_scope.get() == "mine" {
+                                    s.subs_history_unseen.get()
+                                } else {
+                                    0
+                                }
+                            },
                         )),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .p(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(0xe8edf3))
+                        .child(subs_scope_button(s, "mine", "我的"))
+                        .child(subs_scope_button(s, "all", "全部")),
                 ),
         )
         .child(when(
@@ -5467,7 +5750,19 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
             move || loading_hint("正在读取订阅…"),
         ))
         .child(
-            scroll().flex_1().child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |ev: &ScrollEvent| {
+                    if !is_near_scroll_bottom(ev) {
+                        return;
+                    }
+                    if s.subs_tab.get() == "completed" {
+                        load_more_subscription_history(s);
+                    } else {
+                        load_more_subscriptions(s);
+                    }
+                })
+                .child(
                 view()
                     .px(px(18.0))
                     .pb(px(116.0))
@@ -5475,7 +5770,9 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                     // Actionable new-arrivals banner on active tab when completed items arrived
                     .child(when(
                         move || {
-                            s.subs_tab.get() == "active" && s.subs_history_unseen.get() > 0
+                            s.subs_scope.get() == "mine"
+                                && s.subs_tab.get() == "active"
+                                && s.subs_history_unseen.get() > 0
                         },
                         move || {
                             view()
@@ -5541,20 +5838,49 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                                 "已入库的影片可切换到上方「已入库」查看，或去搜索添加新订阅。",
                                             ))
                                             .child(
-                                                glass_primary_pill(
-                                                    view()
-                                                        .h(px(42.0))
-                                                        .px(px(24.0))
-                                                        .items_center()
-                                                        .justify_center(),
-                                                )
-                                                .on_press(move || open_search(s))
-                                                .child(
-                                                    text("去搜索")
-                                                        .text_size(px(14.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0xffffff)),
-                                                ),
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        glass_primary_pill(
+                                                            view()
+                                                                .h(px(42.0))
+                                                                .px(px(22.0))
+                                                                .items_center()
+                                                                .justify_center(),
+                                                        )
+                                                        .on_press(move || open_search(s))
+                                                        .child(
+                                                            text("去搜索")
+                                                                .text_size(px(14.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0xffffff)),
+                                                        ),
+                                                    )
+                                                    .child(when(
+                                                        move || s.subs_scope.get() == "mine",
+                                                        move || {
+                                                            glass_secondary_pill(
+                                                                view()
+                                                                    .h(px(42.0))
+                                                                    .px(px(18.0))
+                                                                    .items_center()
+                                                                    .justify_center(),
+                                                            )
+                                                            .on_press(move || {
+                                                                switch_subs_scope(s, "all")
+                                                            })
+                                                            .child(
+                                                                text("看全站订阅")
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(TEXT)),
+                                                            )
+                                                        },
+                                                    )),
                                             )
                                     },
                                 ))
@@ -5770,6 +6096,24 @@ fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
                 ),
         );
     }
+    if sub.my_subscribed && s.subs_scope.get() == "all" {
+        poster_wrap = poster_wrap.child(
+            view()
+                .absolute()
+                .bottom(px(5.0))
+                .left(px(5.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x059669e6))
+                .child(
+                    text("我的")
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff)),
+                ),
+        );
+    }
     if !score.is_empty() {
         poster_wrap = poster_wrap.child(poster_score_badge(score));
     }
@@ -5859,6 +6203,15 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT)),
     );
+    if sub.my_subscribed && s.subs_scope.get() == "all" {
+        header_row = header_row.child(subscription_state_badge(
+            String::from("我的"),
+            ACCENT_SOFT,
+            ACCENT_DARK,
+            7.0,
+            3.0,
+        ));
+    }
     if let Some((label, bg, fg)) = format_subscription_state(&sub.state) {
         header_row = header_row.child(subscription_state_badge(label, bg, fg, 8.0, 3.0));
     }
@@ -6221,7 +6574,14 @@ fn emby_screen(s: State) -> impl IntoElement {
             },
         ))
         .child(
-            scroll().flex_1().child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |ev: &ScrollEvent| {
+                    if is_near_scroll_bottom(ev) {
+                        load_more_emby(s);
+                    }
+                })
+                .child(
                 view()
                     .px(px(16.0))
                     .pb(px(102.0))
@@ -6972,6 +7332,18 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     let vote = vote_text(candidate.vote);
     let sub_media_id = candidate.media_id.clone();
     let sub_title = candidate.title.clone();
+    let sub_media_id_global = sub_media_id.clone();
+    let sub_title_global = sub_title.clone();
+    let sub_media_id_btn = sub_media_id.clone();
+    let sub_title_btn = sub_title.clone();
+    let sub_media_id_bd = sub_media_id.clone();
+    let sub_title_bd = sub_title.clone();
+    let sub_media_id_bg = sub_media_id.clone();
+    let sub_title_bg = sub_title.clone();
+    let sub_media_id_fg = sub_media_id.clone();
+    let sub_title_fg = sub_title.clone();
+    let cand_my_sub = candidate.my_subscribed;
+    let cand_global_sub = candidate.subscribed;
 
     let mut meta_row = view()
         .flex_row()
@@ -7005,22 +7377,43 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .text_color(rgb(MUTED)),
         );
     }
-    meta_row = meta_row.child(when(
-        move || is_media_subscribed(s, &sub_media_id, &sub_title),
-        move || {
-            view()
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .bg(rgba(0x10b9811a))
-                .child(
-                    text("已订阅")
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT_DARK)),
-                )
-        },
-    ));
+    meta_row = meta_row
+        .child(when(
+            move || cand_my_sub || is_media_subscribed(s, &sub_media_id, &sub_title),
+            move || {
+                view()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x10b9811a))
+                    .child(
+                        text("已订阅")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT_DARK)),
+                    )
+            },
+        ))
+        .child(when(
+            move || {
+                let my_sub =
+                    cand_my_sub || is_media_subscribed(s, &sub_media_id_global, &sub_title_global);
+                cand_global_sub && !my_sub
+            },
+            move || {
+                view()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x0284c718))
+                    .child(
+                        text("全站追更中")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x0369a1)),
+                    )
+            },
+        ));
 
     let cand_for_head = candidate.clone();
     let cand_for_poster = candidate.clone();
@@ -7070,46 +7463,85 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         .gap(px(8.0))
         .pt(px(4.0))
         .child(
-            glass_primary_pill(
-                view()
-                    .h(px(32.0))
-                    .px(px(16.0))
-                    .items_center()
-                    .justify_center(),
-            )
-            .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
-            .on_press(move || {
-                if busy.get() {
-                    return;
-                }
-                let season = if is_tv {
-                    Some(selected_season.get())
-                } else {
-                    None
-                };
-                subscribe_candidate(
-                    s,
-                    cand_for_button.clone(),
-                    season,
-                    busy,
-                    feedback,
-                    feedback_ok,
-                );
-            })
-            .child(
-                text(move || {
-                    if busy.get() {
-                        String::from("提交中…")
-                    } else if is_tv && season_count > 1 {
-                        format!("订阅第 {} 季", selected_season.get())
+            view()
+                .h(px(32.0))
+                .px(px(16.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(move || {
+                    let my_sub = !(is_tv && season_count > 1)
+                        && (cand_my_sub || is_media_subscribed(s, &sub_media_id_bd, &sub_title_bd));
+                    if my_sub {
+                        rgba(0x10b98140)
                     } else {
-                        String::from("订阅")
+                        rgb(0x059669)
                     }
                 })
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xffffff)),
-            ),
+                .bg(move || {
+                    let my_sub = !(is_tv && season_count > 1)
+                        && (cand_my_sub || is_media_subscribed(s, &sub_media_id_bg, &sub_title_bg));
+                    if my_sub {
+                        rgba(0x10b9811c)
+                    } else {
+                        rgb(0x059669)
+                    }
+                })
+                .shadow_xs()
+                .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
+                .on_press(move || {
+                    if busy.get() {
+                        return;
+                    }
+                    let season = if is_tv {
+                        Some(selected_season.get())
+                    } else {
+                        None
+                    };
+                    subscribe_candidate(
+                        s,
+                        cand_for_button.clone(),
+                        season,
+                        busy,
+                        feedback,
+                        feedback_ok,
+                    );
+                })
+                .child(
+                    text(move || {
+                        if busy.get() {
+                            return String::from("提交中…");
+                        }
+                        let my_sub =
+                            cand_my_sub || is_media_subscribed(s, &sub_media_id_btn, &sub_title_btn);
+                        if is_tv && season_count > 1 {
+                            if cand_global_sub && !my_sub {
+                                format!("第 {} 季加入我的订阅", selected_season.get())
+                            } else {
+                                format!("订阅第 {} 季", selected_season.get())
+                            }
+                        } else if my_sub {
+                            String::from("已订阅")
+                        } else if cand_global_sub {
+                            String::from("加入我的订阅")
+                        } else {
+                            String::from("订阅")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        let my_sub = !(is_tv && season_count > 1)
+                            && (cand_my_sub
+                                || is_media_subscribed(s, &sub_media_id_fg, &sub_title_fg));
+                        if my_sub {
+                            rgb(ACCENT_DARK)
+                        } else {
+                            rgb(0xffffff)
+                        }
+                    }),
+                ),
         );
 
     if is_tv && season_count > 1 {
@@ -7642,13 +8074,8 @@ fn profile_screen(s: State) -> impl IntoElement {
                             .flex_row()
                             .gap(px(10.0))
                             .child(profile_stat_card(
-                                move || {
-                                    s.subs_total
-                                        .get()
-                                        .max(s.subs.get().len() as i64)
-                                        .to_string()
-                                },
-                                "当前订阅",
+                                move || s.my_subs_total.get().to_string(),
+                                "我的订阅",
                                 move || switch_main_tab(s, Tab::Subscriptions),
                             ))
                             .child(profile_stat_card(

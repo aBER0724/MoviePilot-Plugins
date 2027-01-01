@@ -52,7 +52,12 @@ pub(crate) fn write(css: &mut String, s: &ViewStyle) {
             let _ = write!(css, "mask-image:{m};-webkit-mask-image:{m};");
         }
     }
-    if !s.transform.is_identity() {
+    if !s.transform.is_identity()
+        || (!s.transform.ops().is_empty()
+            && s.transition
+                .as_ref()
+                .is_some_and(|t| t.properties.has(TransitionProps::TRANSFORM)))
+    {
         let _ = write!(css, "transform:{};", transform(&s.transform, |_| None));
     }
     let o = s.transform_origin;

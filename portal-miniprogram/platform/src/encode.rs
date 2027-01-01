@@ -37,6 +37,8 @@ pub mod events {
     pub const PRESS_IN_OUT: u32 = 2;
     /// `onLongPress`.
     pub const LONG_PRESS: u32 = 4;
+    /// `onScroll`.
+    pub const SCROLL: u32 = 8;
 }
 
 /// A batch's operations, `[]` when it has none for this platform.
@@ -104,6 +106,9 @@ pub fn item(item: &MountItem) -> Option<Value> {
             }
             if events.contains(EventKind::LongPress) {
                 bits |= events::LONG_PRESS;
+            }
+            if events.contains(EventKind::Scroll) {
+                bits |= events::SCROLL;
             }
             json!(["e", id, bits])
         }
@@ -401,5 +406,24 @@ mod tests {
         assert_eq!(bordered[0], "s");
         assert_eq!(bordered[1], 3);
         assert_eq!(bordered[3], json!([1.0, 2.0]));
+    }
+
+    #[test]
+    fn scroll_event_bit_emitted_only_when_listened() {
+        let mut mask = nsh_core::EventMask::default();
+        mask.set(EventKind::Scroll, true);
+        let with_scroll = item(&MountItem::Events {
+            id: 9,
+            events: mask,
+        })
+        .unwrap();
+        assert_eq!(with_scroll, json!(["e", 9, events::SCROLL]));
+
+        let without_scroll = item(&MountItem::Events {
+            id: 10,
+            events: nsh_core::EventMask::default(),
+        })
+        .unwrap();
+        assert_eq!(without_scroll, json!(["e", 10, 0]));
     }
 }

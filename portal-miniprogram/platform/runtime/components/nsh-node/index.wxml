@@ -11,7 +11,9 @@
   scroll-top="{{st}}"
   scroll-left="{{sl}}"
   scroll-with-animation="{{sa}}"
-  bindscroll="onScroll"
+  lower-threshold="240"
+  bindscroll="{{node.sc ? 'onScroll' : ''}}"
+  bindscrolltolower="{{node.sc ? 'onScrollToLower' : ''}}"
 >
   <view class="content" style="width:{{node.cs ? node.cs[0] : node.f[2]}}px;height:{{node.cs ? node.cs[1] : node.f[3]}}px">
     <nsh-node wx:for="{{node.c}}" wx:key="id" node="{{item}}" ox="{{node.bo ? node.bo[0] : 0}}" oy="{{node.bo ? node.bo[1] : 0}}" />

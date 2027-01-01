@@ -67,6 +67,7 @@ pub struct Subscription {
     pub lack_episode: Option<i64>,
     pub media_source: Option<String>,
     pub media_id: Option<String>,
+    pub my_subscribed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -91,6 +92,8 @@ pub struct Candidate {
     pub overview: String,
     pub vote: Option<f64>,
     pub release_date: String,
+    pub subscribed: bool,
+    pub my_subscribed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -193,6 +196,7 @@ pub struct MediaDetail {
     pub credits: Vec<CreditPerson>,
     pub in_library: bool,
     pub subscribed: bool,
+    pub my_subscribed: bool,
     pub number_of_seasons: Option<i64>,
     pub number_of_episodes: Option<i64>,
     pub selected_season: Option<i64>,
@@ -205,6 +209,8 @@ pub struct MediaDetail {
 pub struct SubscribeData {
     pub added: bool,
     pub exists: bool,
+    pub my_added: bool,
+    pub already_mine: bool,
     pub message: String,
 }
 
@@ -385,8 +391,14 @@ pub async fn fetch_subscriptions(
     token: &str,
     page: i64,
     count: i64,
+    scope: &str,
 ) -> Result<SubscriptionsData, ApiError> {
-    let query = format!("page={}&count={}", page.max(1), count.clamp(1, 100));
+    let scope = if scope == "all" { "all" } else { "mine" };
+    let query = format!(
+        "page={}&count={}&scope={scope}",
+        page.max(1),
+        count.clamp(1, 100)
+    );
     request(
         Some(token),
         &format!("/api/subscriptions?{query}"),
@@ -400,8 +412,14 @@ pub async fn fetch_subscription_history(
     token: &str,
     page: i64,
     count: i64,
+    scope: &str,
 ) -> Result<SubscriptionsData, ApiError> {
-    let query = format!("page={}&count={}", page.max(1), count.clamp(1, 100));
+    let scope = if scope == "all" { "all" } else { "mine" };
+    let query = format!(
+        "page={}&count={}&scope={scope}",
+        page.max(1),
+        count.clamp(1, 100)
+    );
     request(
         Some(token),
         &format!("/api/subscriptions/history?{query}"),

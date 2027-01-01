@@ -21,13 +21,14 @@ const MODALS = 'modals'
 const PRESS = 1
 const PRESS_IN_OUT = 2
 const LONG_PRESS = 4
+const SCROLL = 8
 
 /** `nsh_core::tailwind::state` bits the field reports. */
 const STATE_PRESSED = 1
 const STATE_FOCUSED = 4
 
 function node(id, kind) {
-  return { id, k: kind, f: [0, 0, 0, 0], s: '', bo: null, p: false, io: false, lp: false, t: null, h: false, cs: null, im: null, cv: null, c: [] }
+  return { id, k: kind, f: [0, 0, 0, 0], s: '', bo: null, p: false, io: false, lp: false, sc: false, t: null, h: false, cs: null, im: null, cv: null, c: [] }
 }
 
 class Tree {
@@ -180,6 +181,7 @@ class Tree {
           this.set(id, 'p', (bits & PRESS) !== 0, touch)
           this.set(id, 'io', (bits & PRESS_IN_OUT) !== 0, touch)
           this.set(id, 'lp', (bits & LONG_PRESS) !== 0, touch)
+          this.set(id, 'sc', (bits & SCROLL) !== 0, touch)
           break
         }
         case 'sc':

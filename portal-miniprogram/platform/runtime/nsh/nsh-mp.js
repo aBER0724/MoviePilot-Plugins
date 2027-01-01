@@ -205,6 +205,7 @@ function localOffset(ms) {
  */
 function start(page, host = wxHost(), path = WASM_PATH) {
   const tree = new Tree()
+  const measureCache = new Map()
   let exports = null
   let pumpTimer = null
   let frameTimer = null
@@ -335,7 +336,17 @@ function start(page, host = wxHost(), path = WASM_PATH) {
         bootErrors.push(message)
         host.error(message)
       },
-      measure_text: (fp, fl, tp, tl) => host.measure(read(fp, fl), read(tp, tl)),
+      measure_text: (fp, fl, tp, tl) => {
+        const font = read(fp, fl)
+        const text = read(tp, tl)
+        const key = `${font}\u0000${text}`
+        const cached = measureCache.get(key)
+        if (cached !== undefined) return cached
+        const width = host.measure(font, text)
+        if (measureCache.size >= 4096) measureCache.clear()
+        measureCache.set(key, width)
+        return width
+      },
       log: (level, ptr, len) => host.log(level, read(ptr, len)),
       http_start(id, methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, follow) {
         if (stopped) return

@@ -15,8 +15,8 @@ const user = { username: 'aBER', server: '家里 Emby' }
 // Pre-seed seen history watermark = 500 so newer history items (501, 502) trigger unseen new-arrival badge/banner
 storage.__nsh_app_storage__ = JSON.stringify({ emby_portal_subs_history_seen: '500' })
 const allHistorySubs = [
-  { id: 502, name: '星际穿越', year: '2014', type: '电影', season: null, poster: 'https://example.com/interstellar.jpg', backdrop: null, vote: 9.4, description: '穿越虫洞寻找新家园', state: 'C', last_update: '', date: '2026-12-31 18:20', total_episode: null, lack_episode: 0, media_source: 'tmdb', media_id: '157336' },
-  { id: 501, name: '漫长的季节', year: '2023', type: '电视剧', season: 1, poster: 'https://example.com/season.jpg', backdrop: null, vote: 9.4, description: '桦林往事', state: 'C', last_update: '', date: '2026-12-30 10:00', total_episode: 12, lack_episode: 0, media_source: 'tmdb', media_id: '224739' },
+  { id: 502, name: '星际穿越', year: '2014', type: '电影', season: null, poster: 'https://example.com/interstellar.jpg', backdrop: null, vote: 9.4, description: '穿越虫洞寻找新家园', state: 'C', last_update: '', date: '2026-12-31 18:20', total_episode: null, lack_episode: 0, media_source: 'tmdb', media_id: '157336', my_subscribed: true },
+  { id: 501, name: '漫长的季节', year: '2023', type: '电视剧', season: 1, poster: 'https://example.com/season.jpg', backdrop: null, vote: 9.4, description: '桦林往事', state: 'C', last_update: '', date: '2026-12-30 10:00', total_episode: 12, lack_episode: 0, media_source: 'tmdb', media_id: '224739', my_subscribed: true },
   ...Array.from({ length: 20 }, (_, i) => ({
     id: 499 - i,
     name: `已入库旧片 ${i + 1}`,
@@ -34,11 +34,15 @@ const allHistorySubs = [
     lack_episode: 0,
     media_source: 'tmdb',
     media_id: String(7000 + i),
+    my_subscribed: true,
   })),
 ]
+const siteOnlyHistorySub = {
+  id: 600, name: '他人入库大片', year: '2026', type: '电影', season: null, poster: null, backdrop: null, vote: 8.5, description: '自动榜单入库', state: 'C', last_update: '', date: '2027-01-01 09:00', total_episode: null, lack_episode: 0, media_source: 'tmdb', media_id: '600900', my_subscribed: false,
+}
 const allSubs = [
-  { id: 1, name: '三体', year: '2023', type: '电视剧', season: 2, poster: null, backdrop: null, vote: 8.7, description: '科幻剧集', state: 'R', last_update: '2026-12-30 12:00', date: '2026-01-01', total_episode: 30, lack_episode: 5, media_source: 'tmdb', media_id: '1' },
-  { id: 2, name: '沙丘2', year: '2024', type: '电影', season: null, poster: 'https://example.com/p.jpg', backdrop: null, vote: 8.1, description: '', state: 'N', last_update: '', date: '2026-02-02', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '2' },
+  { id: 1, name: '三体', year: '2023', type: '电视剧', season: 2, poster: null, backdrop: null, vote: 8.7, description: '科幻剧集', state: 'R', last_update: '2026-12-30 12:00', date: '2026-01-01', total_episode: 30, lack_episode: 5, media_source: 'tmdb', media_id: '1', my_subscribed: true },
+  { id: 2, name: '沙丘2', year: '2024', type: '电影', season: null, poster: 'https://example.com/p.jpg', backdrop: null, vote: 8.1, description: '', state: 'N', last_update: '', date: '2026-02-02', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '2', my_subscribed: true },
   ...Array.from({ length: 20 }, (_, i) => ({
     id: 100 + i,
     name: `追更剧集 ${i + 3}`,
@@ -56,8 +60,12 @@ const allSubs = [
     lack_episode: 2,
     media_source: 'tmdb',
     media_id: String(100 + i),
+    my_subscribed: true,
   })),
 ]
+const siteOnlySub = {
+  id: 901, name: '全站榜单剧', year: '2026', type: '电影', season: null, poster: null, backdrop: null, vote: 8.8, description: '自动榜单订阅', state: 'R', last_update: '2026-04-01', date: '2026-04-01', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '901', my_subscribed: false,
+}
 
 const calendarData = {
   today_weekday: 5,
@@ -136,8 +144,9 @@ function embyItems(prefix, count = 6, offset = 0) {
   })
 }
 const candidates = [
-  { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: null, backdrop: null, overview: '科幻剧集', vote: 8.7, release_date: '2023-01-15' },
-  { title: '沙丘', year: '2021', type: '电影', media_source: 'tmdb', media_id: '2', number_of_seasons: null, poster: null, backdrop: null, overview: '沙丘简介', vote: 8.0, release_date: '2021-10-22' },
+  { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: null, backdrop: null, overview: '科幻剧集', vote: 8.7, release_date: '2023-01-15', subscribed: true, my_subscribed: true },
+  { title: '全站榜单剧', year: '2026', type: '电影', media_source: 'tmdb', media_id: '901', number_of_seasons: null, poster: null, backdrop: null, overview: '自动榜单已在全站追更', vote: 8.8, release_date: '2026-04-01', subscribed: true, my_subscribed: false },
+  { title: '沙丘', year: '2021', type: '电影', media_source: 'tmdb', media_id: '222', number_of_seasons: null, poster: null, backdrop: null, overview: '沙丘简介', vote: 8.0, release_date: '2021-10-22', subscribed: false, my_subscribed: false },
 ]
 let subscribed = []
 
@@ -187,16 +196,20 @@ global.wx = {
     if (p === '/api/subscriptions/history') {
       const pageNum = Number(url.searchParams.get('page') || '1')
       const countNum = Number(url.searchParams.get('count') || '20')
+      const scope = url.searchParams.get('scope') || 'mine'
+      const pool = scope === 'all' ? [siteOnlyHistorySub, ...allHistorySubs] : allHistorySubs
       const start = (pageNum - 1) * countNum
-      const slice = allHistorySubs.slice(start, start + countNum)
-      return respond(opts, 200, { success: true, data: { items: slice, total: allHistorySubs.length, page: pageNum, count: countNum }, message: 'ok' })
+      const slice = pool.slice(start, start + countNum)
+      return respond(opts, 200, { success: true, data: { items: slice, total: pool.length, page: pageNum, count: countNum, scope }, message: 'ok' })
     }
     if (p === '/api/subscriptions') {
       const pageNum = Number(url.searchParams.get('page') || '1')
       const countNum = Number(url.searchParams.get('count') || '20')
+      const scope = url.searchParams.get('scope') || 'mine'
+      const pool = scope === 'all' ? [siteOnlySub, ...allSubs] : allSubs
       const start = (pageNum - 1) * countNum
-      const slice = allSubs.slice(start, start + countNum)
-      return respond(opts, 200, { success: true, data: { items: slice, total: allSubs.length, page: pageNum, count: countNum }, message: 'ok' })
+      const slice = pool.slice(start, start + countNum)
+      return respond(opts, 200, { success: true, data: { items: slice, total: pool.length, page: pageNum, count: countNum, scope }, message: 'ok' })
     }
     if (p === '/api/media/calendar') {
       return respond(opts, 200, { success: true, data: calendarData, message: 'ok' })
@@ -236,7 +249,8 @@ global.wx = {
           actors: ['种崎敦美', '市之濑加那', '小林千晃'],
           directors: ['斋藤圭一郎'],
           in_library: true,
-          subscribed: false,
+          subscribed: mediaId === '901' || mediaId === '1',
+          my_subscribed: mediaId === '1',
           crew: [
             { name: '斋藤圭一郎', role: 'Director', kind: 'director', avatar: null },
             { name: '铃木智寻', role: 'Writer', kind: 'director', avatar: null },
@@ -303,7 +317,25 @@ global.wx = {
     if (p === '/api/media/search') return respond(opts, 200, { success: true, data: { items: candidates, keyword: payload.keyword }, message: 'ok' })
     if (p === '/api/media/subscribe') {
       subscribed.push(payload)
-      return respond(opts, 200, { success: true, data: { added: true, exists: false, message: '订阅已添加' }, message: 'ok' })
+      if (payload && String(payload.media_id) === '901') {
+        siteOnlySub.my_subscribed = true
+        return respond(opts, 200, {
+          success: true,
+          data: {
+            added: false,
+            exists: true,
+            my_added: true,
+            already_mine: false,
+            message: '已加入我的订阅（全站追更中）：全站榜单剧',
+          },
+          message: 'ok',
+        })
+      }
+      return respond(opts, 200, {
+        success: true,
+        data: { added: true, exists: false, my_added: true, already_mine: false, message: '订阅已添加' },
+        message: 'ok',
+      })
     }
     if (p === '/api/logout') return respond(opts, 200, { success: true, data: {}, message: 'ok' })
     return respond(opts, 404, { success: false, data: null, message: '未模拟的接口: ' + p })
@@ -447,7 +479,31 @@ async function pressContaining(substr, index = 0) {
   app.event(target.id, 'onPress')
   await sleep(25)
 }
-const app = { event: null, text: null }
+const app = { event: null, text: null, scroll: null }
+function assertDockSliderAt(tabIndex, stage) {
+  const pill = flatten(page.data.root).find(
+    n => typeof n.s === 'string' && n.s.includes('transition-property:transform') && n.s.includes('translateX(')
+  )
+  assert(pill, `${stage}: 底部 Dock 缺少滑动 Liquid Glass 高亮胶囊 (transition-property:transform + translateX)`)
+  const m = pill.s.match(/translateX\((-?[\d.]+)(px|%)\)/)
+  assert(m, `${stage}: 未解析到 translateX 值: ${pill.s}`)
+  const val = Number(m[1])
+  if (m[2] === '%') {
+    assert(Math.abs(val - tabIndex * 100) <= 0.5, `${stage}: 预期 translateX(${tabIndex * 100}%), 实际 ${m[0]}`)
+  } else {
+    const expected = pill.f[2] * tabIndex
+    assert(Math.abs(val - expected) <= 1.0, `${stage}: 预期 translateX(${expected}px), 实际 ${m[0]} (pill.f=${JSON.stringify(pill.f)})`)
+  }
+}
+async function scrollNearBottom(stage) {
+  const vscroll = flatten(page.data.root).find(
+    n => n.k === 'scroll' && !n.h && n.sc === true && Array.isArray(n.cs) && Array.isArray(n.f) && n.cs[1] > n.f[3]
+  )
+  assert(vscroll, `${stage}: 未找到启用滚动监听 (sc=true) 且可滚动的纵向列表`)
+  const targetY = Math.max(0, vscroll.cs[1] - vscroll.f[3] - 40)
+  app.scroll(vscroll.id, 0, targetY)
+  await sleep(30)
+}
 
 ;(async () => {
   const running = await rt.start(page, host, path.join(project, 'nsh/app.wasm.br'))
@@ -472,6 +528,7 @@ const app = { event: null, text: null }
   assert(horizontalScrolls.length >= 5, `首页应包含日历 + 4 个横向滚动栏，实际: ${horizontalScrolls.length}`)
   assert(!pressables().some(n => n.text === '搜索' && n.y > 700), '底部导航不应包含搜索 Tab')
   findSearchIconButton()
+  assertDockSliderAt(0, 'home')
   assertSaneFrames('home-rails', { expectPoster: true })
 
   // Switch calendar day Fri -> Sat
@@ -533,15 +590,32 @@ const app = { event: null, text: null }
   await waitFor(() => pageText().includes('追剧日历'), '分类列表返回首页')
   console.log('SUCCESS category more pagination & back stack')
 
-  // 3. Subscriptions tab: pagination ("加载更多"), grid/list toggle, click to Detail
+  // 3. Subscriptions tab: default scope=mine, infinite scroll, scope=all toggle, history & view toggle
   await press('订阅')
   await waitFor(() => pageText().includes('我的订阅') && pageText().includes('追更中 22 · 已入库 22') && pageText().includes('加载更多'), '订阅第1页及加载更多按钮')
+  assertDockSliderAt(1, 'subscriptions')
+  assert(requests.some(r => r.path === '/api/subscriptions' && r.url.includes('scope=mine')), '订阅默认应请求 scope=mine')
   assert(pageText().includes('订阅中') && pageText().includes('未开始') && pageText().includes('已入库 25/30 集'), '订阅状态与进度')
   findSearchIconButton()
   assertSaneFrames('subscriptions-grid-p1', { expectPoster: true })
-  await press('加载更多')
-  await waitFor(() => pageText().includes('追更剧集 22') && pageText().includes('已展示全部 22 项'), '订阅加载第2页')
-  assert(requests.some(r => r.path === '/api/subscriptions' && r.url.includes('page=2')), '未请求 subscriptions page=2')
+  // Trigger automatic infinite scroll near bottom (no manual click on 加载更多)
+  await scrollNearBottom('subscriptions-active')
+  await waitFor(() => pageText().includes('追更剧集 22') && pageText().includes('已展示全部 22 项'), '订阅触底自动加载第2页')
+  assert(requests.some(r => r.path === '/api/subscriptions' && r.url.includes('page=2') && r.url.includes('scope=mine')), '未通过触底滚动请求 subscriptions page=2')
+  // Toggle scope: 我的 -> 全部 -> 我的
+  await press('全部')
+  await waitFor(() => pageText().includes('全站订阅') && pageText().includes('全站榜单剧') && pageText().includes('追更中 23 · 已入库 23'), '切换到全部订阅视角')
+  assert(requests.some(r => r.path === '/api/subscriptions' && r.url.includes('scope=all')), '未请求 subscriptions scope=all')
+  // Tap site-only subscription -> Detail shows 全站追更中 + 加入我的订阅
+  await pressContaining('全站榜单剧')
+  await waitFor(() => pageText().includes('加入我的订阅') && pageText().includes('全站追更中'), '全站榜单剧详情页应提示加入我的订阅')
+  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  await waitFor(() => pageText().includes('全站订阅') && pageText().includes('全站榜单剧'), '详情返回全站订阅页')
+  // Switch back to 我的 scope (unseen badge must still be intact)
+  await press('我的', 0)
+  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('追更中 22 · 已入库 22') && pageText().includes('+2'), '切回我的订阅且未读水位未被全站视图污染')
+  await scrollNearBottom('subscriptions-active-mine-2')
+  await waitFor(() => pageText().includes('追更剧集 22') && pageText().includes('已展示全部 22 项'), '切回我的订阅后触底自动加载第2页')
   // Tap subscription card -> opens Detail
   await pressContaining('沙丘2')
   await waitFor(() => pageText().includes('详细信息') && pageText().includes('沙丘2') && pageText().includes('订阅状态：未开始'), '订阅卡片进入详情页')
@@ -624,14 +698,15 @@ const app = { event: null, text: null }
     assert(scrollBox && scrollBox.k === 'scroll' && scrollBox.h === true, '媒体库标签容器必须是横向滚动 scroll-view')
     assert(Array.isArray(scrollBox.cs) && scrollBox.cs[0] > scrollBox.f[2], '媒体库标签横向内容宽应超出视口以支持左右滑动: cs=' + JSON.stringify(scrollBox.cs) + ' f=' + JSON.stringify(scrollBox.f))
   }
-  await press('加载更多')
-  await waitFor(() => pageText().includes('最近 30') && pageText().includes('已展示全部 30 项'), '最近入库加载更多')
+  assertDockSliderAt(2, 'emby')
+  await scrollNearBottom('emby-latest')
+  await waitFor(() => pageText().includes('最近 30') && pageText().includes('已展示全部 30 项'), '最近入库触底自动加载更多')
   assert(requests.some(r => r.path === '/api/emby/latest' && r.url.includes('count=48')), '未请求 emby/latest count=48')
 
   await press('电视剧')
   await waitFor(() => pageText().includes('剧集 1') && pageText().includes('剧集 30') && pageText().includes('加载更多'), '电视剧媒体库第1页')
-  await press('加载更多')
-  await waitFor(() => pageText().includes('剧集 34') && pageText().includes('已展示全部 34 项'), '电视剧媒体库第2页')
+  await scrollNearBottom('emby-library-items')
+  await waitFor(() => pageText().includes('剧集 34') && pageText().includes('已展示全部 34 项'), '电视剧媒体库触底自动加载第2页')
   assert(requests.some(r => r.path === '/api/emby/items' && r.url.includes('start=30')), '未请求 emby/items start=30')
   // Tap Emby card -> opens Detail
   await pressContaining('剧集 1')
@@ -658,21 +733,27 @@ const app = { event: null, text: null }
   const searchBtn = findSearchIconButton()
   app.event(searchBtn.id, 'onPress')
   await waitFor(() => pageText().includes('热门搜索') && pageText().includes('热门发现') && pageText().includes('搜索订阅'), '搜索页热门发现')
+  assertDockSliderAt(0, 'home-return')
   await press('三体')
-  await waitFor(() => pageText().includes('找到 2 个结果') && pageText().includes('选季') && pageText().includes('全部 2') && pageText().includes('电影 1') && pageText().includes('电视剧 1'), '搜索结果与类型筛选条')
+  await waitFor(() => pageText().includes('找到 3 个结果') && pageText().includes('选季') && pageText().includes('全部 3') && pageText().includes('电影 2') && pageText().includes('电视剧 1'), '搜索结果与类型筛选条')
+  assert(pageText().includes('全站追更中') && pageText().includes('加入我的订阅'), '搜索结果应区分全站追更中与加入我的订阅')
   assert(!pressables().some(n => n.text === '详情'), '搜索结果卡片不应再显示冗余的「详情」按钮')
-  // Test instant type filter: 电影 1 -> only 沙丘 shown, then back to 全部 2
-  await press('电影 1')
-  await waitFor(() => pageText().includes('沙丘') && !pageText().includes('选季'), '搜索结果按电影筛选')
-  await press('全部 2')
+  // Test instant type filter: 电影 2 -> only movies shown, then back to 全部 3
+  await press('电影 2')
+  await waitFor(() => pageText().includes('沙丘') && pageText().includes('全站榜单剧') && !pageText().includes('选季'), '搜索结果按电影筛选')
+  await press('全部 3')
   await waitFor(() => pageText().includes('选季'), '切回全部搜索结果')
   await press('选季')
   await waitFor(() => pageText().includes('第 2 季'), '搜索页展开季数选择')
   await press('第 2 季')
   await press('订阅第 2 季')
   await waitFor(() => pageText().includes('订阅已添加'), '搜索页剧集订阅反馈')
+  // Join existing site-wide subscription
+  await press('加入我的订阅')
+  await waitFor(() => pageText().includes('已加入我的订阅（全站追更中）'), '搜索页加入全站追更订阅')
+  // Subscribe brand-new movie
   await press('订阅')
-  await waitFor(() => subscribed.length === 3, '搜索页电影订阅')
+  await waitFor(() => subscribed.length === 4, '搜索页电影订阅')
   // Inline clear button returns to discovery view with persisted 最近搜索
   await press('×')
   await waitFor(() => pageText().includes('最近搜索') && pageText().includes('清空') && pageText().includes('三体'), '清空搜索后展示最近搜索历史')
@@ -685,7 +766,8 @@ const app = { event: null, text: null }
 
   // 6. Profile, logout, WeChat unlink & failover
   await press('我的')
-  await waitFor(() => pageText().includes('退出登录') && pageText().includes('22'), '我的页面与订阅总数')
+  await waitFor(() => pageText().includes('退出登录') && pageText().includes('我的订阅') && pageText().includes('22'), '我的页面与我的订阅总数')
+  assertDockSliderAt(3, 'profile')
   findSearchIconButton()
   await press('退出登录')
   await waitFor(() => pageText().includes('使用绑定码登录'), '退出后登录页')

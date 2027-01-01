@@ -29,6 +29,14 @@ Component({
       this.setData({ sl: so[0], st: so[1], sa: !!so[2] })
     },
   },
+  lifetimes: {
+    detached() {
+      if (this._scrollTimer) {
+        clearTimeout(this._scrollTimer)
+        this._scrollTimer = null
+      }
+    },
+  },
   methods: {
     send(detail) {
       this.triggerEvent('nsh', detail, { bubbles: true, composed: true })
@@ -57,8 +65,50 @@ Component({
     onBlur() {
       this.send({ kind: 'onBlur', id: this.data.node.id })
     },
+    emitScroll(x, y) {
+      if (!this.data.node) return
+      this._lastScrollSent = Date.now()
+      this._lastScrollX = x
+      this._lastScrollY = y
+      this.send({ kind: 'scroll', id: this.data.node.id, x, y })
+    },
     onScroll(e) {
-      this.send({ kind: 'scroll', id: this.data.node.id, x: e.detail.scrollLeft, y: e.detail.scrollTop })
+      const d = (e && e.detail) || {}
+      const x = Number(d.scrollLeft) || 0
+      const y = Number(d.scrollTop) || 0
+      this._lastScrollX = x
+      this._lastScrollY = y
+      const node = this.data.node || {}
+      const vh = (node.f && node.f[3]) || 0
+      const sh = Number(d.scrollHeight) || (node.cs && node.cs[1]) || 0
+      const nearBottom = !node.h && sh > 0 && y + vh + 260 >= sh
+      const now = Date.now()
+      if (nearBottom || !this._lastScrollSent || now - this._lastScrollSent >= 100) {
+        if (this._scrollTimer) {
+          clearTimeout(this._scrollTimer)
+          this._scrollTimer = null
+        }
+        this.emitScroll(x, y)
+        return
+      }
+      if (!this._scrollTimer) {
+        this._scrollTimer = setTimeout(() => {
+          this._scrollTimer = null
+          this.emitScroll(this._lastScrollX || 0, this._lastScrollY || 0)
+        }, 100)
+      }
+    },
+    onScrollToLower() {
+      if (this._scrollTimer) {
+        clearTimeout(this._scrollTimer)
+        this._scrollTimer = null
+      }
+      const node = this.data.node || {}
+      const f = node.f || [0, 0, 0, 0]
+      const cs = node.cs || [f[2], f[3]]
+      const x = node.h ? Math.max(this._lastScrollX || 0, cs[0] - f[2]) : (this._lastScrollX || 0)
+      const y = node.h ? (this._lastScrollY || 0) : Math.max(this._lastScrollY || 0, cs[1] - f[3])
+      this.emitScroll(x, y)
     },
   },
 })

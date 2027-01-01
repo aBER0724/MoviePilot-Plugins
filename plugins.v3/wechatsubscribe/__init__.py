@@ -57,7 +57,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.7"
+    plugin_version = "1.0.8"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -85,6 +85,11 @@ class WechatSubscribe(_PluginBase):
     PORTAL_TRENDING_LIMIT = 24
     PORTAL_CALENDAR_CACHE_TTL = 900.0
     PORTAL_DETAIL_CACHE_TTL = 600.0
+    PORTAL_IMAGE_CACHE_TTL = 3600.0
+    PORTAL_IMAGE_CACHE_MAX_ITEMS = 256
+    PORTAL_IMAGE_CACHE_MAX_BYTES = 24 * 1024 * 1024
+    PORTAL_EMBY_CONFIG_CACHE_TTL = 60.0
+    USER_SUBSCRIPTIONS_MAX_PER_USER = 500
     PORTAL_API_PREFIX = "/api/v1/plugin/WechatSubscribe"
     USERNAME = "公众号订阅"
     WECHAT_API_BASE = "https://api.weixin.qq.com"
@@ -136,8 +141,13 @@ class WechatSubscribe(_PluginBase):
         ] = {}
         self._portal_calendar_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._portal_detail_cache: Dict[
-            Tuple[str, str, str], Tuple[float, Dict[str, Any]]
+            Tuple[str, str, str, int], Tuple[float, Dict[str, Any]]
         ] = {}
+        self._portal_image_cache: "OrderedDict[str, Tuple[float, bytes, str]]" = (
+            OrderedDict()
+        )
+        self._portal_image_cache_bytes: int = 0
+        self._portal_emby_config_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._access_token: Optional[str] = None
         self._access_token_expire_at: float = 0.0
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -206,6 +216,10 @@ class WechatSubscribe(_PluginBase):
             self._portal_bind_codes.clear()
             self._portal_login_failures.clear()
             self._emby_linked_openids = None
+            if hasattr(self, "_portal_image_cache") and self._portal_image_cache:
+                self._portal_image_cache.clear()
+                self._portal_image_cache_bytes = 0
+            self._portal_emby_config_cache = None
         self._portal_secret_cache = None
         with self._token_lock:
             self._access_token = None
@@ -1221,8 +1235,11 @@ class WechatSubscribe(_PluginBase):
             with self._lock:
                 self._pending.pop(openid, None)
             return {
-                "job": lambda candidate=candidate, season=season: self._add_subscription(
-                    candidate, season
+                "job": lambda openid=openid, candidate=candidate, season=season: self._add_subscription(
+                    candidate,
+                    season,
+                    openid=openid,
+                    username=self._subscription_username_for_openid(openid),
                 )
             }
 
@@ -1304,7 +1321,12 @@ class WechatSubscribe(_PluginBase):
         if not candidates:
             return f"没有找到《{title}》相关的影视信息，请尝试完整片名或英文名。"
         if len(candidates) == 1:
-            return self._add_subscription(candidates[0], season)
+            return self._add_subscription(
+                candidates[0],
+                season,
+                openid=openid,
+                username=self._subscription_username_for_openid(openid),
+            )
         with self._lock:
             self._pending[openid] = {
                 "time": time.time(),
@@ -1386,10 +1408,264 @@ class WechatSubscribe(_PluginBase):
             "vote": vote,
         }
 
-    def _add_subscription(
-        self, candidate: Dict[str, Any], season: Optional[int]
+    def _subscription_username_for_openid(self, openid: str) -> str:
+        """返回写入 MoviePilot 订阅记录的用户名，优先使用关联的 Emby 用户名。"""
+        if not openid:
+            return self.USERNAME
+        identity = self._get_emby_identity(openid)
+        if isinstance(identity, dict):
+            name = str(identity.get("username") or "").strip()
+            if name and name != "已授权用户":
+                return name
+        return self.USERNAME
+
+    @staticmethod
+    def _normalize_sub_mtype(raw: Any) -> str:
+        """将影视类型规整为 tv / movie / 小写字符串，用于跨来源匹配。"""
+        if isinstance(raw, MediaType):
+            if raw == MediaType.TV:
+                return "tv"
+            if raw == MediaType.MOVIE:
+                return "movie"
+            return str(raw.value).strip().lower()
+        text = str(raw or "").strip().lower()
+        if text in {"电视剧", "tv", "series"}:
+            return "tv"
+        if text in {"电影", "movie"}:
+            return "movie"
+        return text
+
+    def _user_subscription_key(
+        self,
+        mtype: Any,
+        media_source: Any,
+        media_id: Any,
+        season: Optional[int],
     ) -> str:
-        """调用宿主订阅链添加单个候选。"""
+        """构造用户个人订阅条目的规范键。"""
+        mtype_norm = self._normalize_sub_mtype(mtype)
+        source_obj = self._media_source(media_source)
+        source_norm = (
+            source_obj.value.lower()
+            if source_obj is not None
+            else str(self._enum_value(media_source) or "").strip().lower()
+        )
+        mid = str(media_id or "").strip()
+        season_norm = ""
+        if mtype_norm == "tv":
+            try:
+                snum = int(season) if season not in (None, "") else 1
+            except (TypeError, ValueError):
+                snum = 1
+            season_norm = str(max(1, snum))
+        return f"{mtype_norm}|{source_norm}|{mid}|{season_norm}"
+
+    def _load_user_subscriptions_store(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """读取插件持久化的用户个人订阅关系表。"""
+        try:
+            stored = self.get_data("user_subscriptions")
+        except Exception as err:
+            logger.warning(f"读取用户订阅关系表失败：{err}")
+            return {}
+        if not isinstance(stored, dict):
+            return {}
+        result: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for uid, entries in stored.items():
+            uid_text = str(uid or "").strip()
+            if not uid_text or not isinstance(entries, dict):
+                continue
+            cleaned: Dict[str, Dict[str, Any]] = {}
+            for key, entry in entries.items():
+                if isinstance(entry, dict):
+                    cleaned[str(key)] = dict(entry)
+            result[uid_text] = cleaned
+        return result
+
+    def _save_user_subscriptions_store(
+        self, store: Dict[str, Dict[str, Dict[str, Any]]]
+    ) -> None:
+        """持久化用户个人订阅关系表。"""
+        try:
+            self.save_data("user_subscriptions", store)
+        except Exception as err:
+            logger.warning(f"保存用户订阅关系表失败：{err}")
+
+    def _user_subscription_entries(self, openid: str) -> Dict[str, Dict[str, Any]]:
+        """返回指定用户（openid）已关注/订阅的条目映射。"""
+        uid = str(openid or "").strip()
+        if not uid:
+            return {}
+        with self._lock:
+            store = self._load_user_subscriptions_store()
+            return dict(store.get(uid) or {})
+
+    def _match_user_subscription(
+        self,
+        entries: Dict[str, Dict[str, Any]],
+        *,
+        mtype: Any,
+        media_source: Any,
+        media_id: Any,
+        season: Optional[int],
+        sub_id: Any = None,
+        title: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """判断一条影视/订阅快照是否命中用户的个人订阅关系表。"""
+        if not entries:
+            return None
+        key = self._user_subscription_key(mtype, media_source, media_id, season)
+        if key in entries:
+            return entries[key]
+        mtype_norm = self._normalize_sub_mtype(mtype)
+        mid = str(media_id or "").strip()
+        season_norm: Optional[int] = None
+        if mtype_norm == "tv":
+            try:
+                season_norm = int(season) if season not in (None, "") else 1
+            except (TypeError, ValueError):
+                season_norm = 1
+        title_norm = str(title or "").strip().lower()
+        sub_id_str = str(sub_id).strip() if sub_id not in (None, "") else ""
+        for entry in entries.values():
+            entry_mtype = self._normalize_sub_mtype(entry.get("type"))
+            if mtype_norm and entry_mtype and entry_mtype != mtype_norm:
+                continue
+            entry_season: Optional[int] = None
+            if entry_mtype == "tv":
+                try:
+                    entry_season = (
+                        int(entry.get("season"))
+                        if entry.get("season") not in (None, "")
+                        else 1
+                    )
+                except (TypeError, ValueError):
+                    entry_season = 1
+            if mtype_norm == "tv" and season_norm is not None and entry_season is not None:
+                if entry_season != season_norm:
+                    continue
+            entry_mid = str(entry.get("media_id") or "").strip()
+            if mid and entry_mid and mid == entry_mid:
+                return entry
+            entry_sid = (
+                str(entry.get("sub_id")).strip()
+                if entry.get("sub_id") not in (None, "")
+                else ""
+            )
+            if sub_id_str and entry_sid and sub_id_str == entry_sid:
+                return entry
+            if not mid and title_norm:
+                entry_title = str(entry.get("title") or "").strip().lower()
+                if entry_title and entry_title == title_norm:
+                    return entry
+        return None
+
+    def _is_user_subscribed(
+        self,
+        openid: str,
+        *,
+        mtype: Any,
+        media_source: Any,
+        media_id: Any,
+        season: Optional[int],
+        sub_id: Any = None,
+        title: str = "",
+    ) -> bool:
+        """检查当前用户是否已将该影视加入个人订阅。"""
+        entries = self._user_subscription_entries(openid)
+        return (
+            self._match_user_subscription(
+                entries,
+                mtype=mtype,
+                media_source=media_source,
+                media_id=media_id,
+                season=season,
+                sub_id=sub_id,
+                title=title,
+            )
+            is not None
+        )
+
+    def _record_user_subscription(
+        self,
+        openid: str,
+        candidate: Dict[str, Any],
+        season: Optional[int],
+        sub_id: Any = None,
+    ) -> bool:
+        """将订阅条目登记到用户的个人订阅表；返回是否为该用户首次加入。"""
+        uid = str(openid or "").strip()
+        if not uid:
+            return False
+        mtype = self._media_type(candidate.get("type"))
+        source = self._media_source(candidate.get("media_source"))
+        media_id = str(candidate.get("media_id") or "").strip()
+        title = str(candidate.get("title") or "").strip()
+        if not media_id and not title:
+            return False
+        effective_season = season if mtype == MediaType.TV else None
+        if mtype == MediaType.TV and not effective_season:
+            effective_season = 1
+        key = self._user_subscription_key(mtype, source, media_id, effective_season)
+        now = int(time.time())
+        with self._lock:
+            store = self._load_user_subscriptions_store()
+            user_map = dict(store.get(uid) or {})
+            existing = user_map.get(key)
+            if existing is None:
+                matched = self._match_user_subscription(
+                    user_map,
+                    mtype=mtype,
+                    media_source=source,
+                    media_id=media_id,
+                    season=effective_season,
+                    sub_id=sub_id,
+                    title=title,
+                )
+                if matched is not None:
+                    existing = matched
+                    matched_key = str(matched.get("key") or "")
+                    if matched_key and matched_key in user_map:
+                        key = matched_key
+            newly_recorded = existing is None
+            record: Dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+            record.update(
+                {
+                    "key": key,
+                    "media_source": source.value if source is not None else record.get("media_source", ""),
+                    "media_id": media_id or record.get("media_id", ""),
+                    "type": mtype.value if mtype is not None else record.get("type", ""),
+                    "season": effective_season,
+                    "title": title or record.get("title", ""),
+                    "year": str(candidate.get("year") or record.get("year") or "").strip(),
+                    "sub_id": sub_id if sub_id not in (None, "") else record.get("sub_id"),
+                    "created_at": int(record.get("created_at") or now),
+                    "updated_at": now,
+                }
+            )
+            for opt_key in ("poster", "backdrop", "overview", "vote"):
+                val = candidate.get(opt_key)
+                if val not in (None, ""):
+                    record[opt_key] = val
+            user_map[key] = record
+            if len(user_map) > self.USER_SUBSCRIPTIONS_MAX_PER_USER:
+                ordered = sorted(
+                    user_map.items(),
+                    key=lambda item: int(item[1].get("created_at") or 0),
+                    reverse=True,
+                )
+                user_map = dict(ordered[: self.USER_SUBSCRIPTIONS_MAX_PER_USER])
+            store[uid] = user_map
+            self._save_user_subscriptions_store(store)
+            return newly_recorded
+
+    def _add_subscription(
+        self,
+        candidate: Dict[str, Any],
+        season: Optional[int],
+        openid: str = "",
+        username: str = "",
+    ) -> str:
+        """调用宿主订阅链添加单个候选，并同步记入用户的个人订阅关系表。"""
         mtype = self._media_type(candidate.get("type"))
         source = self._media_source(candidate.get("media_source"))
         title = str(candidate.get("title") or "").strip()
@@ -1404,6 +1680,14 @@ class WechatSubscribe(_PluginBase):
             if effective_season > 99:
                 return "季号超出范围，请使用 1-99 之间的季数。"
 
+        clean_username = str(username or "").strip()
+        if not clean_username or clean_username == "已授权用户":
+            clean_username = (
+                self._subscription_username_for_openid(openid)
+                if openid
+                else self.USERNAME
+            )
+
         add_args: Dict[str, Any] = {
             "title": title,
             "year": year,
@@ -1411,7 +1695,7 @@ class WechatSubscribe(_PluginBase):
             "media_source": source,
             "media_id": media_id,
             "exist_ok": True,
-            "username": self.USERNAME,
+            "username": clean_username,
         }
         if effective_season is not None:
             add_args["season"] = effective_season
@@ -1422,10 +1706,18 @@ class WechatSubscribe(_PluginBase):
             logger.error(f"公众号添加订阅异常：{title} {err}")
             return f"添加订阅失败：{title}（{err}）"
         label = self._format_result_label(candidate, effective_season)
-        if not sid:
+        already_exists_in_mp = bool(msg and "存在" in str(msg))
+        if not sid and not already_exists_in_mp:
             reason = str(msg or "未知原因")
             return f"添加订阅失败：{label}（{reason}）"
-        if msg and "存在" in str(msg):
+        newly_mine = False
+        if openid:
+            newly_mine = self._record_user_subscription(
+                openid, candidate, effective_season, sub_id=sid
+            )
+        if already_exists_in_mp:
+            if openid and newly_mine:
+                return f"已加入我的订阅（全站追更中）：{label}"
             return f"订阅已存在：{label}"
         return f"已添加订阅：{label}"
 
@@ -2370,6 +2662,25 @@ class WechatSubscribe(_PluginBase):
         parsed = urlparse(target)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return Response(status_code=400)
+        now = time.time()
+        if not hasattr(self, "_portal_image_cache") or self._portal_image_cache is None:
+            self._portal_image_cache = OrderedDict()
+            self._portal_image_cache_bytes = 0
+        with self._lock:
+            cached_img = self._portal_image_cache.get(target)
+            if cached_img is not None:
+                cached_at, cached_bytes, cached_type = cached_img
+                if now - cached_at <= self.PORTAL_IMAGE_CACHE_TTL:
+                    self._portal_image_cache.move_to_end(target)
+                    return Response(
+                        content=cached_bytes,
+                        media_type=cached_type,
+                        headers={"Cache-Control": "public, max-age=604800, immutable"},
+                    )
+                self._portal_image_cache.pop(target, None)
+                self._portal_image_cache_bytes = max(
+                    0, self._portal_image_cache_bytes - len(cached_bytes)
+                )
         fetch_target = self._portal_append_image_api_key(target)
         try:
             res = RequestUtils().get_res(fetch_target)
@@ -2390,21 +2701,53 @@ class WechatSubscribe(_PluginBase):
         content_type = str(raw_type).split(";")[0].strip().lower()
         if not content_type.startswith("image/"):
             content_type = "image/jpeg"
+        if len(content) <= 2 * 1024 * 1024:
+            with self._lock:
+                old = self._portal_image_cache.pop(target, None)
+                if old is not None:
+                    self._portal_image_cache_bytes = max(
+                        0, self._portal_image_cache_bytes - len(old[1])
+                    )
+                self._portal_image_cache[target] = (time.time(), content, content_type)
+                self._portal_image_cache_bytes += len(content)
+                while (
+                    len(self._portal_image_cache) > self.PORTAL_IMAGE_CACHE_MAX_ITEMS
+                    or self._portal_image_cache_bytes > self.PORTAL_IMAGE_CACHE_MAX_BYTES
+                ):
+                    _, evicted = self._portal_image_cache.popitem(last=False)
+                    self._portal_image_cache_bytes = max(
+                        0, self._portal_image_cache_bytes - len(evicted[1])
+                    )
         return Response(
             content=content,
             media_type=content_type,
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "public, max-age=604800, immutable"},
         )
+
+    def _portal_media_server_configs_raw(self) -> Dict[str, Any]:
+        """带短 TTL 缓存读取媒体服务器配置，避免海量海报代理重复查询宿主配置。"""
+        now = time.time()
+        with self._lock:
+            cached = getattr(self, "_portal_emby_config_cache", None)
+            if cached and now - cached[0] <= self.PORTAL_EMBY_CONFIG_CACHE_TTL:
+                return cached[1]
+        try:
+            configs = MediaServerHelper().get_configs() or {}
+        except Exception as err:
+            logger.warning(f"读取媒体服务器配置失败：{err}")
+            return {}
+        if not isinstance(configs, dict):
+            return {}
+        with self._lock:
+            self._portal_emby_config_cache = (time.time(), configs)
+        return configs
 
     def _portal_append_image_api_key(self, target: str) -> str:
         """为匹配 Emby/Jellyfin 配置的图片地址补充 API Key，不向外暴露密钥。"""
         parsed = urlparse(target)
         if "api_key=" in parsed.query:
             return target
-        try:
-            configs = MediaServerHelper().get_configs() or {}
-        except Exception:
-            return target
+        configs = self._portal_media_server_configs_raw()
         if not isinstance(configs, dict):
             return target
         target_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
@@ -2893,12 +3236,70 @@ class WechatSubscribe(_PluginBase):
         assert session is not None
         return self._portal_ok(self._portal_user_payload(session))
 
+    @staticmethod
+    def _extract_query_items_and_total(result: Any) -> Tuple[List[Any], int]:
+        """兼容对象属性与 dict 形式的 SDK 分页结果。"""
+        raw_items = getattr(result, "items", None)
+        if raw_items is None and isinstance(result, dict):
+            raw_items = result.get("items")
+        items = list(raw_items or [])
+        total = getattr(result, "total", None)
+        if total is None and isinstance(result, dict):
+            total = result.get("total")
+        try:
+            total_int = int(total) if total is not None else len(items)
+        except (TypeError, ValueError):
+            total_int = len(items)
+        return items, max(total_int, len(items))
+
+    def _fetch_mp_subscriptions_all(self, max_items: int = 1000) -> List[Any]:
+        """读取 MoviePilot 追更中订阅全集（供个人列表实时聚合与搜索标注使用）。"""
+        collected: List[Any] = []
+        page_num = 1
+        batch_size = 200
+        while len(collected) < max_items:
+            result = list_subscriptions(page={"page": page_num, "count": batch_size})
+            batch, total = self._extract_query_items_and_total(result)
+            if not batch:
+                break
+            collected.extend(batch)
+            if len(collected) >= total or len(batch) < batch_size:
+                break
+            page_num += 1
+        return collected[:max_items]
+
+    def _fetch_mp_subscription_history_all(self, max_items: int = 1000) -> List[Any]:
+        """按完成时间倒序读取 MoviePilot 已入库订阅历史全集。"""
+        collected: List[Any] = []
+        page_num = 1
+        batch_size = 200
+        while len(collected) < max_items:
+            result = list_subscription_history(
+                page={
+                    "page": page_num,
+                    "count": batch_size,
+                    "sort": {"field": "date", "direction": "desc"},
+                }
+            )
+            batch, total = self._extract_query_items_and_total(result)
+            if not batch:
+                break
+            collected.extend(batch)
+            if len(collected) >= total or len(batch) < batch_size:
+                break
+            page_num += 1
+        return collected[:max_items]
+
     async def api_portal_subscriptions(self, request: Request) -> Response:
-        """返回 MoviePilot 当前订阅列表。"""
+        """返回 MoviePilot 当前追更中订阅列表，支持 scope=mine（我的）与 scope=all（全站）。"""
         self._ensure_state()
-        _session, error = self._portal_authenticate(request)
+        session, error = self._portal_authenticate(request)
         if error is not None:
             return error
+        openid = str((session or {}).get("openid") or "").strip()
+        scope = str(request.query_params.get("scope") or "all").strip().lower()
+        if scope not in {"mine", "all"}:
+            scope = "all"
         page = 1
         count = self.PORTAL_PAGE_SIZE
         try:
@@ -2910,28 +3311,85 @@ class WechatSubscribe(_PluginBase):
         except (TypeError, ValueError):
             count = self.PORTAL_PAGE_SIZE
         count = max(1, min(count, 200))
+        user_entries = self._user_subscription_entries(openid)
+
+        if scope == "mine":
+            if not user_entries:
+                return self._portal_ok(
+                    {
+                        "items": [],
+                        "total": 0,
+                        "page": page,
+                        "count": count,
+                        "scope": "mine",
+                    }
+                )
+            try:
+                all_raw = await asyncio.to_thread(self._fetch_mp_subscriptions_all)
+            except Exception as err:
+                logger.error(f"门户读取个人订阅列表失败：{err}")
+                return self._portal_error("读取订阅列表失败，请稍后重试", 500)
+            matched_pairs: List[Tuple[int, Dict[str, Any]]] = []
+            for raw_item in all_raw:
+                payload = self._portal_subscription_payload(raw_item)
+                entry = self._match_user_subscription(
+                    user_entries,
+                    mtype=payload.get("type"),
+                    media_source=payload.get("media_source"),
+                    media_id=payload.get("media_id"),
+                    season=payload.get("season"),
+                    sub_id=payload.get("id"),
+                    title=payload.get("name") or "",
+                )
+                if entry is not None:
+                    payload["my_subscribed"] = True
+                    matched_pairs.append((int(entry.get("created_at") or 0), payload))
+            matched_pairs.sort(key=lambda pair: pair[0], reverse=True)
+            total = len(matched_pairs)
+            start = (page - 1) * count
+            page_items = [pair[1] for pair in matched_pairs[start : start + count]]
+            return self._portal_ok(
+                {
+                    "items": page_items,
+                    "total": total,
+                    "page": page,
+                    "count": count,
+                    "scope": "mine",
+                }
+            )
+
         try:
-            result = list_subscriptions(
-                page={"page": page, "count": count}
+            result = await asyncio.to_thread(
+                list_subscriptions,
+                page={"page": page, "count": count},
             )
         except Exception as err:
             logger.error(f"门户读取订阅列表失败：{err}")
             return self._portal_error("读取订阅列表失败，请稍后重试", 500)
-        raw_items = getattr(result, "items", None)
-        if raw_items is None and isinstance(result, dict):
-            raw_items = result.get("items")
-        items = [
-            self._portal_subscription_payload(item) for item in (raw_items or [])
-        ]
-        total = getattr(result, "total", None)
-        if total is None and isinstance(result, dict):
-            total = result.get("total")
+        raw_items, total = self._extract_query_items_and_total(result)
+        items: List[Dict[str, Any]] = []
+        for item in raw_items:
+            payload = self._portal_subscription_payload(item)
+            payload["my_subscribed"] = (
+                self._match_user_subscription(
+                    user_entries,
+                    mtype=payload.get("type"),
+                    media_source=payload.get("media_source"),
+                    media_id=payload.get("media_id"),
+                    season=payload.get("season"),
+                    sub_id=payload.get("id"),
+                    title=payload.get("name") or "",
+                )
+                is not None
+            )
+            items.append(payload)
         return self._portal_ok(
             {
                 "items": items,
-                "total": int(total or len(items)),
+                "total": total,
                 "page": page,
                 "count": count,
+                "scope": "all",
             }
         )
 
@@ -2962,14 +3420,19 @@ class WechatSubscribe(_PluginBase):
             "lack_episode": data.get("lack_episode"),
             "media_source": source.value if source is not None else None,
             "media_id": str(data.get("media_id") or "").strip() or None,
+            "my_subscribed": False,
         }
 
     async def api_portal_subscription_history(self, request: Request) -> Response:
-        """返回 MoviePilot 已完成入库的订阅历史列表（按完成时间倒序）。"""
+        """返回 MoviePilot 已完成入库的订阅历史列表（按完成时间倒序），支持 scope=mine|all。"""
         self._ensure_state()
-        _session, error = self._portal_authenticate(request)
+        session, error = self._portal_authenticate(request)
         if error is not None:
             return error
+        openid = str((session or {}).get("openid") or "").strip()
+        scope = str(request.query_params.get("scope") or "all").strip().lower()
+        if scope not in {"mine", "all"}:
+            scope = "all"
         page = 1
         count = self.PORTAL_PAGE_SIZE
         try:
@@ -2981,33 +3444,89 @@ class WechatSubscribe(_PluginBase):
         except (TypeError, ValueError):
             count = self.PORTAL_PAGE_SIZE
         count = max(1, min(count, 200))
+        user_entries = self._user_subscription_entries(openid)
+
+        if scope == "mine":
+            if not user_entries:
+                return self._portal_ok(
+                    {
+                        "items": [],
+                        "total": 0,
+                        "page": page,
+                        "count": count,
+                        "scope": "mine",
+                    }
+                )
+            try:
+                all_raw = await asyncio.to_thread(
+                    self._fetch_mp_subscription_history_all
+                )
+            except Exception as err:
+                logger.error(f"门户读取个人已入库订阅历史失败：{err}")
+                return self._portal_error("读取已入库订阅记录失败，请稍后重试", 500)
+            matched_items: List[Dict[str, Any]] = []
+            for raw_item in all_raw:
+                payload = self._portal_subscription_history_payload(raw_item)
+                entry = self._match_user_subscription(
+                    user_entries,
+                    mtype=payload.get("type"),
+                    media_source=payload.get("media_source"),
+                    media_id=payload.get("media_id"),
+                    season=payload.get("season"),
+                    sub_id=payload.get("id"),
+                    title=payload.get("name") or "",
+                )
+                if entry is not None:
+                    payload["my_subscribed"] = True
+                    matched_items.append(payload)
+            total = len(matched_items)
+            start = (page - 1) * count
+            return self._portal_ok(
+                {
+                    "items": matched_items[start : start + count],
+                    "total": total,
+                    "page": page,
+                    "count": count,
+                    "scope": "mine",
+                }
+            )
+
         try:
-            result = list_subscription_history(
+            result = await asyncio.to_thread(
+                list_subscription_history,
                 page={
                     "page": page,
                     "count": count,
                     "sort": {"field": "date", "direction": "desc"},
-                }
+                },
             )
         except Exception as err:
             logger.error(f"门户读取订阅完成历史失败：{err}")
             return self._portal_error("读取已入库订阅记录失败，请稍后重试", 500)
-        raw_items = getattr(result, "items", None)
-        if raw_items is None and isinstance(result, dict):
-            raw_items = result.get("items")
-        items = [
-            self._portal_subscription_history_payload(item)
-            for item in (raw_items or [])
-        ]
-        total = getattr(result, "total", None)
-        if total is None and isinstance(result, dict):
-            total = result.get("total")
+        raw_items, total = self._extract_query_items_and_total(result)
+        items: List[Dict[str, Any]] = []
+        for item in raw_items:
+            payload = self._portal_subscription_history_payload(item)
+            payload["my_subscribed"] = (
+                self._match_user_subscription(
+                    user_entries,
+                    mtype=payload.get("type"),
+                    media_source=payload.get("media_source"),
+                    media_id=payload.get("media_id"),
+                    season=payload.get("season"),
+                    sub_id=payload.get("id"),
+                    title=payload.get("name") or "",
+                )
+                is not None
+            )
+            items.append(payload)
         return self._portal_ok(
             {
                 "items": items,
-                "total": int(total or len(items)),
+                "total": total,
                 "page": page,
                 "count": count,
+                "scope": "all",
             }
         )
 
@@ -3038,6 +3557,7 @@ class WechatSubscribe(_PluginBase):
             "lack_episode": 0,
             "media_source": source.value if source is not None else None,
             "media_id": str(data.get("media_id") or "").strip() or None,
+            "my_subscribed": False,
         }
 
     def _portal_trending_candidate(
@@ -4214,11 +4734,12 @@ class WechatSubscribe(_PluginBase):
         return payload
 
     async def api_portal_media_detail(self, request: Request) -> Response:
-        """返回门户单部影视的完整详情信息（可选按 season 读取对应分集）。"""
+        """返回门户单部影视的完整详情信息（可选按 season 读取对应分集），并附带当前用户的 my_subscribed 状态。"""
         self._ensure_state()
-        _session, error = self._portal_authenticate(request)
+        session, error = self._portal_authenticate(request)
         if error is not None:
             return error
+        openid = str((session or {}).get("openid") or "").strip()
         title = str(request.query_params.get("title") or "").strip()
         year = str(request.query_params.get("year") or "").strip()
         media_id = str(request.query_params.get("media_id") or "").strip()
@@ -4244,38 +4765,94 @@ class WechatSubscribe(_PluginBase):
         now = time.time()
         if not hasattr(self, "_portal_detail_cache") or self._portal_detail_cache is None:
             self._portal_detail_cache = {}
+        detail: Optional[Dict[str, Any]] = None
         with self._lock:
             cached = self._portal_detail_cache.get(cache_key)
             if cached and now - cached[0] <= self.PORTAL_DETAIL_CACHE_TTL:
-                return self._portal_ok(cached[1])
-        detail = await asyncio.to_thread(
-            self._fetch_portal_media_detail, title, year, mtype, source, media_id, season
+                detail = cached[1]
+        if detail is None:
+            detail = await asyncio.to_thread(
+                self._fetch_portal_media_detail, title, year, mtype, source, media_id, season
+            )
+            if detail.get("title"):
+                with self._lock:
+                    if len(self._portal_detail_cache) >= 200:
+                        self._portal_detail_cache.clear()
+                    self._portal_detail_cache[cache_key] = (time.time(), detail)
+        # 详情缓存跨用户共享，my_subscribed 按当前请求用户动态叠加，不写回共享缓存。
+        result = dict(detail)
+        effective_season = season or result.get("selected_season")
+        result["my_subscribed"] = self._is_user_subscribed(
+            openid,
+            mtype=result.get("type") or mtype,
+            media_source=result.get("media_source") or source,
+            media_id=result.get("media_id") or media_id,
+            season=effective_season,
+            title=str(result.get("title") or title),
         )
-        if detail.get("title"):
-            with self._lock:
-                if len(self._portal_detail_cache) >= 200:
-                    self._portal_detail_cache.clear()
-                self._portal_detail_cache[cache_key] = (time.time(), detail)
-        return self._portal_ok(detail)
+        return self._portal_ok(result)
 
     async def api_portal_media_search(self, request: Request) -> Response:
-        """搜索 MoviePilot 可订阅的媒体候选。"""
+        """搜索 MoviePilot 可订阅的媒体候选，并标注全站订阅状态与当前用户个人订阅状态。"""
         self._ensure_state()
-        _session, error = self._portal_authenticate(request)
+        session, error = self._portal_authenticate(request)
         if error is not None:
             return error
+        openid = str((session or {}).get("openid") or "").strip()
         body = await self._portal_read_json(request)
         keyword = str(body.get("keyword") or "").strip()
         if not keyword:
             return self._portal_error("请输入要搜索的片名", 400)
         if len(keyword) > 100:
             return self._portal_error("搜索关键词过长", 400)
-        candidates = self._search_candidates(keyword)
-        items = [
-            self._portal_candidate_payload(candidate)
-            for candidate in candidates
-            if candidate
-        ]
+
+        def _search_with_subs() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            cands = self._search_candidates(keyword)
+            mp_subs: List[Dict[str, Any]] = []
+            try:
+                for raw_sub in self._fetch_mp_subscriptions_all(max_items=500):
+                    mp_subs.append(self._portal_dump(raw_sub))
+            except Exception as err:
+                logger.debug(f"搜索结果关联全站订阅状态跳过：{err}")
+            return cands, mp_subs
+
+        candidates, mp_subs = await asyncio.to_thread(_search_with_subs)
+        user_entries = self._user_subscription_entries(openid)
+        mp_media_keys: Set[Tuple[str, str]] = set()
+        mp_titles: Set[Tuple[str, str]] = set()
+        for sub_data in mp_subs:
+            sub_mtype = self._normalize_sub_mtype(sub_data.get("type"))
+            sub_mid = str(sub_data.get("media_id") or "").strip()
+            sub_name = str(sub_data.get("name") or sub_data.get("keyword") or "").strip().lower()
+            if sub_mid:
+                mp_media_keys.add((sub_mtype, sub_mid))
+            elif sub_name:
+                mp_titles.add((sub_mtype, sub_name))
+
+        user_media_keys: Set[Tuple[str, str]] = set()
+        for entry in user_entries.values():
+            emtype = self._normalize_sub_mtype(entry.get("type"))
+            emid = str(entry.get("media_id") or "").strip()
+            if emid:
+                user_media_keys.add((emtype, emid))
+
+        items: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            if not candidate:
+                continue
+            payload = self._portal_candidate_payload(candidate)
+            cmtype = self._normalize_sub_mtype(payload.get("type"))
+            cmid = str(payload.get("media_id") or "").strip()
+            ctitle = str(payload.get("title") or "").strip().lower()
+            is_global_sub = (
+                (cmtype, cmid) in mp_media_keys
+                if cmid
+                else (cmtype, ctitle) in mp_titles
+            )
+            is_my_sub = (cmtype, cmid) in user_media_keys if cmid else False
+            payload["subscribed"] = is_global_sub or is_my_sub
+            payload["my_subscribed"] = is_my_sub
+            items.append(payload)
         return self._portal_ok({"items": items, "keyword": keyword})
 
     def _portal_candidate_payload(self, candidate: Dict[str, Any]) -> Dict[str, Any]:
@@ -4293,14 +4870,18 @@ class WechatSubscribe(_PluginBase):
             "backdrop": self._portal_image_url(candidate.get("backdrop")),
             "overview": str(candidate.get("overview") or "").strip(),
             "vote": candidate.get("vote"),
+            "subscribed": False,
+            "my_subscribed": False,
         }
 
     async def api_portal_media_subscribe(self, request: Request) -> Response:
-        """为当前门户用户添加 MoviePilot 订阅。"""
+        """为当前门户用户添加订阅；若全站已存在（如自动榜单），则同步关联到个人订阅。"""
         self._ensure_state()
-        _session, error = self._portal_authenticate(request)
+        session, error = self._portal_authenticate(request)
         if error is not None:
             return error
+        openid = str((session or {}).get("openid") or "").strip()
+        username = str((session or {}).get("username") or "").strip()
         body = await self._portal_read_json(request)
         candidate: Dict[str, Any] = {
             "title": str(body.get("title") or "").strip(),
@@ -4309,6 +4890,9 @@ class WechatSubscribe(_PluginBase):
             "media_source": body.get("media_source"),
             "media_id": str(body.get("media_id") or "").strip(),
         }
+        for opt_key in ("poster", "backdrop", "overview", "vote"):
+            if body.get(opt_key) not in (None, ""):
+                candidate[opt_key] = body.get(opt_key)
         mtype = self._media_type(candidate.get("type"))
         source = self._media_source(candidate.get("media_source"))
         if (
@@ -4327,23 +4911,34 @@ class WechatSubscribe(_PluginBase):
                 return self._portal_error("季数无效", 400)
             if season < 1 or season > 99:
                 return self._portal_error("季号超出范围，请使用 1-99 之间的季数", 400)
-        message = self._add_subscription(candidate, season)
+        message = await asyncio.to_thread(
+            self._add_subscription,
+            candidate,
+            season,
+            openid,
+            username,
+        )
         added = message.startswith("已添加订阅")
-        exists = message.startswith("订阅已存在")
+        joined_mine = message.startswith("已加入我的订阅")
+        already_mine = message.startswith("订阅已存在")
+        exists = already_mine or joined_mine
+        my_added = added or joined_mine
         if added and hasattr(self, "_portal_detail_cache") and self._portal_detail_cache:
             with self._lock:
                 self._portal_detail_cache.clear()
         return self._portal_ok(
-            {"added": added, "exists": exists, "message": message}
+            {
+                "added": added,
+                "exists": exists,
+                "my_added": my_added,
+                "already_mine": already_mine,
+                "message": message,
+            }
         )
 
     def _portal_emby_configs(self) -> List[Dict[str, str]]:
         """返回已启用的 Emby 媒体服务器配置，若无则回退到其他媒体服务器。"""
-        try:
-            configs = MediaServerHelper().get_configs() or {}
-        except Exception as err:
-            logger.warning(f"读取媒体服务器配置失败：{err}")
-            return []
+        configs = self._portal_media_server_configs_raw()
         emby: List[Dict[str, str]] = []
         fallback: List[Dict[str, str]] = []
         if isinstance(configs, dict):
@@ -4435,15 +5030,22 @@ class WechatSubscribe(_PluginBase):
         _session, error = self._portal_authenticate(request)
         if error is not None:
             return error
-        chain = MediaServerChain()
+        def _load_libraries() -> List[Tuple[Dict[str, str], List[Any]]]:
+            chain = MediaServerChain()
+            loaded: List[Tuple[Dict[str, str], List[Any]]] = []
+            for config in self._portal_emby_configs():
+                name = config["name"]
+                try:
+                    libs = chain.librarys(server=name) or []
+                except Exception as err:
+                    logger.warning(f"门户读取媒体库失败：{name} {err}")
+                    libs = []
+                loaded.append((config, libs))
+            return loaded
+
         servers: List[Dict[str, Any]] = []
-        for config in self._portal_emby_configs():
+        for config, libraries in await asyncio.to_thread(_load_libraries):
             name = config["name"]
-            try:
-                libraries = chain.librarys(server=name) or []
-            except Exception as err:
-                logger.warning(f"门户读取媒体库失败：{name} {err}")
-                libraries = []
             converted: List[Dict[str, Any]] = []
             for library in libraries:
                 data = self._portal_dump(library)
@@ -4480,20 +5082,26 @@ class WechatSubscribe(_PluginBase):
         except (TypeError, ValueError):
             count = 24
         count = max(1, min(count, 100))
-        configs = [
-            config
-            for config in self._portal_emby_configs()
-            if not server_filter or config["name"] == server_filter
-        ]
-        chain = MediaServerChain()
+        def _load_latest() -> List[Tuple[str, List[Any]]]:
+            configs = [
+                config
+                for config in self._portal_emby_configs()
+                if not server_filter or config["name"] == server_filter
+            ]
+            chain = MediaServerChain()
+            loaded: List[Tuple[str, List[Any]]] = []
+            for config in configs:
+                name = config["name"]
+                try:
+                    found = chain.latest(name, count=count) or []
+                except Exception as err:
+                    logger.warning(f"门户读取最近入库失败：{name} {err}")
+                    found = []
+                loaded.append((name, found))
+            return loaded
+
         items: List[Dict[str, Any]] = []
-        for config in configs:
-            name = config["name"]
-            try:
-                found = chain.latest(name, count=count) or []
-            except Exception as err:
-                logger.warning(f"门户读取最近入库失败：{name} {err}")
-                found = []
+        for name, found in await asyncio.to_thread(_load_latest):
             for item in found:
                 items.append(self._portal_emby_play_payload(item, name))
         return self._portal_ok(
@@ -4526,7 +5134,8 @@ class WechatSubscribe(_PluginBase):
             limit = 30
         limit = max(1, min(limit, 60))
         try:
-            page = MediaServerChain().browse_items(
+            page = await asyncio.to_thread(
+                MediaServerChain().browse_items,
                 server=server,
                 library_id=library_id,
                 item_type=item_type,
@@ -4594,8 +5203,11 @@ class WechatSubscribe(_PluginBase):
         limit = max(1, min(limit, 50))
         server = str(request.query_params.get("server") or "").strip() or None
         try:
-            found = MediaServerChain().search_library(
-                keyword=keyword, limit=limit, server=server
+            found = await asyncio.to_thread(
+                MediaServerChain().search_library,
+                keyword=keyword,
+                limit=limit,
+                server=server,
             )
         except Exception as err:
             logger.warning(f"门户搜索媒体库失败：{keyword} {err}")

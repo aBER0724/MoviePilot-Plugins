@@ -1472,8 +1472,11 @@ def test_portal_subscriptions_maps_snapshot(monkeypatch) -> None:
 
 
 def test_portal_subscription_history(monkeypatch) -> None:
-    plugin = _make_portal_plugin()
-    token = _bind_portal_token(plugin)
+    """已入库订阅历史接口返回已完成订阅快照并按 date 倒序请求。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    token = _portal_token(plugin)
     snapshot = SimpleNamespace(
         id=99,
         name="沙丘2",
@@ -1591,8 +1594,235 @@ def test_portal_media_search_and_subscribe(monkeypatch) -> None:
     assert subscribe.status_code == 200
     data = json.loads(subscribe.body)["data"]
     assert data["added"] is True
+    assert data["my_added"] is True
     assert calls[0]["season"] == 2
     assert calls[0]["mtype"] == MediaType.TV
+
+
+def test_portal_user_subscriptions_isolation_and_join_existing(monkeypatch) -> None:
+    """个人订阅关系表隔离用户视图，全站已有订阅（如自动榜单）可加入当前用户我的订阅，公众号同步计入。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, store = _portal_plugin(monkeypatch)
+    store["emby_identities"] = {
+        "openid-alice": {"username": "alice", "server": "Emby"},
+        "openid-bob": {"username": "bob", "server": "Emby"},
+    }
+    token_alice = plugin._create_portal_session(
+        "openid-alice", {"username": "alice", "server": "Emby"}
+    )
+    token_bob = plugin._create_portal_session(
+        "openid-bob", {"username": "bob", "server": "Emby"}
+    )
+
+    # 模拟自动榜单已订阅「怪奇物语」(id=10, media_id=66732) 与 Bob 独有订阅「沙丘」(id=11, media_id=438631)
+    mp_active = [
+        SimpleNamespace(
+            id=10,
+            name="怪奇物语",
+            year="2016",
+            type=MediaType.TV,
+            season=1,
+            poster="https://image.tmdb.org/t/p/w500/st.jpg",
+            backdrop=None,
+            vote=8.6,
+            description="自动榜单订阅",
+            state="R",
+            last_update="2026-12-30",
+            date="2026-12-01",
+            total_episode=8,
+            lack_episode=1,
+            media_source=MediaSource.TMDB,
+            media_id="66732",
+        ),
+        SimpleNamespace(
+            id=11,
+            name="沙丘",
+            year="2021",
+            type=MediaType.MOVIE,
+            season=None,
+            poster="https://image.tmdb.org/t/p/w500/dune.jpg",
+            backdrop=None,
+            vote=8.0,
+            description="电影",
+            state="R",
+            last_update="2026-12-30",
+            date="2026-12-02",
+            total_episode=None,
+            lack_episode=None,
+            media_source=MediaSource.TMDB,
+            media_id="438631",
+        ),
+    ]
+    mp_history = [
+        SimpleNamespace(
+            id=99,
+            name="怪奇物语",
+            year="2016",
+            type=MediaType.TV,
+            season=1,
+            poster="https://image.tmdb.org/t/p/w500/st.jpg",
+            backdrop=None,
+            vote=8.6,
+            description="自动榜单订阅",
+            date="2026-12-31 12:00:00",
+            total_episode=8,
+            media_source=MediaSource.TMDB,
+            media_id="66732",
+        )
+    ]
+
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscriptions",
+        lambda **kwargs: SimpleNamespace(items=mp_active, total=len(mp_active)),
+    )
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscription_history",
+        lambda **kwargs: SimpleNamespace(items=mp_history, total=len(mp_history)),
+    )
+
+    class _ExistingSubscriber:
+        def add(self, **kwargs: Any) -> tuple:
+            if kwargs.get("media_id") == "66732":
+                return (10, "订阅已存在")
+            return (11, "新增订阅成功")
+
+    monkeypatch.setattr(
+        plugin_module, "SubscribeChain", lambda: _ExistingSubscriber()
+    )
+
+    # 1. Alice 初始我的订阅为空，全站可见 2 条且均标记 my_subscribed=False
+    r_empty = asyncio.run(
+        plugin.api_portal_subscriptions(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token_alice}"},
+                query={"scope": "mine"},
+            )
+        )
+    )
+    assert json.loads(r_empty.body)["data"]["total"] == 0
+
+    r_all = asyncio.run(
+        plugin.api_portal_subscriptions(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token_alice}"},
+                query={"scope": "all"},
+            )
+        )
+    )
+    all_data = json.loads(r_all.body)["data"]
+    assert all_data["total"] == 2
+    assert all(not item["my_subscribed"] for item in all_data["items"])
+
+    # 2. Alice 订阅自动榜单已存在的「怪奇物语」-> 不重复建任务，但加入 Alice 个人订阅
+    r_join = asyncio.run(
+        plugin.api_portal_media_subscribe(
+            _PortalRequest(
+                "POST",
+                headers={"authorization": f"Bearer {token_alice}"},
+                body={
+                    "title": "怪奇物语",
+                    "year": "2016",
+                    "type": "电视剧",
+                    "media_source": "themoviedb",
+                    "media_id": "66732",
+                    "season": 1,
+                },
+            )
+        )
+    )
+    join_data = json.loads(r_join.body)["data"]
+    assert join_data["added"] is False
+    assert join_data["exists"] is True
+    assert join_data["my_added"] is True
+    assert "已加入我的订阅" in join_data["message"]
+
+    # 3. 再次点击则提示订阅已存在且 already_mine=True
+    r_dup = asyncio.run(
+        plugin.api_portal_media_subscribe(
+            _PortalRequest(
+                "POST",
+                headers={"authorization": f"Bearer {token_alice}"},
+                body={
+                    "title": "怪奇物语",
+                    "year": "2016",
+                    "type": "电视剧",
+                    "media_source": "themoviedb",
+                    "media_id": "66732",
+                    "season": 1,
+                },
+            )
+        )
+    )
+    dup_data = json.loads(r_dup.body)["data"]
+    assert dup_data["already_mine"] is True
+
+    # 4. Bob 通过公众号文本添加「沙丘」-> 同步计入 Bob 个人订阅，不出现在 Alice 的我的订阅
+    oa_msg = plugin._add_subscription(
+        {
+            "title": "沙丘",
+            "year": "2021",
+            "type": MediaType.MOVIE,
+            "media_source": MediaSource.TMDB,
+            "media_id": "438631",
+        },
+        None,
+        openid="openid-bob",
+        username="bob",
+    )
+    assert oa_msg.startswith("已添加订阅")
+
+    r_alice_mine = asyncio.run(
+        plugin.api_portal_subscriptions(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token_alice}"},
+                query={"scope": "mine"},
+            )
+        )
+    )
+    alice_items = json.loads(r_alice_mine.body)["data"]["items"]
+    assert [it["name"] for it in alice_items] == ["怪奇物语"]
+    assert alice_items[0]["my_subscribed"] is True
+
+    r_bob_mine = asyncio.run(
+        plugin.api_portal_subscriptions(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token_bob}"},
+                query={"scope": "mine"},
+            )
+        )
+    )
+    bob_items = json.loads(r_bob_mine.body)["data"]["items"]
+    assert [it["name"] for it in bob_items] == ["沙丘"]
+
+    # 5. 已入库历史同样按用户隔离：Alice 能看到怪奇物语，Bob 个人历史为空
+    r_alice_hist = asyncio.run(
+        plugin.api_portal_subscription_history(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token_alice}"},
+                query={"scope": "mine"},
+            )
+        )
+    )
+    assert len(json.loads(r_alice_hist.body)["data"]["items"]) == 1
+
+    r_bob_hist = asyncio.run(
+        plugin.api_portal_subscription_history(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token_bob}"},
+                query={"scope": "mine"},
+            )
+        )
+    )
+    assert json.loads(r_bob_hist.body)["data"]["total"] == 0
 
 
 def test_portal_emby_libraries_and_items(monkeypatch) -> None:
