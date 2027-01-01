@@ -454,7 +454,9 @@ const app = { event: null, text: null }
   assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
   assert(pageText().includes('斋藤圭一郎') && pageText().includes('Director') && pageText().includes('种崎敦美') && pageText().includes('芙莉莲'), '主创团队与演员阵容未渲染')
   assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('linear-gradient(')), '详情页 Hero 背景应使用原生 CSS linear-gradient 平滑渐变')
-  assert(flatten(page.data.root).filter(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur(')).length >= 5, '详情页与底部悬浮栏应渲染 Liquid Glass 样式')
+  const detailGlassNodes = flatten(page.data.root).filter(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur('))
+  assert(detailGlassNodes.length >= 3 && detailGlassNodes.length <= 4, '详情页应仅在悬浮底栏与 Hero 悬浮按钮使用 Liquid Glass 毛玻璃，避免滚动卡顿')
+  assert(!flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('inset 0px 1px 1px')), '不应存在发灰的黑色内阴影 inset_shadow_xs')
   assert(pageText().includes('1. S1 第 1 集故事') && pageText().includes('1-10') && pageText().includes('11-15'), '分集剧照与区间切换未渲染')
   // Switch episode range pill 1-10 -> 11-15
   await press('11-15')

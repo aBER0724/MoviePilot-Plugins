@@ -396,7 +396,12 @@ fn clear_session(s: State) {
 }
 
 fn switch_main_tab(s: State, target: Tab) {
-    s.nav_stack.set(Vec::new());
+    if s.tab.get() == target && s.nav_stack.get().is_empty() {
+        return;
+    }
+    if !s.nav_stack.get().is_empty() {
+        s.nav_stack.set(Vec::new());
+    }
     s.tab.set(target);
 }
 
@@ -1239,124 +1244,70 @@ fn subscribe_candidate(
 // ---------- Unified Liquid Glass Design System ----------
 
 fn glass_canvas<T: Styled>(el: T) -> T {
-    el.bg_linear_to_b()
-        .gradient_from(rgb(BG_TOP))
-        .gradient_via(rgb(BG_MID))
-        .gradient_to(rgb(BG_BOT))
+    el.bg(rgb(0xf4f6f9))
 }
 
 fn glass_surface<T: Styled>(el: T) -> T {
     el.border_1()
-        .border_color(rgba(0xffffffe8))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xffffffe6))
-        .gradient_to(rgba(0xffffffbd))
-        .backdrop_blur(px(18.0))
-        .backdrop_saturate(1.7)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0x0f172a10))
+        .bg(rgb(CARD))
+        .shadow_xs()
 }
 
-/// Lighter translucent card without backdrop_blur for repeating list rows so scrolling stays 60fps.
+/// Lightweight card surface for repeating list rows so scrolling stays 60fps.
 fn glass_list_card<T: Styled>(el: T) -> T {
     el.border_1()
-        .border_color(rgba(0xffffffeb))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xffffffeb))
-        .gradient_to(rgba(0xffffffcc))
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0x0f172a10))
+        .bg(rgb(CARD))
 }
 
 fn glass_input_surface<T: Styled>(el: T) -> T {
     el.rounded(px(999.0))
         .border_1()
-        .border_color(rgba(0x0f172a1c))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xffffffec))
-        .gradient_to(rgba(0xffffffc7))
-        .backdrop_blur(px(16.0))
-        .backdrop_saturate(1.6)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0x0f172a1a))
+        .bg(rgb(CARD))
+        .shadow_xs()
 }
 
 fn glass_primary_pill<T: Styled>(el: T) -> T {
     el.rounded(px(999.0))
-        .border_1()
-        .border_color(rgba(0x6ee7b799))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0x10b981eb))
-        .gradient_via(rgba(0x059669f2))
-        .gradient_to(rgba(0x047857f7))
-        .backdrop_blur(px(18.0))
-        .backdrop_saturate(1.8)
-        .shadow_md()
-        .inset_shadow_xs()
+        .bg(rgb(0x059669))
+        .shadow_sm()
 }
 
 fn glass_secondary_pill<T: Styled>(el: T) -> T {
     el.rounded(px(999.0))
         .border_1()
-        .border_color(rgba(0x0f172a18))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xffffffeb))
-        .gradient_to(rgba(0xffffffbd))
-        .backdrop_blur(px(16.0))
-        .backdrop_saturate(1.7)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0x0f172a16))
+        .bg(rgb(CARD))
+        .shadow_xs()
 }
 
 fn glass_accent_pill<T: Styled>(el: T) -> T {
     el.rounded(px(999.0))
         .border_1()
-        .border_color(rgba(0x10b98159))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xd1fae5d9))
-        .gradient_to(rgba(0xa7f3d0a8))
-        .backdrop_blur(px(16.0))
-        .backdrop_saturate(1.7)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0x10b98138))
+        .bg(rgba(0x10b9811a))
 }
 
 fn glass_danger_pill<T: Styled>(el: T) -> T {
     el.rounded(px(999.0))
         .border_1()
-        .border_color(rgba(0xf871716b))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xfee2e2de))
-        .gradient_to(rgba(0xfecacaa8))
-        .backdrop_blur(px(16.0))
-        .backdrop_saturate(1.6)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0xef444438))
+        .bg(rgba(0xef444414))
 }
 
 fn glass_dark_pill<T: Styled>(el: T) -> T {
     el.rounded(px(999.0))
         .border_1()
-        .border_color(rgba(0xffffff3d))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xffffff2e))
-        .gradient_to(rgba(0xffffff14))
-        .backdrop_blur(px(18.0))
-        .backdrop_saturate(1.8)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0xffffff28))
+        .bg(rgba(0xffffff18))
 }
 
 fn glass_dark_card<T: Styled>(el: T) -> T {
     el.border_1()
-        .border_color(rgba(0xffffff26))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0xffffff1c))
-        .gradient_to(rgba(0xffffff0c))
-        .backdrop_blur(px(16.0))
-        .backdrop_saturate(1.6)
-        .shadow_sm()
-        .inset_shadow_xs()
+        .border_color(rgba(0xffffff1a))
+        .bg(rgba(0xffffff0f))
 }
 
 fn choice_chip(
@@ -1378,23 +1329,18 @@ fn choice_chip(
         .border_1()
         .border_color(move || {
             if selected.get() == border_value {
-                rgba(0x6ee7b799)
+                rgb(0x059669)
             } else {
-                rgba(0x0f172a18)
+                rgba(0x0f172a14)
             }
         })
         .bg(move || {
             if selected.get() == bg_value {
-                rgba(0x059669ec)
+                rgb(0x059669)
             } else {
-                rgba(0xffffffd8)
+                rgb(CARD)
             }
         })
-        .backdrop_blur(px(14.0))
-        .backdrop_saturate(1.6)
-        .shadow_sm()
-        .inset_shadow_xs()
-        .active(|style| style.opacity(0.75))
         .on_press(on_press)
         .child(
             text(label)
@@ -1568,13 +1514,8 @@ fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl 
                 .gap(px(10.0))
                 .rounded(px(18.0))
                 .border_1()
-                .border_color(rgba(0xf8717166))
-                .bg_linear_to_b()
-                .gradient_from(rgba(0xfef2f2e8))
-                .gradient_to(rgba(0xfee2e2c8))
-                .backdrop_blur(px(16.0))
-                .backdrop_saturate(1.6)
-                .shadow_sm()
+                .border_color(rgba(0xef444438))
+                .bg(rgb(0xfef2f2))
                 .px(px(14.0))
                 .py(px(10.0))
                 .child(
@@ -1851,7 +1792,13 @@ fn boot_screen() -> impl IntoElement {
 }
 
 fn login_screen(s: State) -> impl IntoElement {
-    scroll().flex_1().child(
+    scroll()
+        .flex_1()
+        .bg_linear_to_b()
+        .gradient_from(rgb(BG_TOP))
+        .gradient_via(rgb(BG_MID))
+        .gradient_to(rgb(BG_BOT))
+        .child(
         view()
             .px(px(24.0))
             .pt(px(52.0))
@@ -1894,13 +1841,17 @@ fn login_screen(s: State) -> impl IntoElement {
                     ),
             )
             .child(
-                glass_surface(
-                    view()
-                        .gap(px(12.0))
-                        .rounded(px(24.0))
-                        .px(px(18.0))
-                        .py(px(22.0)),
-                )
+                view()
+                    .gap(px(12.0))
+                    .rounded(px(24.0))
+                    .border_1()
+                    .border_color(rgba(0xffffffe8))
+                    .bg(rgba(0xffffffd9))
+                    .backdrop_blur(px(16.0))
+                    .backdrop_saturate(1.4)
+                    .shadow_md()
+                    .px(px(18.0))
+                    .py(px(22.0))
                     .child(
                         login_button("微信一键登录", true, s.login_busy, move || {
                             do_login(s, LoginMode::Wechat)
@@ -2100,8 +2051,8 @@ fn bottom_nav(s: State) -> impl IntoElement {
     let is_dark = move || s.tab.get() == Tab::Detail;
     view()
         .absolute()
-        .left(px(14.0))
-        .right(px(14.0))
+        .left(px(16.0))
+        .right(px(16.0))
         .bottom(px(16.0))
         .flex_row()
         .gap(px(4.0))
@@ -2109,24 +2060,23 @@ fn bottom_nav(s: State) -> impl IntoElement {
         .border_1()
         .border_color(move || {
             if is_dark() {
-                rgba(0xffffff2e)
+                rgba(0xffffff26)
             } else {
-                rgba(0xffffffeb)
+                rgba(0x0f172a14)
             }
         })
         .bg(move || {
             if is_dark() {
-                rgba(0x161c28cc)
+                rgba(0x161b26d4)
             } else {
-                rgba(0xffffffc8)
+                rgba(0xffffffd6)
             }
         })
-        .backdrop_blur(px(24.0))
-        .backdrop_saturate(1.9)
-        .shadow_lg()
-        .inset_shadow_xs()
+        .backdrop_blur(px(14.0))
+        .backdrop_saturate(1.5)
+        .shadow_md()
         .px(px(6.0))
-        .py(px(6.0))
+        .py(px(5.0))
         .child(nav_item(
             s,
             "首页",
@@ -2180,7 +2130,6 @@ fn nav_item(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let active_bg = active.clone();
-    let active_border = active.clone();
     let active_on = active.clone();
     let active_off = active.clone();
     view()
@@ -2189,30 +2138,17 @@ fn nav_item(
         .gap(px(2.0))
         .py(px(6.0))
         .rounded(px(999.0))
-        .border_1()
-        .border_color(move || {
-            if active_border() {
-                if s.tab.get() == Tab::Detail {
-                    rgba(0x34d39955)
-                } else {
-                    rgba(0x10b98144)
-                }
-            } else {
-                rgba(0x00000000)
-            }
-        })
         .bg(move || {
             if active_bg() {
                 if s.tab.get() == Tab::Detail {
-                    rgba(0x10b98133)
+                    rgba(0xffffff20)
                 } else {
-                    rgba(0x10b98122)
+                    rgba(0x10b9811e)
                 }
             } else {
                 rgba(0x00000000)
             }
         })
-        .active(|style| style.opacity(0.75))
         .on_press(on_press)
         .child(
             view()
@@ -2460,27 +2396,22 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                     .border_1()
                                     .border_color(move || {
                                         if s.calendar_weekday.get() == wd {
-                                            rgba(0x6ee7b799)
+                                            rgb(0x059669)
                                         } else if is_today {
-                                            rgba(0x10b98166)
+                                            rgba(0x10b98144)
                                         } else {
-                                            rgba(0x0f172a16)
+                                            rgba(0x0f172a12)
                                         }
                                     })
                                     .bg(move || {
                                         if s.calendar_weekday.get() == wd {
-                                            rgba(0x059669ec)
+                                            rgb(0x059669)
                                         } else if is_today {
-                                            rgba(0xd1fae5c8)
+                                            rgba(0x10b98118)
                                         } else {
-                                            rgba(0xffffffd4)
+                                            rgb(CARD)
                                         }
                                     })
-                                    .backdrop_blur(px(14.0))
-                                    .backdrop_saturate(1.6)
-                                    .shadow_sm()
-                                    .inset_shadow_xs()
-                                    .active(|style| style.opacity(0.75))
                                     .on_press(move || s.calendar_weekday.set(wd))
                                     .child(
                                         text(short)
@@ -2618,7 +2549,7 @@ fn home_category_rail(
                                 .gap(px(10.0))
                                 .px(px(18.0))
                                 .child(each(
-                                    move || items.get(),
+                                    move || items.get().into_iter().take(10).collect::<Vec<_>>(),
                                     move |item| format!("{category}|{}", candidate_key(item)),
                                     move |item, _| rail_poster_card(s, item.get()),
                                 )),
@@ -3184,15 +3115,11 @@ fn detail_hero_icon_button(
         .justify_center()
         .rounded(px(999.0))
         .border_1()
-        .border_color(rgba(0xffffff42))
-        .bg_linear_to_b()
-        .gradient_from(rgba(0x1f293799))
-        .gradient_to(rgba(0x0f172a7a))
-        .backdrop_blur(px(18.0))
-        .backdrop_saturate(1.8)
-        .shadow_md()
-        .inset_shadow_xs()
-        .active(|style| style.opacity(0.72))
+        .border_color(rgba(0xffffff36))
+        .bg(rgba(0x1419237a))
+        .backdrop_blur(px(12.0))
+        .backdrop_saturate(1.4)
+        .shadow_sm()
         .on_press(on_press)
         .child(icon_img(asset_uri, 18.0))
 }
@@ -3616,9 +3543,9 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     &info.title,
                                                 ));
                                         if already_sub {
-                                            rgba(0x6ee7b777)
+                                            rgba(0x34d39955)
                                         } else {
-                                            rgba(0x6ee7b799)
+                                            rgb(0x059669)
                                         }
                                     })
                                     .bg(move || {
@@ -3633,19 +3560,12 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     &info.title,
                                                 ));
                                         if already_sub {
-                                            rgba(0x10b9813d)
+                                            rgba(0x10b9812e)
                                         } else {
-                                            rgba(0x059669f0)
+                                            rgb(0x059669)
                                         }
                                     })
-                                    .bg_linear_to_b()
-                                    .gradient_from(rgba(0xffffff2e))
-                                    .gradient_via(rgba(0xffffff08))
-                                    .gradient_to(rgba(0x0000001c))
-                                    .backdrop_blur(px(18.0))
-                                    .backdrop_saturate(1.8)
-                                    .shadow_md()
-                                    .inset_shadow_xs()
+                                    .shadow_sm()
                                     .opacity(move || {
                                         if s.detail_sub_busy.get() {
                                             0.6_f32
@@ -3734,26 +3654,18 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                 .border_1()
                                                 .border_color(move || {
                                                     if season_drawer.get() {
-                                                        rgba(0x6ee7b788)
+                                                        rgba(0x34d39970)
                                                     } else {
-                                                        rgba(0xffffff3d)
+                                                        rgba(0xffffff28)
                                                     }
                                                 })
                                                 .bg(move || {
                                                     if season_drawer.get() {
-                                                        rgba(0x10b9813d)
+                                                        rgba(0x10b98133)
                                                     } else {
-                                                        rgba(0xffffff1c)
+                                                        rgba(0xffffff18)
                                                     }
                                                 })
-                                                .bg_linear_to_b()
-                                                .gradient_from(rgba(0xffffff24))
-                                                .gradient_to(rgba(0xffffff08))
-                                                .backdrop_blur(px(18.0))
-                                                .backdrop_saturate(1.8)
-                                                .shadow_sm()
-                                                .inset_shadow_xs()
-                                                .active(|style| style.opacity(0.75))
                                                 .on_press(move || {
                                                     season_drawer.set(!season_drawer.get());
                                                 })
@@ -4470,11 +4382,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                                     rgba(0xffffff16)
                                                                                 }
                                                                             })
-                                                                            .backdrop_blur(px(14.0))
-                                                                            .backdrop_saturate(1.7)
-                                                                            .active(|style| {
-                                                                                style.opacity(0.75)
-                                                                            })
+
                                                                             .on_press(move || {
                                                                                 ep_range_idx
                                                                                     .set(idx);
@@ -5529,23 +5437,19 @@ fn emby_screen(s: State) -> impl IntoElement {
                                 .border_1()
                                 .border_color(move || {
                                     if s.emby_search_open.get() || s.emby_search_mode.get() {
-                                        rgba(0x10b98177)
+                                        rgba(0x10b98155)
                                     } else {
-                                        rgba(0x0f172a18)
+                                        rgba(0x0f172a16)
                                     }
                                 })
                                 .bg(move || {
                                     if s.emby_search_open.get() || s.emby_search_mode.get() {
-                                        rgba(0xd1fae5d9)
+                                        rgba(0x10b9811a)
                                     } else {
-                                        rgba(0xffffffdc)
+                                        rgb(CARD)
                                     }
                                 })
-                                .backdrop_blur(px(16.0))
-                                .backdrop_saturate(1.7)
-                                .shadow_sm()
-                                .inset_shadow_xs()
-                                .active(|style| style.opacity(0.7))
+                                .shadow_xs()
                                 .on_press(move || {
                                     if s.emby_search_open.get() || s.emby_search_mode.get() {
                                         if s.emby_search_mode.get() {
@@ -6335,21 +6239,18 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .border_1()
                 .border_color(move || {
                     if show_seasons.get() {
-                        rgba(0x10b98177)
+                        rgba(0x10b98144)
                     } else {
-                        rgba(0x0f172a18)
+                        rgba(0x0f172a16)
                     }
                 })
                 .bg(move || {
                     if show_seasons.get() {
-                        rgba(0xd1fae5d9)
+                        rgba(0x10b98118)
                     } else {
-                        rgba(0xffffffdc)
+                        rgb(CARD)
                     }
                 })
-                .shadow_sm()
-                .inset_shadow_xs()
-                .active(|style| style.opacity(0.75))
                 .on_press(move || show_seasons.set(!show_seasons.get()))
                 .child(
                     text(move || {

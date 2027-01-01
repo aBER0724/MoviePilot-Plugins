@@ -23,6 +23,7 @@
   style="left:{{page ? 0 : node.f[0] - ox}}px;top:{{page ? 0 : node.f[1] - oy}}px;width:{{node.f[2]}}px;height:{{node.f[3]}}px;{{node.s}}{{node.a || ''}}"
   src="{{node.im ? node.im.src : ''}}"
   mode="{{node.im ? node.im.mode : 'aspectFill'}}"
+  lazy-load="{{true}}"
   catchtap="{{node.p ? 'onTap' : ''}}"
 />
 <view
