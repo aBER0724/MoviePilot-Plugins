@@ -12,6 +12,7 @@ pub const API_ORIGIN: &str = match option_env!("PORTAL_API_ORIGIN") {
 pub const API_BASE: &str = "/api/v1/plugin/WechatSubscribe/portal";
 pub const TOKEN_KEY: &str = "emby_portal_token";
 pub const SUBS_VIEW_KEY: &str = "emby_portal_subs_view";
+pub const SEARCH_HISTORY_KEY: &str = "emby_portal_search_history";
 
 #[derive(Clone, Debug)]
 pub struct ApiError {

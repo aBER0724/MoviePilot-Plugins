@@ -137,6 +137,8 @@ struct State {
     search_loading: Signal<bool>,
     search_error: Signal<String>,
     search_keyword: Signal<String>,
+    search_filter: Signal<String>,
+    search_history: Signal<Vec<String>>,
 }
 
 impl State {
@@ -220,6 +222,8 @@ impl State {
             search_loading: signal(false),
             search_error: signal(String::new()),
             search_keyword: signal(String::new()),
+            search_filter: signal(String::from("all")),
+            search_history: signal(load_search_history()),
         };
         boot(state);
         state
@@ -392,6 +396,7 @@ fn clear_session(s: State) {
     s.search_keyword.set(String::new());
     s.search_searched.set(false);
     s.search_error.set(String::new());
+    s.search_filter.set(String::from("all"));
     s.logout_busy.set(false);
 }
 
@@ -1106,6 +1111,44 @@ fn clear_emby_search(s: State) {
     });
 }
 
+fn load_search_history() -> Vec<String> {
+    Storage::get_item(SEARCH_HISTORY_KEY)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .take(8)
+        .collect()
+}
+
+fn record_search_history(s: State, keyword: &str) {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut items = s.search_history.get();
+    items.retain(|existing| existing != trimmed);
+    items.insert(0, trimmed.to_owned());
+    items.truncate(8);
+    let serialized = items.join("\n");
+    s.search_history.set(items);
+    let _ = Storage::set_item(SEARCH_HISTORY_KEY, serialized);
+}
+
+fn clear_search_history(s: State) {
+    s.search_history.set(Vec::new());
+    Storage::remove_item(SEARCH_HISTORY_KEY);
+}
+
+fn reset_search_input(s: State) {
+    s.search_query.set(String::new());
+    s.search_keyword.set(String::new());
+    s.search_results.set(Vec::new());
+    s.search_searched.set(false);
+    s.search_error.set(String::new());
+    s.search_filter.set(String::from("all"));
+}
+
 fn run_search(s: State, keyword: String) {
     let keyword = keyword.trim().to_owned();
     if keyword.is_empty() {
@@ -1119,6 +1162,8 @@ fn run_search(s: State, keyword: String) {
     if token.is_empty() {
         return;
     }
+    record_search_history(s, &keyword);
+    s.search_filter.set(String::from("all"));
     s.search_loading.set(true);
     let _ = spawn(async move {
         match api::search_media(&token, &keyword).await {
@@ -5885,14 +5930,68 @@ fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
 
 fn search_subtitle(s: State) -> String {
     if s.search_searched.get() {
-        format!(
-            "“{}” · 找到 {} 个结果",
-            s.search_keyword.get(),
-            s.search_results.get().len()
-        )
+        let total = s.search_results.get().len();
+        let filter = s.search_filter.get();
+        let shown = filtered_search_results(s).len();
+        if filter != "all" && shown != total {
+            format!("“{}” · 当前 {} / 共 {} 个结果", s.search_keyword.get(), shown, total)
+        } else {
+            format!("“{}” · 找到 {} 个结果", s.search_keyword.get(), total)
+        }
     } else {
-        String::from("搜索电影或剧集，一键添加追更")
+        String::from("输入电影或剧集片名，一键添加追更")
     }
+}
+
+fn filtered_search_results(s: State) -> Vec<Candidate> {
+    let filter = s.search_filter.get();
+    let items = s.search_results.get();
+    match filter.as_str() {
+        "movie" => items
+            .into_iter()
+            .filter(|item| item.media_type == "电影")
+            .collect(),
+        "tv" => items
+            .into_iter()
+            .filter(|item| item.media_type == "电视剧")
+            .collect(),
+        _ => items,
+    }
+}
+
+fn search_hot_keywords(s: State) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in s
+        .home_all
+        .get()
+        .into_iter()
+        .chain(s.home_tv.get())
+        .chain(s.home_movie.get())
+    {
+        let title = item.title.trim().to_owned();
+        if !title.is_empty() && !out.contains(&title) {
+            out.push(title);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    for fallback in ["三体", "沙丘", "繁花", "奥本海默", "星际穿越", "庆余年"] {
+        if out.len() >= 6 {
+            break;
+        }
+        let kw = String::from(fallback);
+        if !out.contains(&kw) {
+            out.push(kw);
+        }
+    }
+    out
+}
+
+fn clean_overview_snippet(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(['，', ',', '、', '。', '；', ';', '：', ':', ' '])
+        .replace('\n', " ")
 }
 
 fn search_screen(s: State) -> impl IntoElement {
@@ -5902,7 +6001,6 @@ fn search_screen(s: State) -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap(px(12.0))
                 .px(px(18.0))
                 .pt(px(16.0))
@@ -5913,7 +6011,7 @@ fn search_screen(s: State) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
-                        .gap(px(3.0))
+                        .gap(px(2.0))
                         .child(
                             text("搜索订阅")
                                 .text_size(px(22.0))
@@ -5926,18 +6024,7 @@ fn search_screen(s: State) -> impl IntoElement {
                                 .text_size(px(12.0))
                                 .text_color(rgb(MUTED)),
                         ),
-                )
-                .child(refresh_icon_button(move || {
-                    let keyword = s.search_query.get();
-                    let keyword = if keyword.trim().is_empty() {
-                        s.search_keyword.get()
-                    } else {
-                        keyword
-                    };
-                    if !keyword.trim().is_empty() {
-                        run_search(s, keyword);
-                    }
-                })),
+                ),
         )
         .child(
             view()
@@ -5948,6 +6035,21 @@ fn search_screen(s: State) -> impl IntoElement {
                 .pb(px(10.0))
                 .child(
                     glass_input_surface(
+                        view()
+                            .flex_1()
+                            .h(px(44.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .pl(px(14.0))
+                            .pr(px(10.0)),
+                    )
+                    .child(
+                        view()
+                            .opacity(0.45)
+                            .child(icon_img("asset:/icons/search.png", 16.0)),
+                    )
+                    .child(
                         input()
                             .value(s.search_query)
                             .on_change(move |text: &str| s.search_query.set(text.to_owned()))
@@ -5957,11 +6059,31 @@ fn search_screen(s: State) -> impl IntoElement {
                             .caret_color(rgb(ACCENT_DARK))
                             .text_color(rgb(TEXT))
                             .text_size(px(14.0))
-                            .w_full()
                             .flex_1()
-                            .h(px(44.0))
-                            .px(px(16.0)),
-                    ),
+                            .h(px(40.0)),
+                    )
+                    .child(when(
+                        move || {
+                            !s.search_query.get().is_empty() || s.search_searched.get()
+                        },
+                        move || {
+                            view()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(999.0))
+                                .bg(rgb(0xe2e8f0))
+                                .on_press(move || reset_search_input(s))
+                                .child(
+                                    text("×")
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(MUTED)),
+                                )
+                        },
+                    )),
                 )
                 .child(
                     glass_primary_pill(
@@ -5972,26 +6094,29 @@ fn search_screen(s: State) -> impl IntoElement {
                             .justify_center(),
                     )
                     .opacity(move || if s.search_loading.get() { 0.6_f32 } else { 1.0_f32 })
-                    .active(|style| style.opacity(0.82))
-                        .on_press(move || {
-                            if !s.search_loading.get() {
-                                run_search(s, s.search_query.get());
+                    .on_press(move || {
+                        if !s.search_loading.get() {
+                            run_search(s, s.search_query.get());
+                        }
+                    })
+                    .child(
+                        text(move || {
+                            if s.search_loading.get() {
+                                String::from("搜索中")
+                            } else {
+                                String::from("搜索")
                             }
                         })
-                        .child(
-                            text(move || {
-                                if s.search_loading.get() {
-                                    String::from("搜索中")
-                                } else {
-                                    String::from("搜索")
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff)),
-                        ),
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff)),
+                    ),
                 ),
         )
+        .child(when(
+            move || s.search_searched.get() && !s.search_results.get().is_empty(),
+            move || search_filter_bar(s),
+        ))
         .child(error_banner(s.search_error, move || {
             let keyword = s.search_query.get();
             let keyword = if keyword.trim().is_empty() {
@@ -6011,11 +6136,11 @@ fn search_screen(s: State) -> impl IntoElement {
             scroll().flex_1().child(
                 view()
                     .px(px(18.0))
-                    .pb(px(102.0))
-                    .gap(px(10.0))
+                    .pb(px(116.0))
+                    .gap(px(12.0))
                     .child(when(
                         move || !s.search_searched.get(),
-                        move || search_how_to(s),
+                        move || search_discovery(s),
                     ))
                     .child(when(
                         move || {
@@ -6032,8 +6157,23 @@ fn search_screen(s: State) -> impl IntoElement {
                             )
                         },
                     ))
+                    .child(when(
+                        move || {
+                            s.search_searched.get()
+                                && !s.search_loading.get()
+                                && !s.search_results.get().is_empty()
+                                && filtered_search_results(s).is_empty()
+                        },
+                        move || {
+                            empty_state(
+                                "🎬",
+                                "当前分类下暂无匹配结果",
+                                "点击上方「全部」可查看全部搜索结果。",
+                            )
+                        },
+                    ))
                     .child(each(
-                        move || s.search_results.get(),
+                        move || filtered_search_results(s),
                         |item| {
                             format!(
                                 "{}|{}|{}|{}|{:?}",
@@ -6050,55 +6190,260 @@ fn search_screen(s: State) -> impl IntoElement {
         )
 }
 
-fn search_how_to(s: State) -> impl IntoElement {
-    glass_surface(
-        view()
-            .gap(px(10.0))
-            .rounded(px(20.0))
-            .px(px(16.0))
-            .py(px(16.0)),
-    )
-    .child(
-        text("怎么用")
-            .text_size(px(14.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT)),
-    )
-    .child(
-        text("输入片名搜索电影或剧集，选择季数后一键添加到 MoviePilot 自动追更。")
-            .text_size(px(12.0))
-            .line_height(px(18.0))
-            .text_color(rgb(MUTED)),
-    )
-    .child(
-        view()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(quick_search_chip(s, "三体"))
-            .child(quick_search_chip(s, "沙丘"))
-            .child(quick_search_chip(s, "繁花")),
-    )
+fn search_filter_bar(s: State) -> impl IntoElement {
+    let counts = move || {
+        let items = s.search_results.get();
+        let total = items.len();
+        let movies = items.iter().filter(|it| it.media_type == "电影").count();
+        let tvs = items.iter().filter(|it| it.media_type == "电视剧").count();
+        (total, movies, tvs)
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(18.0))
+        .pb(px(10.0))
+        .child(search_filter_pill(
+            s,
+            "all",
+            move || format!("全部 {}", counts().0),
+        ))
+        .child(when(
+            move || counts().1 > 0,
+            move || {
+                search_filter_pill(s, "movie", move || format!("电影 {}", counts().1))
+            },
+        ))
+        .child(when(
+            move || counts().2 > 0,
+            move || {
+                search_filter_pill(s, "tv", move || format!("电视剧 {}", counts().2))
+            },
+        ))
 }
 
-fn quick_search_chip(s: State, keyword: &'static str) -> impl IntoElement {
-    glass_secondary_pill(
-        view()
-            .h(px(32.0))
-            .px(px(14.0))
-            .items_center()
-            .justify_center(),
-    )
-    .active(|style| style.opacity(0.72))
-    .on_press(move || {
-        s.search_query.set(String::from(keyword));
-        run_search(s, String::from(keyword));
+fn search_filter_pill(
+    s: State,
+    value: &'static str,
+    label: impl Fn() -> String + 'static,
+) -> impl IntoElement {
+    view()
+        .h(px(30.0))
+        .px(px(13.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || {
+            if s.search_filter.get() == value {
+                rgb(0x059669)
+            } else {
+                rgba(0x0f172a14)
+            }
+        })
+        .bg(move || {
+            if s.search_filter.get() == value {
+                rgb(0x059669)
+            } else {
+                rgb(CARD)
+            }
+        })
+        .on_press(move || s.search_filter.set(String::from(value)))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if s.search_filter.get() == value {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(TEXT)
+                    }
+                }),
+        )
+}
+
+fn search_discovery(s: State) -> impl IntoElement {
+    view()
+        .gap(px(14.0))
+        .child(when(
+            move || !s.search_history.get().is_empty(),
+            move || {
+                glass_surface(
+                    view()
+                        .gap(px(10.0))
+                        .rounded(px(20.0))
+                        .px(px(16.0))
+                        .py(px(14.0)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text("最近搜索")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .on_press(move || clear_search_history(s))
+                                .child(
+                                    text("清空")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(MUTED)),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(each(
+                            move || s.search_history.get(),
+                            |kw| kw.clone(),
+                            move |kw, _| quick_search_chip(s, kw.get(), false),
+                        )),
+                )
+            },
+        ))
+        .child(
+            glass_surface(
+                view()
+                    .gap(px(10.0))
+                    .rounded(px(20.0))
+                    .px(px(16.0))
+                    .py(px(14.0)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("热门搜索")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT)),
+                    )
+                    .child(
+                        text("点片名直接搜")
+                            .text_size(px(11.0))
+                            .text_color(rgb(SUBTLE)),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(each(
+                        move || search_hot_keywords(s),
+                        |kw| kw.clone(),
+                        move |kw, _| quick_search_chip(s, kw.get(), true),
+                    )),
+            ),
+        )
+        .child(when(
+            move || !s.home_all.get().is_empty(),
+            move || {
+                view()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(2.0))
+                            .child(
+                                text("热门发现")
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT)),
+                            )
+                            .child(
+                                text("点海报看详情")
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(SUBTLE)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .gap(px(10.0))
+                            .child(each(
+                                move || {
+                                    let top: Vec<Candidate> =
+                                        s.home_all.get().into_iter().take(6).collect();
+                                    three_col_rows(top)
+                                },
+                                |row| three_col_key(row, candidate_key),
+                                move |row, _| {
+                                    let (first, second, third) = row.get();
+                                    view()
+                                        .flex_row()
+                                        .gap(px(10.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(trending_grid_card(s, first)),
+                                        )
+                                        .child(match second {
+                                            Some(item) => view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(trending_grid_card(s, item)),
+                                            None => view().flex_1().min_w(px(0.0)),
+                                        })
+                                        .child(match third {
+                                            Some(item) => view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(trending_grid_card(s, item)),
+                                            None => view().flex_1().min_w(px(0.0)),
+                                        })
+                                },
+                            )),
+                    )
+            },
+        ))
+}
+
+fn quick_search_chip(s: State, keyword: String, accent: bool) -> impl IntoElement {
+    let kw_press = keyword.clone();
+    let chip = view()
+        .h(px(32.0))
+        .px(px(13.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(if accent {
+            rgba(0x10b98130)
+        } else {
+            rgba(0x0f172a12)
+        })
+        .bg(if accent {
+            rgba(0x10b98112)
+        } else {
+            rgb(0xf4f6f9)
+        });
+    chip.on_press(move || {
+        s.search_query.set(kw_press.clone());
+        run_search(s, kw_press.clone());
     })
     .child(
         text(keyword)
             .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(ACCENT_DARK)),
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if accent { rgb(ACCENT_DARK) } else { rgb(TEXT) }),
     )
 }
 
@@ -6114,63 +6459,101 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     let feedback = signal(String::new());
     let feedback_ok = signal(true);
 
-    let mut meta_parts: Vec<String> = Vec::new();
-    if !candidate.year.trim().is_empty() {
-        meta_parts.push(candidate.year.clone());
-    }
-    meta_parts.push(if candidate.media_type.trim().is_empty() {
-        String::from("未知")
+    let type_label = if candidate.media_type.trim().is_empty() {
+        String::from("影视")
     } else {
         candidate.media_type.clone()
-    });
+    };
     let vote = vote_text(candidate.vote);
+    let sub_media_id = candidate.media_id.clone();
+    let sub_title = candidate.title.clone();
+
     let mut meta_row = view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
-            text(meta_parts.join(" · "))
+            view()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .bg(rgb(0xf1f5f9))
+                .child(
+                    text(type_label)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(MUTED)),
+                ),
+        );
+    if !candidate.year.trim().is_empty() {
+        meta_row = meta_row.child(
+            text(candidate.year.clone())
                 .text_size(px(11.0))
                 .text_color(rgb(MUTED)),
         );
-    if !vote.is_empty() {
+    }
+    if is_tv && season_count > 1 {
         meta_row = meta_row.child(
-            text(vote)
+            text(format!("共 {season_count} 季"))
                 .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(AMBER)),
+                .text_color(rgb(MUTED)),
         );
     }
+    meta_row = meta_row.child(when(
+        move || is_media_subscribed(s, &sub_media_id, &sub_title),
+        move || {
+            view()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .bg(rgba(0x10b9811a))
+                .child(
+                    text("已订阅")
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT_DARK)),
+                )
+        },
+    ));
 
-    let cand_for_title = candidate.clone();
+    let cand_for_head = candidate.clone();
     let cand_for_poster = candidate.clone();
-    let cand_for_detail = candidate.clone();
     let cand_for_button = candidate.clone();
 
-    let mut info = view()
-        .flex_1()
+    let mut top_clickable = view()
         .gap(px(5.0))
+        .on_press(move || open_candidate_detail(s, cand_for_head.clone()))
         .child(
             view()
-                .active(|style| style.opacity(0.75))
-                .on_press(move || open_candidate_detail(s, cand_for_title.clone()))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
                 .child(
                     text(candidate.title.clone())
-                        .number_of_lines(2u32)
+                        .flex_1()
+                        .number_of_lines(1u32)
                         .text_size(px(15.0))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(21.0))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(rgb(TEXT)),
+                )
+                .child(
+                    view()
+                        .opacity(0.4)
+                        .child(icon_img("asset:/icons/chevron-right.png", 14.0)),
                 ),
         )
         .child(meta_row);
-    if !candidate.overview.trim().is_empty() {
-        info = info.child(
-            text(candidate.overview.clone())
+
+    let overview = clean_overview_snippet(&candidate.overview);
+    if !overview.is_empty() {
+        top_clickable = top_clickable.child(
+            text(overview)
                 .number_of_lines(2u32)
-                .text_size(px(11.0))
-                .line_height(px(16.0))
+                .text_size(px(12.0))
+                .line_height(px(17.0))
                 .text_color(rgb(MUTED)),
         );
     }
@@ -6179,50 +6562,49 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
-        .pt(px(2.0))
+        .gap(px(8.0))
+        .pt(px(4.0))
         .child(
             glass_primary_pill(
                 view()
                     .h(px(32.0))
-                    .px(px(14.0))
+                    .px(px(16.0))
                     .items_center()
                     .justify_center(),
             )
             .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
-            .active(|style| style.opacity(0.82))
-                .on_press(move || {
+            .on_press(move || {
+                if busy.get() {
+                    return;
+                }
+                let season = if is_tv {
+                    Some(selected_season.get())
+                } else {
+                    None
+                };
+                subscribe_candidate(
+                    s,
+                    cand_for_button.clone(),
+                    season,
+                    busy,
+                    feedback,
+                    feedback_ok,
+                );
+            })
+            .child(
+                text(move || {
                     if busy.get() {
-                        return;
-                    }
-                    let season = if is_tv {
-                        Some(selected_season.get())
+                        String::from("提交中…")
+                    } else if is_tv && season_count > 1 {
+                        format!("订阅第 {} 季", selected_season.get())
                     } else {
-                        None
-                    };
-                    subscribe_candidate(
-                        s,
-                        cand_for_button.clone(),
-                        season,
-                        busy,
-                        feedback,
-                        feedback_ok,
-                    );
+                        String::from("订阅")
+                    }
                 })
-                .child(
-                    text(move || {
-                        if busy.get() {
-                            String::from("提交中…")
-                        } else if is_tv && season_count > 1 {
-                            format!("订阅第 {} 季", selected_season.get())
-                        } else {
-                            String::from("订阅")
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xffffff)),
-                ),
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xffffff)),
+            ),
         );
 
     if is_tv && season_count > 1 {
@@ -6248,7 +6630,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                     if show_seasons.get() {
                         rgba(0x10b98118)
                     } else {
-                        rgb(CARD)
+                        rgb(0xf8fafc)
                     }
                 })
                 .on_press(move || show_seasons.set(!show_seasons.get()))
@@ -6281,25 +6663,12 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         );
     }
 
-    action_row = action_row.child(
-        glass_secondary_pill(
-            view()
-                .h(px(32.0))
-                .px(px(13.0))
-                .items_center()
-                .justify_center(),
-        )
-        .active(|style| style.opacity(0.75))
-        .on_press(move || open_candidate_detail(s, cand_for_detail.clone()))
-        .child(
-            text("详情")
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT)),
-        ),
-    );
-
-    info = info.child(action_row);
+    let mut info = view()
+        .flex_1()
+        .justify_between()
+        .gap(px(6.0))
+        .child(top_clickable)
+        .child(action_row);
 
     if is_tv && season_count > 1 {
         info = info.child(when(
@@ -6309,32 +6678,31 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                     .pt(px(4.0))
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(5.0))
+                    .gap(px(6.0))
                     .child(each(
                         move || (1..=season_count).collect::<Vec<i64>>(),
                         |season| season.to_string(),
                         move |season, _| {
                             let season_number = season.get();
                             view()
-                                .px(px(9.0))
+                                .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(999.0))
                                 .border_1()
                                 .border_color(move || {
                                     if selected_season.get() == season_number {
-                                        rgb(ACCENT)
+                                        rgb(0x059669)
                                     } else {
                                         rgb(BORDER)
                                     }
                                 })
                                 .bg(move || {
                                     if selected_season.get() == season_number {
-                                        rgb(ACCENT)
+                                        rgb(0x059669)
                                     } else {
                                         rgb(CARD)
                                     }
                                 })
-                                .active(|style| style.opacity(0.7))
                                 .on_press(move || selected_season.set(season_number))
                                 .child(
                                     text(format!("第 {season_number} 季"))
@@ -6370,6 +6738,30 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         },
     ));
 
+    let mut poster_wrap = view()
+        .relative()
+        .flex_shrink_0()
+        .on_press(move || open_candidate_detail(s, cand_for_poster.clone()))
+        .child(poster_box(candidate.poster.as_deref(), 86.0, 126.0));
+    if !vote.is_empty() {
+        poster_wrap = poster_wrap.child(
+            view()
+                .absolute()
+                .left(px(5.0))
+                .bottom(px(5.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .bg(rgba(0x0f172acc))
+                .child(
+                    text(vote)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xfbbf24)),
+                ),
+        );
+    }
+
     glass_list_card(
         view()
             .flex_row()
@@ -6377,12 +6769,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
             .rounded(px(20.0))
             .p(px(12.0)),
     )
-    .child(
-        view()
-            .active(|style| style.opacity(0.82))
-            .on_press(move || open_candidate_detail(s, cand_for_poster.clone()))
-            .child(poster_box(candidate.poster.as_deref(), 82.0, 122.0)),
-    )
+    .child(poster_wrap)
     .child(info)
 }
 
