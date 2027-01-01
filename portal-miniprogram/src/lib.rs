@@ -6323,21 +6323,10 @@ fn search_discovery(s: State) -> impl IntoElement {
                     .py(px(14.0)),
             )
             .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text("热门搜索")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT)),
-                    )
-                    .child(
-                        text("点片名直接搜")
-                            .text_size(px(11.0))
-                            .text_color(rgb(SUBTLE)),
-                    ),
+                text("热门搜索")
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT)),
             )
             .child(
                 view()
@@ -6357,22 +6346,11 @@ fn search_discovery(s: State) -> impl IntoElement {
                 view()
                     .gap(px(10.0))
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
+                        text("热门发现")
                             .px(px(2.0))
-                            .child(
-                                text("热门发现")
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT)),
-                            )
-                            .child(
-                                text("点海报看详情")
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(SUBTLE)),
-                            ),
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT)),
                     )
                     .child(
                         view()
