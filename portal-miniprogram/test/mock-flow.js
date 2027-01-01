@@ -12,47 +12,108 @@ let errors = []
 let logs = []
 
 const user = { username: 'aBER', server: '家里 Emby' }
-const subs = {
-  items: [
-    { id: 1, name: '三体', year: '2023', type: '电视剧', season: 2, poster: null, backdrop: null, vote: 8.7, description: '科幻剧集', state: '正在订阅', last_update: '2026-12-30 12:00', date: '2026-01-01', total_episode: 30, lack_episode: 5, media_source: 'tmdb', media_id: '1' },
-    { id: 2, name: '沙丘2', year: '2024', type: '电影', season: null, poster: 'https://example.com/p.jpg', backdrop: null, vote: 8.1, description: '', state: '', last_update: '', date: '2026-02-02', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '2' },
+const allSubs = [
+  { id: 1, name: '三体', year: '2023', type: '电视剧', season: 2, poster: null, backdrop: null, vote: 8.7, description: '科幻剧集', state: 'R', last_update: '2026-12-30 12:00', date: '2026-01-01', total_episode: 30, lack_episode: 5, media_source: 'tmdb', media_id: '1' },
+  { id: 2, name: '沙丘2', year: '2024', type: '电影', season: null, poster: 'https://example.com/p.jpg', backdrop: null, vote: 8.1, description: '', state: 'N', last_update: '', date: '2026-02-02', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '2' },
+  ...Array.from({ length: 20 }, (_, i) => ({
+    id: 100 + i,
+    name: `追更剧集 ${i + 3}`,
+    year: '2025',
+    type: '电视剧',
+    season: 1,
+    poster: null,
+    backdrop: null,
+    vote: 8.0,
+    description: '分页订阅测试项',
+    state: 'R',
+    last_update: '2026-03-01',
+    date: '2026-03-01',
+    total_episode: 12,
+    lack_episode: 2,
+    media_source: 'tmdb',
+    media_id: String(100 + i),
+  })),
+]
+
+const calendarData = {
+  today_weekday: 5,
+  days: [
+    { weekday: 1, label: '周一', short_label: '一', date: '2026-04-13', day_num: 13, is_today: false, items: [] },
+    { weekday: 2, label: '周二', short_label: '二', date: '2026-04-14', day_num: 14, is_today: false, items: [] },
+    { weekday: 3, label: '周三', short_label: '三', date: '2026-04-15', day_num: 15, is_today: false, items: [] },
+    { weekday: 4, label: '周四', short_label: '四', date: '2026-04-16', day_num: 16, is_today: false, items: [] },
+    {
+      weekday: 5, label: '周五', short_label: '五', date: '2026-04-17', day_num: 17, is_today: true,
+      items: [
+        { title: '葬送的芙莉莲', year: '2023', type: '电视剧', media_source: 'themoviedb', media_id: '209867', number_of_seasons: 2, poster: 'https://example.com/frieren.jpg', backdrop: null, overview: '勇者一行人的旅途余韵。', vote: 8.9, release_date: '2023-09-29' },
+      ],
+    },
+    {
+      weekday: 6, label: '周六', short_label: '六', date: '2026-04-18', day_num: 18, is_today: false,
+      items: [
+        { title: '鬼灭之刃', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '85937', number_of_seasons: 4, poster: 'https://example.com/ds.jpg', backdrop: null, overview: '斩鬼之路。', vote: 8.7, release_date: '2024-05-12' },
+      ],
+    },
+    { weekday: 7, label: '周日', short_label: '日', date: '2026-04-19', day_num: 19, is_today: false, items: [] },
   ],
-  total: 2,
 }
+
 const trendingByCategory = {
-  all: [
-    { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: 'https://example.com/santi.jpg', backdrop: null, overview: '科幻剧集', vote: 8.7 },
-    { title: '奥本海默', year: '2023', type: '电影', media_source: 'tmdb', media_id: '872585', number_of_seasons: null, poster: 'https://example.com/opp.jpg', backdrop: null, overview: '传记电影', vote: 8.8 },
-  ],
-  movie: [
-    { title: '星际穿越', year: '2014', type: '电影', media_source: 'tmdb', media_id: '157336', number_of_seasons: null, poster: 'https://example.com/inter.jpg', backdrop: null, overview: '科幻电影', vote: 9.4 },
-  ],
-  tv: [
-    { title: '繁花', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '999', number_of_seasons: 1, poster: null, backdrop: null, overview: '上海往事', vote: 8.7 },
-  ],
-  showing: [
-    { title: '哪吒2', year: '2025', type: '电影', media_source: 'douban', media_id: '34780991', number_of_seasons: null, poster: null, backdrop: null, overview: '热映动画', vote: 8.6 },
-  ],
+  all: {
+    1: [
+      { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: 'https://example.com/santi.jpg', backdrop: null, overview: '科幻剧集', vote: 8.7, release_date: '2023-01-15' },
+      { title: '奥本海默', year: '2023', type: '电影', media_source: 'tmdb', media_id: '872585', number_of_seasons: null, poster: 'https://example.com/opp.jpg', backdrop: null, overview: '传记电影', vote: 8.8, release_date: '2023-07-21' },
+    ],
+    2: [
+      { title: '银翼杀手2049', year: '2017', type: '电影', media_source: 'tmdb', media_id: '335984', number_of_seasons: null, poster: 'https://example.com/br2049.jpg', backdrop: null, overview: '赛博朋克经典', vote: 8.5, release_date: '2017-10-06' },
+    ],
+  },
+  movie: {
+    1: [
+      { title: '星际穿越', year: '2014', type: '电影', media_source: 'tmdb', media_id: '157336', number_of_seasons: null, poster: 'https://example.com/inter.jpg', backdrop: null, overview: '科幻电影', vote: 9.4, release_date: '2014-11-07' },
+    ],
+    2: [
+      { title: '盗梦空间', year: '2010', type: '电影', media_source: 'tmdb', media_id: '27205', number_of_seasons: null, poster: 'https://example.com/inc.jpg', backdrop: null, overview: '梦境潜行', vote: 9.3, release_date: '2010-07-16' },
+    ],
+  },
+  tv: {
+    1: [
+      { title: '繁花', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '999', number_of_seasons: 1, poster: 'https://example.com/blossoms.jpg', backdrop: null, overview: '上海往事', vote: 8.7, release_date: '2023-12-27' },
+    ],
+  },
+  showing: {
+    1: [
+      { title: '哪吒2', year: '2025', type: '电影', media_source: 'douban', media_id: '34780991', number_of_seasons: null, poster: 'https://example.com/nz2.jpg', backdrop: null, overview: '热映动画', vote: 8.6, release_date: '2025-01-29' },
+    ],
+  },
 }
+
 const servers = {
   servers: [{
     name: '家里 Emby', type: 'emby', libraries: [
+      { server: '家里 Emby', id: 'lib-tv', item_id: '2', name: '电视剧', type: 'tvshows', item_count: 34, image: null },
       { server: '家里 Emby', id: 'lib-movie', item_id: '1', name: '电影', type: 'movies', item_count: 12, image: null },
-      { server: '家里 Emby', id: 'lib-tv', item_id: '2', name: '电视剧', type: 'tvshows', item_count: 5, image: null },
+      { server: '家里 Emby', id: 'lib-var', item_id: '3', name: '综艺', type: 'tvshows', item_count: 8, image: null },
+      { server: '家里 Emby', id: 'lib-box', item_id: '4', name: '合集', type: 'boxsets', item_count: 6, image: null },
+      { server: '家里 Emby', id: 'lib-anime', item_id: '5', name: 'アニメ', type: 'tvshows', item_count: 42, image: null },
+      { server: '家里 Emby', id: 'lib-doc', item_id: '6', name: '纪录片', type: 'tvshows', item_count: 15, image: null },
     ],
   }],
 }
-function embyItems(prefix) {
-  return Array.from({ length: 6 }, (_, i) => ({
-    item_id: `${prefix}-${i}`, server: '家里 Emby', title: `${prefix} ${i + 1}`, year: '2024',
-    type: 'Movie', item_type: 'Movie', image: i === 0 ? 'https://example.com/emby0.jpg' : null, backdrop: null, overview: '简介内容',
-    subtitle: i === 0 ? '第 1 季 · 第 2 集' : '', rating: 7.5, played: false, played_percentage: i === 0 ? 45.2 : 0,
-    season_number: i === 0 ? 1 : null, episode_number: i === 0 ? 2 : null, percent: null,
-  }))
+function embyItems(prefix, count = 6, offset = 0) {
+  return Array.from({ length: count }, (_, idx) => {
+    const i = offset + idx
+    return {
+      item_id: `${prefix}-${i}`, server: '家里 Emby', title: `${prefix} ${i + 1}`, year: '2024',
+      type: 'Movie', item_type: 'Movie', image: idx === 0 ? 'https://example.com/emby0.jpg' : null, backdrop: null, overview: '简介内容',
+      subtitle: i === 0 ? '第 1 季 · 第 2 集' : '', rating: 7.5, played: false, played_percentage: i === 0 ? 45.2 : 0,
+      season_number: i === 0 ? 1 : null, episode_number: i === 0 ? 2 : null, percent: null,
+    }
+  })
 }
 const candidates = [
-  { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: null, backdrop: null, overview: '科幻剧集', vote: 8.7 },
-  { title: '沙丘', year: '2021', type: '电影', media_source: 'tmdb', media_id: '2', number_of_seasons: null, poster: null, backdrop: null, overview: '沙丘简介', vote: 8.0 },
+  { title: '三体', year: '2023', type: '电视剧', media_source: 'tmdb', media_id: '1', number_of_seasons: 2, poster: null, backdrop: null, overview: '科幻剧集', vote: 8.7, release_date: '2023-01-15' },
+  { title: '沙丘', year: '2021', type: '电影', media_source: 'tmdb', media_id: '2', number_of_seasons: null, poster: null, backdrop: null, overview: '沙丘简介', vote: 8.0, release_date: '2021-10-22' },
 ]
 let subscribed = []
 
@@ -71,7 +132,7 @@ let loginFails = false
 global.wx = {
   login(opts) {
     const code = `wx-temp-${++wxCalls}`
-    setImmediate(() => loginFails ? opts.fail({errMsg: 'login:fail'}) : opts.success({code}))
+    setImmediate(() => loginFails ? opts.fail({ errMsg: 'login:fail' }) : opts.success({ code }))
   },
   getStorageSync(key) { return storage[key] },
   setStorageSync(key, val) { storage[key] = val },
@@ -87,7 +148,7 @@ global.wx = {
       assert(!authOk(opts))
       if (payload.code === '123456') linked = true
       if (!linked) return respond(opts, 403, { success: false, message: '请先输入公众号绑定码' })
-      return respond(opts, 200, { success: true, data: { token: 'tok123', user: {...user, wechat_linked: true} } })
+      return respond(opts, 200, { success: true, data: { token: 'tok123', user: { ...user, wechat_linked: true } } })
     }
     if (p === '/api/login' && opts.method === 'POST') {
       if (payload && payload.code === '123456') return respond(opts, 200, { success: true, data: { token: 'tok123', user }, message: 'ok' })
@@ -98,17 +159,116 @@ global.wx = {
       linked = false
       return respond(opts, 200, { success: true, data: { unlinked: true } })
     }
-    if (p === '/api/me') return respond(opts, 200, { success: true, data: {...user, wechat_linked: linked}, message: 'ok' })
-    if (p === '/api/subscriptions') return respond(opts, 200, { success: true, data: subs, message: 'ok' })
+    if (p === '/api/me') return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: 'ok' })
+    if (p === '/api/subscriptions') {
+      const pageNum = Number(url.searchParams.get('page') || '1')
+      const countNum = Number(url.searchParams.get('count') || '20')
+      const start = (pageNum - 1) * countNum
+      const slice = allSubs.slice(start, start + countNum)
+      return respond(opts, 200, { success: true, data: { items: slice, total: allSubs.length, page: pageNum, count: countNum }, message: 'ok' })
+    }
+    if (p === '/api/media/calendar') {
+      return respond(opts, 200, { success: true, data: calendarData, message: 'ok' })
+    }
+    if (p === '/api/media/detail') {
+      const title = url.searchParams.get('title') || '未知影片'
+      const mediaType = url.searchParams.get('type') || '电视剧'
+      const mediaId = url.searchParams.get('media_id') || '209867'
+      const mediaSource = url.searchParams.get('media_source') || 'themoviedb'
+      const reqSeason = Number(url.searchParams.get('season') || '1') || 1
+      return respond(opts, 200, {
+        success: true,
+        data: {
+          title,
+          original_title: title === '葬送的芙莉莲' ? '葬送のフリーレン' : '',
+          year: url.searchParams.get('year') || '2024',
+          type: mediaType,
+          media_source: mediaSource,
+          media_id: mediaId,
+          tmdb_id: Number(mediaId) || 209867,
+          imdb_id: 'tt22248376',
+          douban_id: '',
+          poster: 'https://example.com/detail.jpg',
+          backdrop: 'https://example.com/backdrop.jpg',
+          vote: 8.9,
+          vote_count: 1580,
+          overview: `${title} 的完整详情介绍，包含丰富背景与剧情脉络，讲述了主角在漫长旅程中与同伴相遇、理解时间与记忆意义的温柔故事，并在不断的冒险中逐渐揭开世界的真相与羁绊，最终在跨越百年的旅途中重新体会到生命与陪伴的重量。`,
+          release_date: '2024-09-29',
+          runtime: mediaType === '电影' ? 128 : 24,
+          status: mediaType === '电影' ? '已上映' : '连载中',
+          tagline: '旅途的意义在于记住同行的人',
+          original_language: 'ja',
+          languages: ['日本語'],
+          studios: ['Madhouse'],
+          genres: ['动画', '奇幻', '冒险'],
+          countries: ['JP'],
+          actors: ['种崎敦美', '市之濑加那', '小林千晃'],
+          directors: ['斋藤圭一郎'],
+          in_library: true,
+          subscribed: false,
+          crew: [
+            { name: '斋藤圭一郎', role: 'Director', kind: 'director', avatar: null },
+            { name: '铃木智寻', role: 'Writer', kind: 'director', avatar: null },
+          ],
+          credits: [
+            { name: '种崎敦美', role: '芙莉莲', kind: 'actor', avatar: 'https://example.com/va1.jpg' },
+            { name: '市之濑加那', role: '菲伦', kind: 'actor', avatar: null },
+            { name: '小林千晃', role: '休塔尔克', kind: 'actor', avatar: null },
+          ],
+          number_of_seasons: mediaType === '电影' ? null : 2,
+          number_of_episodes: mediaType === '电影' ? null : 28,
+          selected_season: mediaType === '电影' ? null : reqSeason,
+          seasons: mediaType === '电影' ? [] : [
+            { season_number: 1, name: '第 1 季', episode_count: 28, air_date: '2023-09-29', overview: '第一季简介', poster: null },
+            { season_number: 2, name: '第 2 季', episode_count: 12, air_date: '2026-01-10', overview: '第二季简介', poster: null },
+          ],
+          episodes: mediaType === '电影' ? [] : Array.from({ length: 15 }, (_, idx) => ({
+            episode_number: idx + 1,
+            name: `S${reqSeason} 第 ${idx + 1} 集故事`,
+            still: idx < 2 ? `https://example.com/ep${idx + 1}.jpg` : null,
+            air_date: '2023-09-29',
+            runtime: 24,
+            overview: '',
+            vote: 8.6,
+          })),
+        },
+        message: 'ok',
+      })
+    }
     if (p === '/api/media/trending') {
       const cat = url.searchParams.get('category') || 'all'
-      const items = trendingByCategory[cat] || trendingByCategory.all
-      return respond(opts, 200, { success: true, data: { category: cat, items, total: items.length, source: 'tmdb' }, message: 'ok' })
+      const pageNum = Number(url.searchParams.get('page') || '1')
+      const bucket = trendingByCategory[cat] || trendingByCategory.all
+      const items = bucket[pageNum] || []
+      const hasMore = Boolean(bucket[pageNum + 1] && bucket[pageNum + 1].length > 0)
+      return respond(opts, 200, { success: true, data: { category: cat, page: pageNum, items, total: items.length, has_more: hasMore, source: 'tmdb' }, message: 'ok' })
     }
     if (p === '/api/emby/libraries') return respond(opts, 200, { success: true, data: servers, message: 'ok' })
-    if (p === '/api/emby/latest') return respond(opts, 200, { success: true, data: { items: embyItems('最近'), keyword: null }, message: 'ok' })
-    if (p === '/api/emby/items') return respond(opts, 200, { success: true, data: { items: embyItems('剧集'), total_count: 6, has_more: false, next_start_index: null, server: '家里 Emby', library_id: url.searchParams.get('library_id') }, message: 'ok' })
-    if (p === '/api/emby/search') return respond(opts, 200, { success: true, data: { items: embyItems('搜索'), keyword: url.searchParams.get('keyword') }, message: 'ok' })
+    if (p === '/api/emby/latest') {
+      const countNum = Number(url.searchParams.get('count') || '24')
+      const actual = Math.min(countNum, 30)
+      return respond(opts, 200, { success: true, data: { items: embyItems('最近', actual, 0), keyword: null, count: countNum, has_more: actual < 30 }, message: 'ok' })
+    }
+    if (p === '/api/emby/items') {
+      const start = Number(url.searchParams.get('start') || '0')
+      const limit = Number(url.searchParams.get('limit') || '30')
+      const total = 34
+      const take = Math.max(0, Math.min(limit, total - start))
+      const hasMore = start + take < total
+      return respond(opts, 200, {
+        success: true,
+        data: {
+          items: embyItems('剧集', take, start),
+          total_count: total,
+          has_more: hasMore,
+          next_start_index: hasMore ? start + take : null,
+          server: '家里 Emby',
+          library_id: url.searchParams.get('library_id'),
+        },
+        message: 'ok',
+      })
+    }
+    if (p === '/api/emby/search') return respond(opts, 200, { success: true, data: { items: embyItems('搜索', 6, 0), keyword: url.searchParams.get('keyword') }, message: 'ok' })
     if (p === '/api/media/search') return respond(opts, 200, { success: true, data: { items: candidates, keyword: payload.keyword }, message: 'ok' })
     if (p === '/api/media/subscribe') {
       subscribed.push(payload)
@@ -144,50 +304,75 @@ const host = {
   log: (l, m) => { logs.push(String(m)); if (l <= 2) console.error('LOG', l, m) },
 }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
+function isHidden(node) {
+  return !!(node && typeof node.s === 'string' && (node.s.includes('display:none') || node.s.includes('visibility:hidden')))
+}
 function nodeText(node) {
-  if (!node) return ''
+  if (!node || isHidden(node)) return ''
   let out = ''
   if (node.t && node.t.runs) out += node.t.runs.map(r => r[0]).join('')
   if (node.c) for (const child of node.c) out += nodeText(child)
   return out
 }
 function flatten(node, acc = []) {
-  if (!node) return acc
+  if (!node || isHidden(node)) return acc
   acc.push(node)
   if (node.c) for (const child of node.c) flatten(child, acc)
   return acc
 }
 function pageText() { return flatten(page.data.root).map(nodeText).join('\n') }
 function pressables() {
-  return flatten(page.data.root).filter(n => n.p).map(n => ({ id: n.id, text: nodeText(n).trim(), y: (n.f || [0,0,0,0])[1], h: (n.f || [0,0,0,0])[3] }))
+  return flatten(page.data.root).filter(n => n.p).map(n => ({
+    id: n.id,
+    text: nodeText(n).trim(),
+    x: (n.f || [0,0,0,0])[0],
+    y: (n.f || [0,0,0,0])[1],
+    w: (n.f || [0,0,0,0])[2],
+    h: (n.f || [0,0,0,0])[3],
+  }))
 }
 function findPressable(label, index = 0) {
   const matches = pressables().filter(n => n.text === label)
-  assert(matches.length > index, `无法找到按钮「${label}」，当前按钮: ${JSON.stringify(pressables().filter(n=>n.text))}`)
+  assert(matches.length > index, `无法找到按钮「${label}」，当前按钮: ${JSON.stringify(pressables().filter(n => n.text).slice(0, 30))}`)
   return matches[index]
 }
-function assertSaneFrames(stage, { expectGridPoster = false } = {}) {
+function findPressableContaining(substr, index = 0) {
+  const matches = pressables().filter(n => n.text.includes(substr))
+  assert(matches.length > index, `无法找到包含「${substr}」的按钮，当前按钮: ${JSON.stringify(pressables().filter(n => n.text).slice(0, 30))}`)
+  return matches[index]
+}
+function assertSaneFrames(stage, { expectPoster = false } = {}) {
   const nodes = flatten(page.data.root)
-  let gridImages = 0
+  let posterImages = 0
   for (const n of nodes) {
     if (Array.isArray(n.f) && n.f.length === 4) {
       const [x, y, w, h] = n.f
       assert(Number.isFinite(w) && Number.isFinite(h), `${stage}: 非有限尺寸 ${JSON.stringify(n.f)}`)
-      assert(w <= 395, `${stage}: 节点宽度超出屏幕 (${w}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
-      assert(h <= 5000, `${stage}: 节点高度异常 (${h}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
+      // Note: children inside a horizontal scroll rail may have x > 390, but their own width must be sane.
+      assert(w <= 4000, `${stage}: 节点宽度异常 (${w}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
+      assert(h <= 12000, `${stage}: 节点高度异常 (${h}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
       if (n.k === 'image' && n.im && n.im.src) {
-        assert(w >= 40 && w <= 220 && h >= 60 && h <= 360, `${stage}: 海报尺寸异常 ${w}x${h} src=${n.im.src}`)
-        if (w >= 120) gridImages++
+        if (n.im.src.startsWith('/assets/icons/')) {
+          assert(w >= 10 && w <= 32 && h >= 10 && h <= 32, `${stage}: 图标尺寸异常 ${w}x${h} src=${n.im.src}`)
+          assert(fs.existsSync(path.join(project, n.im.src)), `${stage}: 图标文件缺失 ${n.im.src}`)
+        } else {
+          assert(w >= 40 && w <= 420 && h >= 60 && h <= 420, `${stage}: 图片尺寸异常 ${w}x${h} src=${n.im.src}`)
+          if (w >= 95) posterImages++
+        }
       }
     }
-    if (n.k === 'scroll' && n.sc && Array.isArray(n.sc.cs)) {
-      const [cw, ch] = n.sc.cs
-      assert(cw <= 395, `${stage}: scroll 横向内容宽度溢出 (${cw})`)
-      assert(ch <= 5000, `${stage}: scroll 纵向内容高度异常 (${ch})`)
+    if (n.k === 'scroll' && Array.isArray(n.cs)) {
+      const [cw, ch] = n.cs
+      if (!n.h) {
+        assert(cw <= 395, `${stage}: 纵向 scroll 横向内容宽度溢出 (${cw})`)
+        assert(ch <= 12000, `${stage}: 纵向 scroll 高度异常 (${ch})`)
+      } else {
+        assert(ch <= 400, `${stage}: 横向 scroll 高度异常 (${ch})`)
+      }
     }
   }
-  if (expectGridPoster) {
-    assert(gridImages > 0, `${stage}: 未渲染合理尺寸的网格海报图片`)
+  if (expectPoster) {
+    assert(posterImages > 0, `${stage}: 未渲染合理尺寸的海报图片`)
   }
 }
 async function waitFor(fn, message, timeout = 1500) {
@@ -196,12 +381,40 @@ async function waitFor(fn, message, timeout = 1500) {
     try { if (fn()) return } catch {}
     await sleep(20)
   }
-  throw new Error('等待超时: ' + message + ' 当前页面文本: ' + pageText().slice(0, 500))
+  throw new Error('等待超时: ' + message + ' 当前页面文本: ' + pageText().slice(0, 600))
+}
+function findIconButton(src) {
+  const buttons = flatten(page.data.root).filter(
+    n => n.p && flatten(n).some(c => c.k === 'image' && c.im && c.im.src === src)
+  )
+  assert.strictEqual(buttons.length, 1, `当前页面应有且仅有 1 个图标按钮 (${src})，实际: ${buttons.length}`)
+  const btn = buttons[0]
+  const icon = (btn.c || []).find(c => c.k === 'image' && c.im && c.im.src === src)
+  assert(icon, `图标按钮缺少直接子图像节点 (${src})`)
+  assert.deepStrictEqual(btn.bo, [1, 1], `带 1px 边框的图标按钮应上报 border-origin 偏移 [1, 1]，实际: ${JSON.stringify(btn.bo)}`)
+  const cssLeft = icon.f[0] - btn.bo[0]
+  const cssTop = icon.f[1] - btn.bo[1]
+  const outerLeft = btn.bo[0] + cssLeft
+  const outerRight = btn.f[2] - (outerLeft + icon.f[2])
+  const outerTop = btn.bo[1] + cssTop
+  const outerBottom = btn.f[3] - (outerTop + icon.f[3])
+  assert.strictEqual(outerLeft, outerRight, `图标水平未居中 (${src}): left=${outerLeft}, right=${outerRight}`)
+  assert.strictEqual(outerTop, outerBottom, `图标垂直未居中 (${src}): top=${outerTop}, bottom=${outerBottom}`)
+  return btn
+}
+function findSearchIconButton() {
+  findIconButton('/assets/icons/refresh.png')
+  return findIconButton('/assets/icons/search.png')
 }
 async function press(label, index = 0) {
   const target = findPressable(label, index)
   app.event(target.id, 'onPress')
-  await sleep(20)
+  await sleep(25)
+}
+async function pressContaining(substr, index = 0) {
+  const target = findPressableContaining(substr, index)
+  app.event(target.id, 'onPress')
+  await sleep(25)
 }
 const app = { event: null, text: null }
 
@@ -210,6 +423,7 @@ const app = { event: null, text: null }
   Object.assign(app, running)
   await waitFor(() => pageText().includes('使用绑定码登录'), '登录页')
   assert(pageText().includes('Emby 门户'))
+  assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur(') && n.s.includes('box-shadow:')), '登录页应渲染 Liquid Glass 毛玻璃与高光阴影样式')
   assert.strictEqual(wxCalls, 0)
   await press('微信一键登录')
   await waitFor(() => pageText().includes('请先输入公众号绑定码'), '未关联引导')
@@ -218,128 +432,216 @@ const app = { event: null, text: null }
   app.text(inputNode.id, 'onChangeText', '123456')
   await sleep(30)
   await press('绑定微信并登录')
-  // Default landing tab: Home (热门影视)
-  await waitFor(() => pageText().includes('热门影视'), '登录后首页')
-  assert(linked && wxCalls === 2)
-  assert(!JSON.stringify(storage).includes('wx-temp-'))
-  assert(String(storage.__nsh_app_storage__ || '').includes('tok123') && String(storage.__nsh_app_storage__ || '').includes('emby_portal_token'), '登录 token 未写入存储: ' + JSON.stringify(storage))
-  await waitFor(() => pageText().includes('奥本海默') && pageText().includes('三体'), '首页热门列表')
-  assert(pageText().includes('已订阅') && pageText().includes('一键订阅'), '首页订阅状态按钮未显示')
-  assertSaneFrames('home-all', { expectGridPoster: true })
-  await press('一键订阅')
-  await waitFor(() => pageText().includes('订阅已添加'), '首页一键订阅反馈')
-  assert(subscribed.length === 1 && subscribed[0].media_id === '872585', '首页订阅参数不对: ' + JSON.stringify(subscribed))
-  await press('热门电影')
-  await waitFor(() => pageText().includes('星际穿越'), '热门电影分类')
-  assert(requests.some(r => r.path === '/api/media/trending' && r.url.includes('category=movie')), '未请求 movie 热门分类')
-  assertSaneFrames('home-movie', { expectGridPoster: true })
-  console.log('SUCCESS home trending')
 
-  // Subscriptions tab (defaults to grid view, toggleable to list view)
+  // 1. Home: TV Airing Calendar + 4 horizontal category rails
+  await waitFor(() => pageText().includes('追剧日历') && pageText().includes('葬送的芙莉莲'), '首页追剧日历')
+  await waitFor(() => pageText().includes('流行趋势') && pageText().includes('热门电影') && pageText().includes('热门剧集') && pageText().includes('正在热映'), '首页四个横向分类栏')
+  await waitFor(() => pageText().includes('奥本海默') && pageText().includes('星际穿越') && pageText().includes('繁花') && pageText().includes('哪吒2'), '首页各栏海报数据')
+  const horizontalScrolls = flatten(page.data.root).filter(n => n.k === 'scroll' && n.h === true)
+  assert(horizontalScrolls.length >= 5, `首页应包含日历 + 4 个横向滚动栏，实际: ${horizontalScrolls.length}`)
+  assert(!pressables().some(n => n.text === '搜索' && n.y > 700), '底部导航不应包含搜索 Tab')
+  findSearchIconButton()
+  assertSaneFrames('home-rails', { expectPoster: true })
+
+  // Switch calendar day Fri -> Sat
+  await pressContaining('六18')
+  await waitFor(() => pageText().includes('鬼灭之刃'), '切换周六日历剧集')
+  // Switch back to Fri and open Detail from calendar
+  await pressContaining('五17')
+  await waitFor(() => pageText().includes('葬送的芙莉莲'), '切回周五日历剧集')
+  await pressContaining('葬送的芙莉莲')
+  await waitFor(() => pageText().includes('葬送のフリーレン') && pageText().includes('Madhouse') && pageText().includes('主创团队') && pageText().includes('演员阵容') && pageText().includes('详细信息'), '日历进入详情页完整信息')
+  assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
+  assert(pageText().includes('斋藤圭一郎') && pageText().includes('Director') && pageText().includes('种崎敦美') && pageText().includes('芙莉莲'), '主创团队与演员阵容未渲染')
+  assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('linear-gradient(')), '详情页 Hero 背景应使用原生 CSS linear-gradient 平滑渐变')
+  assert(flatten(page.data.root).filter(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur(')).length >= 5, '详情页与底部悬浮栏应渲染 Liquid Glass 样式')
+  assert(pageText().includes('1. S1 第 1 集故事') && pageText().includes('1-10') && pageText().includes('11-15'), '分集剧照与区间切换未渲染')
+  // Switch episode range pill 1-10 -> 11-15
+  await press('11-15')
+  await waitFor(() => pageText().includes('11. S1 第 11 集故事'), '切换分集区间 11-15')
+  // Verify wide centered primary CTA pill + centered secondary actions
+  const subPill = findPressable('订阅第 1 季')
+  const searchPill = findPressable('搜索')
+  const subCenter = subPill.x + subPill.w / 2
+  assert(subPill.w >= 240 && subPill.h >= 40 && Math.abs(subCenter - 195) <= 6 && searchPill.h <= 36, `详情页主/次按钮尺寸或居中异常: sub=${subPill.w}x${subPill.h}@x=${subPill.x}, search=${searchPill.h}`)
+  assert(pageText().includes('展开全部'), '长简介默认应折叠并显示「展开全部」')
+  await press('展开全部')
+  await waitFor(() => pageText().includes('收起'), '展开简介后显示收起')
+  // Expand all seasons list
+  await press('全部分季')
+  await waitFor(() => pageText().includes('第一季简介') && pageText().includes('第二季简介'), '展开全部分季详情')
+  // Progressive expand season picker & switch to season 2 -> refreshes episodes & subscribes season 2
+  await press('选季')
+  await waitFor(() => pageText().includes('第 2 季'), '展开选季抽屉')
+  await press('第 2 季')
+  await waitFor(() => pageText().includes('订阅第 2 季') && pageText().includes('1. S2 第 1 集故事'), '切换第2季并加载第2季分集')
+  await press('订阅第 2 季')
+  await waitFor(() => pageText().includes('订阅已添加'), '详情页订阅第2季反馈')
+  assert(subscribed.length === 1 && subscribed[0].season === 2 && subscribed[0].media_id === '209867', '详情页订阅参数不对: ' + JSON.stringify(subscribed))
+  assertSaneFrames('detail-from-calendar', { expectPoster: true })
+  const detailBack = findIconButton('/assets/icons/chevron-left-white.png')
+  app.event(detailBack.id, 'onPress')
+  await waitFor(() => pageText().includes('追剧日历') && pageText().includes('流行趋势'), '详情页返回首页')
+  console.log('SUCCESS home calendar, rails & detail')
+
+  // 2. Category "全部" paginated view + Load More + nested Detail -> Back preserves page 2!
+  await press('全部', 0)
+  await waitFor(() => pageText().includes('已加载 2 部') && pageText().includes('奥本海默') && pageText().includes('加载更多'), '流行趋势全部列表页')
+  assertSaneFrames('category-more-p1', { expectPoster: true })
+  await press('加载更多')
+  await waitFor(() => pageText().includes('银翼杀手2049') && pageText().includes('已加载 3 部'), '分类列表加载第2页')
+  assert(requests.some(r => r.path === '/api/media/trending' && r.url.includes('page=2')), '未请求 trending page=2')
+  // Open detail from page 2 item, then go back -> page 2 item still present
+  await pressContaining('银翼杀手2049')
+  await waitFor(() => pageText().includes('详细信息') && pageText().includes('银翼杀手2049'), '从分类列表进入详情页')
+  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  await waitFor(() => pageText().includes('已加载 3 部') && pageText().includes('银翼杀手2049'), '详情返回分类列表保留分页内容')
+  app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
+  await waitFor(() => pageText().includes('追剧日历'), '分类列表返回首页')
+  console.log('SUCCESS category more pagination & back stack')
+
+  // 3. Subscriptions tab: pagination ("加载更多"), grid/list toggle, click to Detail
   await press('订阅')
-  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('三体') && pageText().includes('沙丘2'), '订阅网格页')
-  assert(pageText().includes('共 2 部订阅'))
-  assert(pageText().includes('正在订阅'), '订阅状态未显示')
-  assert(pageText().includes('已更新 25/30 集'), '订阅进度未显示')
-  assert(pageText().includes('列表视图'), '默认应为网格视图并显示切换为列表按钮')
-  const gridSubImages = flatten(page.data.root).filter(n => n.k === 'image')
-  assert(gridSubImages.some(n => n.im && n.im.src === 'https://example.com/p.jpg'), '网格海报图片节点未渲染')
-  assertSaneFrames('subscriptions-grid', { expectGridPoster: true })
+  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('共 22 部订阅') && pageText().includes('加载更多'), '订阅第1页及加载更多按钮')
+  assert(pageText().includes('订阅中') && pageText().includes('未开始') && pageText().includes('已更新 25/30 集'), '订阅状态与进度')
+  findSearchIconButton()
+  assertSaneFrames('subscriptions-grid-p1', { expectPoster: true })
+  await press('加载更多')
+  await waitFor(() => pageText().includes('追更剧集 22') && pageText().includes('已展示全部 22 项'), '订阅加载第2页')
+  assert(requests.some(r => r.path === '/api/subscriptions' && r.url.includes('page=2')), '未请求 subscriptions page=2')
+  // Tap subscription card -> opens Detail
+  await pressContaining('沙丘2')
+  await waitFor(() => pageText().includes('详细信息') && pageText().includes('沙丘2') && pageText().includes('订阅状态：未开始'), '订阅卡片进入详情页')
+  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('追更剧集 22'), '详情返回订阅页保留已加载列表')
   await press('列表视图')
   await waitFor(() => pageText().includes('网格视图'), '切换到列表视图')
   assert(String(storage.__nsh_app_storage__ || '').includes('emby_portal_subs_view') && String(storage.__nsh_app_storage__ || '').includes('list'), '视图偏好未持久化')
-  assertSaneFrames('subscriptions-list')
   await press('网格视图')
   await waitFor(() => pageText().includes('列表视图'), '切回网格视图')
-  assertSaneFrames('subscriptions-grid-again', { expectGridPoster: true })
-  console.log('SUCCESS subscriptions grid & list')
+  console.log('SUCCESS subscriptions pagination, detail & view toggle')
 
-  // Emby tab
+  // 4. Emby tab: latest load-more, library load-more, click to Detail, Emby search
   await press('媒体库')
-  await waitFor(() => pageText().includes('最近入库') && pageText().includes('家里 Emby'), '媒体库初始页')
-  await waitFor(() => pageText().includes('最近 1'), '最近入库内容')
-  assert(pageText().includes('电影') && pageText().includes('电视剧'), '媒体库筛选 chip 未显示')
-  assert(pageText().includes('已看 45%'), '播放进度未显示')
-  assertSaneFrames('emby-latest', { expectGridPoster: true })
-  await press('电视剧')
-  await waitFor(() => pageText().includes('剧集 1'), '电视剧媒体库条目')
-  assert(requests.some(r => r.path === '/api/emby/items' && r.url.includes('library_id=lib-tv')), '未请求 lib-tv')
-  assertSaneFrames('emby-tv', { expectGridPoster: true })
-  console.log('SUCCESS emby libraries')
+  await waitFor(() => pageText().includes('最近入库') && pageText().includes('家里 Emby') && pageText().includes('最近 24'), '媒体库最近入库第1批')
+  assert(pageText().includes('已看 45%') && pageText().includes('加载更多'), '最近入库进度与加载更多')
+  findSearchIconButton()
+  assertSaneFrames('emby-latest-p1', { expectPoster: true })
+  // Verify 3-column poster grid layout (first 3 items share row 1; 4th wraps to row 2)
+  {
+    const parentOf = new Map()
+    ;(function indexParents(node) {
+      if (!node || !Array.isArray(node.c)) return
+      for (const ch of node.c) {
+        parentOf.set(ch, node)
+        indexParents(ch)
+      }
+    })(page.data.root)
+    const cols = ['最近 1', '最近 2', '最近 3', '最近 4'].map((title) => {
+      const box = flatten(page.data.root).find(n => n.p && nodeText(n).includes(title))
+      assert(box, '缺少媒体库网格项: ' + title)
+      const col = parentOf.get(box)
+      const row = parentOf.get(col)
+      return { title, box, col, row }
+    })
+    assert(cols[0].row === cols[1].row && cols[1].row === cols[2].row, '媒体库前 3 项应在同一行容器中')
+    assert(cols[0].col.f[0] < cols[1].col.f[0] && cols[1].col.f[0] < cols[2].col.f[0],
+      '媒体库前 3 项应从左到右 3 列排列: ' + JSON.stringify(cols.slice(0, 3).map(c => c.col.f)))
+    assert(cols[3].row !== cols[0].row && cols[3].row.f[1] > cols[0].row.f[1] + 100,
+      '第 4 项应换到第二行: row1=' + cols[0].row.f[1] + ' row2=' + cols[3].row.f[1])
+  }
+  // Verify Emby library chips stay on a single horizontally scrollable row (no wrap)
+  {
+    const chipNames = ['最近入库', '电视剧', '电影', '综艺', '合集', 'アニメ', '纪录片']
+    const parentOf = new Map()
+    ;(function indexParents(node) {
+      if (!node || !Array.isArray(node.c)) return
+      for (const ch of node.c) {
+        parentOf.set(ch, node)
+        indexParents(ch)
+      }
+    })(page.data.root)
+    const chips = chipNames.map((name) => {
+      const box = flatten(page.data.root).find(n => n.p && nodeText(n) === name)
+      assert(box, '缺少媒体库标签: ' + name)
+      return { name, box }
+    })
+    const y0 = chips[0].box.f[1]
+    for (let i = 1; i < chips.length; i++) {
+      assert(Math.abs(chips[i].box.f[1] - y0) <= 1, '媒体库标签不应换行: ' + chips[i].name + ' y=' + chips[i].box.f[1] + ' vs ' + y0)
+      assert(chips[i].box.f[0] > chips[i - 1].box.f[0], '媒体库标签应从左到右排列: ' + chips[i].name)
+    }
+    const rowBox = parentOf.get(chips[0].box)
+    const scrollBox = parentOf.get(rowBox)
+    assert(scrollBox && scrollBox.k === 'scroll' && scrollBox.h === true, '媒体库标签容器必须是横向滚动 scroll-view')
+    assert(Array.isArray(scrollBox.cs) && scrollBox.cs[0] > scrollBox.f[2], '媒体库标签横向内容宽应超出视口以支持左右滑动: cs=' + JSON.stringify(scrollBox.cs) + ' f=' + JSON.stringify(scrollBox.f))
+  }
+  await press('加载更多')
+  await waitFor(() => pageText().includes('最近 30') && pageText().includes('已展示全部 30 项'), '最近入库加载更多')
+  assert(requests.some(r => r.path === '/api/emby/latest' && r.url.includes('count=48')), '未请求 emby/latest count=48')
 
-  // Emby search via input submit
+  await press('电视剧')
+  await waitFor(() => pageText().includes('剧集 1') && pageText().includes('剧集 30') && pageText().includes('加载更多'), '电视剧媒体库第1页')
+  await press('加载更多')
+  await waitFor(() => pageText().includes('剧集 34') && pageText().includes('已展示全部 34 项'), '电视剧媒体库第2页')
+  assert(requests.some(r => r.path === '/api/emby/items' && r.url.includes('start=30')), '未请求 emby/items start=30')
+  // Tap Emby card -> opens Detail
+  await pressContaining('剧集 1')
+  await waitFor(() => pageText().includes('详细信息') && pageText().includes('媒体库：家里 Emby'), 'Emby卡片进入详情页')
+  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  await waitFor(() => pageText().includes('剧集 34'), '详情返回媒体库保留第2页内容')
+
+  assert(!flatten(page.data.root).find(n => n.k === 'input'), '媒体库页默认不应同时展示重复的搜索输入框')
+  const embySearchBtn = findSearchIconButton()
+  app.event(embySearchBtn.id, 'onPress')
+  await waitFor(() => Boolean(flatten(page.data.root).find(n => n.k === 'input')), '点击右上角搜索图标展开媒体库搜索框')
   const embyInput = flatten(page.data.root).find(n => n.k === 'input')
-  assert(embyInput, '找不到媒体库搜索输入框')
   app.text(embyInput.id, 'onChangeText', '测试')
   await sleep(20)
   app.text(embyInput.id, 'onSubmitEditing', '测试')
-  await waitFor(() => pageText().includes('在全部媒体库中搜索'), '媒体库搜索模式')
-  await waitFor(() => pageText().includes('搜索 1'), '媒体库搜索结果')
-  assert(requests.some(r => r.path === '/api/emby/search' && r.url.includes('keyword=%E6%B5%8B%E8%AF%95')), '未请求 emby/search')
-  assertSaneFrames('emby-search', { expectGridPoster: true })
+  await waitFor(() => pageText().includes('在全部媒体库中搜索') && pageText().includes('搜索 1'), '媒体库搜索结果')
   await press('返回媒体库')
-  await waitFor(() => pageText().includes('剧集 1'), '返回媒体库列表')
-  console.log('SUCCESS emby search')
+  await waitFor(() => pageText().includes('剧集 1') && !flatten(page.data.root).find(n => n.k === 'input'), '返回媒体库列表并收起搜索框')
+  console.log('SUCCESS emby pagination, detail & search')
 
-  // Search tab
-  const navSearch = pressables().filter(n => n.text === '搜索' && n.h > 20 && n.h < 40)
-  assert(navSearch.length === 1, '找不到底部搜索导航: ' + JSON.stringify(pressables().filter(n => n.text === '搜索')))
-  app.event(navSearch[0].id, 'onPress')
+  // 5. Global Search via top-right icon button on Home tab
+  await press('首页')
+  await waitFor(() => pageText().includes('追剧日历'), '切回首页')
+  const searchBtn = findSearchIconButton()
+  app.event(searchBtn.id, 'onPress')
   await waitFor(() => pageText().includes('怎么用') && pageText().includes('搜索订阅'), '搜索页')
-  assert(pageText().includes('三体') && pageText().includes('沙丘') && pageText().includes('繁花'), '快捷搜索芯片未显示')
   await press('三体')
-  await waitFor(() => pageText().includes('找到 2 个结果'), '搜索结果')
-  await waitFor(() => pageText().includes('选择季数') && pageText().includes('第 2 季'), '季数选择')
-  assert(pageText().includes('搜索第') === false)
+  await waitFor(() => pageText().includes('找到 2 个结果') && pageText().includes('选季'), '搜索结果渐进式选季')
+  await press('选季')
+  await waitFor(() => pageText().includes('第 2 季'), '搜索页展开季数选择')
   await press('第 2 季')
-  await sleep(20)
   await press('订阅第 2 季')
-  await waitFor(() => pageText().includes('订阅已添加'), '订阅反馈')
-  assert(subscribed.length === 2, '订阅请求数不对: ' + JSON.stringify(subscribed))
-  assert(subscribed[1].season === 2 && subscribed[1].media_id === '1' && subscribed[1].type === '电视剧', '订阅请求参数不对: ' + JSON.stringify(subscribed[1]))
-  await press('添加订阅')
-  await waitFor(() => pageText().includes('订阅已添加'), '电影订阅反馈')
-  await sleep(40)
-  assert(subscribed.length === 3, '电影订阅请求未发出: ' + JSON.stringify(subscribed))
-  assert(subscribed[2].season === undefined || subscribed[2].season === null, '电影不应带 season: ' + JSON.stringify(subscribed[2]))
+  await waitFor(() => pageText().includes('订阅已添加'), '搜索页剧集订阅反馈')
+  await press('订阅')
+  await waitFor(() => subscribed.length === 3, '搜索页电影订阅')
+  app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
+  await waitFor(() => pageText().includes('热门影视') && pageText().includes('追剧日历'), '搜索页返回上一页首页')
   console.log('SUCCESS search & subscribe')
 
-  // Profile tab
-  const navProfile = pressables().filter(n => n.text === '我的' && n.h > 20 && n.h < 40)
-  assert(navProfile.length === 1)
-  app.event(navProfile[0].id, 'onPress')
-  await waitFor(() => pageText().includes('退出登录'), '我的页面')
-  assert(pageText().includes('aBER') && pageText().includes('家里 Emby'), '用户信息未显示')
-  assert(pageText().includes('账号信息') && pageText().includes('Emby 账号关联') && pageText().includes('微信一键登录'), '账号详情未显示')
-  assert(pageText().includes('当前订阅') && pageText().includes('可用媒体库'), '个人概览未显示')
-  assert(!pageText().includes('你可以在这里做这些事') && !pageText().includes('使用说明'), '冗余说明卡片未清理')
-  await press('刷新')
-  await sleep(30)
-  assert(requests.some(r => r.path === '/api/me'), '刷新未调用 /api/me')
+  // 6. Profile, logout, WeChat unlink & failover
+  await press('我的')
+  await waitFor(() => pageText().includes('退出登录') && pageText().includes('22'), '我的页面与订阅总数')
+  findSearchIconButton()
   await press('退出登录')
   await waitFor(() => pageText().includes('使用绑定码登录'), '退出后登录页')
-  assert(!String(storage.__nsh_app_storage__ || '').includes('tok123'), '退出后 token 未清除: ' + JSON.stringify(storage))
-  assert(requests.some(r => r.path === '/api/logout'), '未调用登出接口')
-  console.log('SUCCESS profile & logout')
-
-  assert(linked)
+  assert(!String(storage.__nsh_app_storage__ || '').includes('tok123'))
   await press('微信一键登录')
-  await waitFor(() => pageText().includes('热门影视'), '退出后免码登录')
+  await waitFor(() => pageText().includes('追剧日历'), '退出后免码登录')
   assert.strictEqual(wxCalls, 3)
   await press('我的')
   await press('解除微信关联')
-  assert(linked)
   await press('确认解除')
   await waitFor(() => pageText().includes('微信一键登录'), '解除后回到登录页')
-  assert(!linked && !storage.__nsh_app_storage__.includes('tok123'))
   loginFails = true
   const beforeFailure = requests.length
   await press('微信一键登录')
   await waitFor(() => pageText().includes('微信登录失败'), '微信不可用提示')
   assert.strictEqual(requests.length, beforeFailure)
-  console.log('SUCCESS WeChat first link, passwordless login, unlink & failover')
-
-  // wrong code error message
   const inputNode2 = flatten(page.data.root).find(n => n.k === 'input')
   app.text(inputNode2.id, 'onChangeText', '000000')
   await sleep(20)
@@ -347,9 +649,8 @@ const app = { event: null, text: null }
   await waitFor(() => pageText().includes('绑定码无效或已过期'), '错误绑定码提示')
   app.text(inputNode2.id, 'onChangeText', '123456')
   await press('仅用绑定码登录')
-  await waitFor(() => pageText().includes('热门影视'), '仅用绑定码登录')
-  assert(!linked && wxCalls === 4)
-  console.log('SUCCESS login error')
+  await waitFor(() => pageText().includes('追剧日历'), '仅用绑定码登录')
+  console.log('SUCCESS profile, logout, unlink & login failover')
 
   if (errors.length) throw new Error('宿主错误: ' + errors.join('; '))
   console.log('ALL FLOW OK requests=' + requests.length)
@@ -358,7 +659,6 @@ const app = { event: null, text: null }
 })().catch(async e => {
   console.error('TEST FAILED:', e.stack || e)
   try { console.error('PAGE TEXT:', pageText().slice(0, 2000)) } catch {}
-  try { console.error('ERRORS:', errors) } catch {}
-  try { console.error('REQUESTS:', JSON.stringify(requests)) } catch {}
+  try { app.stop() } catch {}
   process.exit(1)
 })

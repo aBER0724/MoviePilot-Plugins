@@ -9,7 +9,26 @@
 Component({
   options: { addGlobalClass: false },
   // `page`: the root of a pushed screen's page, at the page's origin.
-  properties: { node: Object, page: Boolean },
+  // `ox` / `oy`: parent's left/top border widths, converting NSH border-box
+  // child frames into CSS padding-box positioning.
+  properties: {
+    node: Object,
+    page: Boolean,
+    ox: { type: Number, value: 0 },
+    oy: { type: Number, value: 0 },
+  },
+  // Only push programmatic scroll offsets to <scroll-view> when node.so
+  // actually changes; binding scroll-top="" directly causes WeChat to snap
+  // the scroll view back to 0 whenever any descendant updates via setData.
+  observers: {
+    'node.so': function (so) {
+      if (!so) return
+      const prev = this._lastSo
+      if (prev && prev[0] === so[0] && prev[1] === so[1] && !!prev[2] === !!so[2]) return
+      this._lastSo = [so[0], so[1], !!so[2]]
+      this.setData({ sl: so[0], st: so[1], sa: !!so[2] })
+    },
+  },
   methods: {
     send(detail) {
       this.triggerEvent('nsh', detail, { bubbles: true, composed: true })

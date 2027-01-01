@@ -66,6 +66,7 @@ function wxHost() {
   // optional capability degrades separately instead of failing the whole page.
   let measureContext = null
   let measureTried = false
+  let lastMeasureFont = ''
   const measure = (font, text) => {
     if (!measureTried) {
       measureTried = true
@@ -80,10 +81,14 @@ function wxHost() {
     }
     if (measureContext) {
       try {
-        measureContext.font = font
+        if (font !== lastMeasureFont) {
+          measureContext.font = font
+          lastMeasureFont = font
+        }
         return measureContext.measureText(text).width
       } catch (_) {
         measureContext = null
+        lastMeasureFont = ''
       }
     }
     return estimateTextWidth(font, text)

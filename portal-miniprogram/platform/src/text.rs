@@ -10,7 +10,11 @@
 //! measured in their font and placed on the line's shared baseline, and an
 //! inline view takes its placeholder's place.
 
-use std::{fmt::Write as _, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
 
 use nsh_core::{
     AttributedText, DecorationStyle, Points, ResolvedTextStyle, Size, TextAlign, TextEngine,
@@ -157,23 +161,69 @@ struct Building {
     trimmed: f32,
 }
 
+/// Maximum number of `(font, text)` widths kept in the engine's cache.
+const WIDTH_CACHE_LIMIT: usize = 4096;
+
 /// [`TextEngine`] over the host's [`Measure`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub struct MiniProgramTextEngine<M> {
     measure: M,
+    cache: Mutex<HashMap<(String, String), f32>>,
+}
+
+impl<M: Default> Default for MiniProgramTextEngine<M> {
+    fn default() -> Self {
+        MiniProgramTextEngine {
+            measure: M::default(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<M: Clone> Clone for MiniProgramTextEngine<M> {
+    fn clone(&self) -> Self {
+        MiniProgramTextEngine {
+            measure: self.measure.clone(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl<M: Measure> MiniProgramTextEngine<M> {
     /// An engine measuring with `measure`.
     pub fn new(measure: M) -> Self {
-        MiniProgramTextEngine { measure }
+        MiniProgramTextEngine {
+            measure,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn raw_width(&self, font: &str, text: &str) -> f32 {
+        if let Ok(cache) = self.cache.lock()
+            && let Some(&w) = cache.get(&(font.to_owned(), text.to_owned()))
+        {
+            return w;
+        }
+        let w = self.measure.width(font, text);
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= WIDTH_CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert((font.to_owned(), text.to_owned()), w);
+        }
+        w
     }
 
     fn width(&self, style: &RunStyle, text: &str) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        self.measure.width(&style.font, text) + style.letter_spacing * text.chars().count() as f32
+        let base = self.raw_width(&style.font, text);
+        if style.letter_spacing == 0.0 {
+            base
+        } else {
+            base + style.letter_spacing * text.chars().count() as f32
+        }
     }
 
     /// The text's lines broken at `max_width`, each its segments and its
@@ -241,6 +291,7 @@ impl<M: Measure> MiniProgramTextEngine<M> {
                 TextAlign::Auto | TextAlign::Left | TextAlign::Justify => 0.0,
             };
             let mut runs: Vec<Run> = Vec::new();
+            let mut last_run_end: Option<f32> = None;
             let mut x = x0;
             for segment in &built.segments {
                 let style = &prepared.styles[segment.style];
@@ -248,9 +299,10 @@ impl<M: Measure> MiniProgramTextEngine<M> {
                     attachments[index] = Some(point(Points(x), Points(y + baseline - h)));
                 } else if let Some(last) = runs.last_mut()
                     && last.style == segment.style
-                    && (last.x + self.width(style, &last.text) - x).abs() < 0.5
+                    && last_run_end.is_some_and(|end| (end - x).abs() < 0.5)
                 {
                     last.text.push_str(&segment.text);
+                    last_run_end = Some(x + segment.width);
                 } else {
                     let a = style.line_height / 2.0 + 0.3 * style.size;
                     runs.push(Run {
@@ -260,6 +312,7 @@ impl<M: Measure> MiniProgramTextEngine<M> {
                         height: style.line_height,
                         style: segment.style,
                     });
+                    last_run_end = Some(x + segment.width);
                 }
                 x += segment.width;
             }
@@ -452,8 +505,14 @@ impl<M: Measure> TextEngine for MiniProgramTextEngine<M> {
                                 }
                                 trimmed = width
                                     + match n + 1 == count && segment.attachment.is_none() {
-                                        true => self
-                                            .width(&styles[segment.style], segment.text.trim_end()),
+                                        true => {
+                                            let trimmed_text = segment.text.trim_end();
+                                            if trimmed_text.len() == segment.text.len() {
+                                                segment.width
+                                            } else {
+                                                self.width(&styles[segment.style], trimmed_text)
+                                            }
+                                        }
                                         false => segment.width,
                                     };
                                 width += segment.width;

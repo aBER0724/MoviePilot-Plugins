@@ -1782,3 +1782,250 @@ def test_portal_media_trending_maps_and_falls_back(monkeypatch) -> None:
     assert fb_items[0]["year"] == "2024"
     assert fb_items[0]["media_source"] == "douban"
     assert fb_items[0]["media_id"] == "36081094"
+
+
+def test_portal_media_calendar_and_detail(monkeypatch) -> None:
+    plugin = WechatSubscribe()
+    plugin._init_state()
+    plugin._enabled = True
+    token = plugin._portal_issue_session("u1", "aBER", "家里 Emby")
+    headers = {"authorization": f"Bearer {token}"}
+
+    class _Recommend:
+        def bangumi_calendar(self) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "title": "葬送的芙莉莲",
+                    "type": "电视剧",
+                    "media_source": "themoviedb",
+                    "media_id": "209867",
+                    "air_weekday": 5,
+                    "first_air_date": "2023-09-29",
+                    "vote_average": 8.9,
+                    "overview": "勇者一行人的旅途余韵。",
+                }
+            ]
+
+        def tmdb_tvs(self, page: int = 1) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "title": "三体",
+                    "type": "电视剧",
+                    "tmdb_id": 108545,
+                    "first_air_date": "2024-03-21",
+                    "vote_average": 8.5,
+                    "overview": "纳米科学家发现物理规律异常。",
+                }
+            ]
+
+    monkeypatch.setattr(plugin_module, "RecommendChain", lambda: _Recommend())
+
+    cal_resp = asyncio.run(
+        plugin.api_portal_media_calendar(_PortalRequest("GET", headers=headers))
+    )
+    assert cal_resp.status_code == 200
+    cal_data = json.loads(cal_resp.body)["data"]
+    assert len(cal_data["days"]) == 7
+    assert any(day["is_today"] for day in cal_data["days"])
+    fri = next(day for day in cal_data["days"] if day["weekday"] == 5)
+    assert any(item["title"] == "葬送的芙莉莲" for item in fri["items"])
+
+    class _DetailChain:
+        def recognize_media(
+            self,
+            meta=None,
+            mtype=None,
+            media_source=None,
+            media_id=None,
+            episode_group=None,
+            cache=True,
+            share_meta=None,
+            music_type=None,
+        ):
+            assert media_source == plugin_module.MediaSource.TMDB
+            assert media_id == "209867"
+            return {
+                "title": "葬送的芙莉莲",
+                "original_title": "葬送のフリーレン",
+                "year": "2023",
+                "type": "电视剧",
+                "media_source": "themoviedb",
+                "media_id": "209867",
+                "vote_average": 8.9,
+                "vote_count": 1200,
+                "overview": "完整简介内容",
+                "first_air_date": "2023-09-29",
+                "runtime": 24,
+                "status": "连载中",
+                "imdb_id": "tt22248376",
+                "original_language": "ja",
+                "spoken_languages": [{"name": "日本語"}],
+                "production_companies": [{"name": "Madhouse"}],
+                "genres": [{"name": "动画"}, {"name": "奇幻"}],
+                "origin_country": ["JP"],
+                "actors": [{"name": "种崎敦美", "character": "芙莉莲", "profile_path": "/frieren_va.jpg"}],
+                "directors": [{"name": "斋藤圭一郎", "job": "导演"}],
+                "number_of_seasons": 1,
+                "number_of_episodes": 28,
+                "season_info": [
+                    {
+                        "season_number": 1,
+                        "name": "第 1 季",
+                        "episode_count": 28,
+                        "air_date": "2023-09-29",
+                        "overview": "勇者一行人凯旋之后的新旅程。",
+                    }
+                ],
+            }
+
+        def tmdb_info(self, tmdbid=None, mtype=None, season=None):
+            return {
+                "episodes": [
+                    {
+                        "episode_number": 1,
+                        "name": "冒险的终点",
+                        "still_path": "/ep1.jpg",
+                        "air_date": "2023-09-29",
+                        "runtime": 24,
+                        "vote_average": 8.6,
+                    }
+                ]
+            }
+
+        def media_exists(self, mediainfo=None, **kwargs):
+            return {"type": "tv", "seasons": {1: [1, 2]}}
+
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: _DetailChain())
+    monkeypatch.setattr(
+        plugin_module.SubscribeChain,
+        "exists",
+        staticmethod(lambda mediainfo=None, meta=None: True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        plugin,
+        "_fetch_portal_credits",
+        lambda tmdb_id, mtype: [
+            {
+                "name": "种崎敦美",
+                "role": "芙莉莲",
+                "kind": "actor",
+                "avatar": "https://image.tmdb.org/t/p/w185/frieren_va.jpg",
+            },
+            {
+                "name": "市之濑加那",
+                "role": "菲伦",
+                "kind": "actor",
+                "avatar": "https://image.tmdb.org/t/p/w185/fern_va.jpg",
+            },
+        ],
+    )
+    detail_resp = asyncio.run(
+        plugin.api_portal_media_detail(
+            _PortalRequest(
+                "GET",
+                headers=headers,
+                query={
+                    "media_source": "themoviedb",
+                    "media_id": "209867",
+                    "type": "电视剧",
+                    "title": "葬送的芙莉莲",
+                },
+            )
+        )
+    )
+    assert detail_resp.status_code == 200
+    detail = json.loads(detail_resp.body)["data"]
+    assert detail["title"] == "葬送的芙莉莲"
+    assert detail["original_title"] == "葬送のフリーレン"
+    assert detail["imdb_id"] == "tt22248376"
+    assert detail["studios"] == ["Madhouse"]
+    assert detail["languages"] == ["日本語"]
+    assert detail["genres"] == ["动画", "奇幻"]
+    assert detail["actors"] == ["种崎敦美", "市之濑加那"]
+    assert detail["in_library"] is True
+    assert detail["subscribed"] is True
+    assert detail["crew"][0]["name"] == "斋藤圭一郎"
+    assert detail["crew"][0]["role"] == "导演"
+    assert detail["credits"][0]["name"] == "种崎敦美"
+    assert detail["credits"][0]["role"] == "芙莉莲"
+    assert detail["credits"][0]["avatar"]
+    assert detail["seasons"][0]["episode_count"] == 28
+    assert detail["episodes"][0]["name"] == "冒险的终点"
+    assert detail["episodes"][0]["still"]
+
+    # 覆盖宿主识别缓存命中后 directors/studios 为空的剧集：通过 tmdb_info(created_by + credits.crew) 自动补齐主创团队
+    class _CacheClearedDetailChain:
+        def recognize_media(
+            self,
+            meta=None,
+            mtype=None,
+            media_source=None,
+            media_id=None,
+            episode_group=None,
+            cache=True,
+            share_meta=None,
+            music_type=None,
+        ):
+            assert media_source == plugin_module.MediaSource.TMDB
+            assert media_id == "108545"
+            return {
+                "title": "三体",
+                "year": "2023",
+                "type": "电视剧",
+                "media_source": "themoviedb",
+                "media_id": "108545",
+                "tmdb_id": 108545,
+                "directors": [],
+                "actors": [],
+            }
+
+        def tmdb_info(self, tmdbid=None, mtype=None, season=None):
+            if season is not None:
+                return {"episodes": []}
+            return {
+                "created_by": [
+                    {"name": "杨磊", "profile_path": "/yang_lei.jpg"},
+                ],
+                "credits": {
+                    "crew": [
+                        {"name": "田良良", "job": "Writer", "profile_path": "/tian.jpg"},
+                        {"name": "白一骢", "job": "Executive Producer"},
+                    ],
+                    "cast": [
+                        {"name": "张鲁一", "character": "汪淼", "profile_path": "/zly.jpg"},
+                    ],
+                },
+                "production_companies": [{"name": "企鹅影视"}],
+                "genres": [{"name": "科幻"}],
+                "external_ids": {"imdb_id": "tt20242042"},
+            }
+
+    monkeypatch.setattr(plugin_module, "MediaChain", lambda: _CacheClearedDetailChain())
+    monkeypatch.setattr(plugin, "_fetch_portal_credits", lambda tmdb_id, mtype: [])
+    cached_resp = asyncio.run(
+        plugin.api_portal_media_detail(
+            _PortalRequest(
+                "GET",
+                headers=headers,
+                query={
+                    "media_source": "themoviedb",
+                    "media_id": "108545",
+                    "type": "电视剧",
+                    "title": "三体",
+                },
+            )
+        )
+    )
+    assert cached_resp.status_code == 200
+    cached_detail = json.loads(cached_resp.body)["data"]
+    assert [(p["name"], p["role"]) for p in cached_detail["crew"]] == [
+        ("杨磊", "主创"),
+        ("田良良", "编剧"),
+        ("白一骢", "监制"),
+    ]
+    assert cached_detail["crew"][0]["avatar"]
+    assert "/portal/image?" in cached_detail["crew"][0]["avatar"]
+    assert cached_detail["credits"][0]["name"] == "张鲁一"
+    assert cached_detail["studios"] == ["企鹅影视"]
+    assert cached_detail["imdb_id"] == "tt20242042"

@@ -27,7 +27,7 @@ const STATE_PRESSED = 1
 const STATE_FOCUSED = 4
 
 function node(id, kind) {
-  return { id, k: kind, f: [0, 0, 0, 0], s: '', p: false, io: false, lp: false, t: null, h: false, cs: null, im: null, cv: null, c: [] }
+  return { id, k: kind, f: [0, 0, 0, 0], s: '', bo: null, p: false, io: false, lp: false, t: null, h: false, cs: null, im: null, cv: null, c: [] }
 }
 
 class Tree {
@@ -162,9 +162,16 @@ class Tree {
           this.set(id, 'f', [op[2], op[3], op[4], op[5]], touch)
           if (this.drawings.has(id)) this.redraw.add(id)
           break
-        case 's':
+        case 's': {
           this.set(id, 's', op[2], touch)
+          const bo = op[3] || null
+          const cur = this.nodes.get(id)
+          const prev = (cur && cur.bo) || null
+          if (bo !== prev && !(bo && prev && bo[0] === prev[0] && bo[1] === prev[1])) {
+            this.set(id, 'bo', bo, touch)
+          }
           break
+        }
         case 't':
           this.set(id, 't', op[2], touch)
           break

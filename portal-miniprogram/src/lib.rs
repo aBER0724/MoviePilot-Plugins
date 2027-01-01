@@ -6,28 +6,52 @@ use api::*;
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 use nsh_core::storage::Storage;
+use std::cell::Cell;
 use std::rc::Rc;
 
-const BG: u32 = 0xf5f7fa;
+const BG_TOP: u32 = 0xe8f0f8;
+const BG_MID: u32 = 0xf3f6fa;
+const BG_BOT: u32 = 0xe6f2ee;
 const CARD: u32 = 0xffffff;
-const TEXT: u32 = 0x111827;
-const MUTED: u32 = 0x6b7280;
-const SUBTLE: u32 = 0x9ca3af;
-const BORDER: u32 = 0xe5e7eb;
+const TEXT: u32 = 0x0f172a;
+const MUTED: u32 = 0x64748b;
+const SUBTLE: u32 = 0x94a3b8;
+const BORDER: u32 = 0xe2e8f0;
 const ACCENT: u32 = 0x10b981;
-const ACCENT_DARK: u32 = 0x059669;
-const ACCENT_SOFT: u32 = 0xecfdf5;
+const ACCENT_DARK: u32 = 0x047857;
+const ACCENT_SOFT: u32 = 0xd1fae5;
 const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.4.3";
+const APP_VERSION: &str = "1.6.0";
+const SUBS_PAGE_SIZE: i64 = 20;
+const EMBY_LATEST_STEP: i64 = 24;
+const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     Home,
     Subscriptions,
     Emby,
-    Search,
     Profile,
+    Search,
+    CategoryMore,
+    Detail,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DetailTarget {
+    title: String,
+    year: String,
+    media_type: String,
+    media_source: String,
+    media_id: String,
+    poster: Option<String>,
+    backdrop: Option<String>,
+    vote: Option<f64>,
+    overview: String,
+    release_date: String,
+    number_of_seasons: Option<i64>,
+    context_badge: String,
 }
 
 #[derive(Clone, Copy)]
@@ -43,15 +67,48 @@ struct State {
     profile_loading: Signal<bool>,
     profile_error: Signal<String>,
     tab: Signal<Tab>,
+    nav_stack: Signal<Vec<Tab>>,
 
-    home_category: Signal<String>,
-    home_items: Signal<Vec<Candidate>>,
+    calendar_days: Signal<Vec<CalendarDay>>,
+    calendar_weekday: Signal<i64>,
+    calendar_loading: Signal<bool>,
+    calendar_loaded: Signal<bool>,
+
+    home_all: Signal<Vec<Candidate>>,
+    home_all_has_more: Signal<bool>,
+    home_movie: Signal<Vec<Candidate>>,
+    home_movie_has_more: Signal<bool>,
+    home_tv: Signal<Vec<Candidate>>,
+    home_tv_has_more: Signal<bool>,
+    home_showing: Signal<Vec<Candidate>>,
+    home_showing_has_more: Signal<bool>,
     home_loading: Signal<bool>,
     home_loaded: Signal<bool>,
     home_error: Signal<String>,
     home_unsupported: Signal<bool>,
 
+    more_category: Signal<String>,
+    more_items: Signal<Vec<Candidate>>,
+    more_page: Signal<i64>,
+    more_has_more: Signal<bool>,
+    more_loading: Signal<bool>,
+    more_error: Signal<String>,
+
+    detail_target: Signal<Option<DetailTarget>>,
+    detail_data: Signal<Option<MediaDetail>>,
+    detail_loading: Signal<bool>,
+    detail_error: Signal<String>,
+    detail_req_seq: Signal<u64>,
+    detail_season: Signal<i64>,
+    detail_sub_busy: Signal<bool>,
+    detail_sub_feedback: Signal<String>,
+    detail_sub_ok: Signal<bool>,
+
     subs: Signal<Vec<Subscription>>,
+    subs_total: Signal<i64>,
+    subs_page: Signal<i64>,
+    subs_has_more: Signal<bool>,
+    subs_loading_more: Signal<bool>,
     subs_grid: Signal<bool>,
     subs_loading: Signal<bool>,
     subs_error: Signal<String>,
@@ -61,9 +118,15 @@ struct State {
     selected_server: Signal<String>,
     selected_library: Signal<String>,
     emby_items: Signal<Vec<EmbyCard>>,
+    emby_total_count: Signal<i64>,
+    emby_has_more: Signal<bool>,
+    emby_next_start: Signal<Option<i64>>,
+    emby_latest_count: Signal<i64>,
+    emby_loading_more: Signal<bool>,
     emby_loading: Signal<bool>,
     emby_error: Signal<String>,
     emby_query: Signal<String>,
+    emby_search_open: Signal<bool>,
     emby_search_mode: Signal<bool>,
     emby_search_keyword: Signal<String>,
     emby_loaded: Signal<bool>,
@@ -90,13 +153,43 @@ impl State {
             profile_loading: signal(false),
             profile_error: signal(String::new()),
             tab: signal(Tab::Home),
-            home_category: signal(String::from("all")),
-            home_items: signal(Vec::<Candidate>::new()),
+            nav_stack: signal(Vec::<Tab>::new()),
+            calendar_days: signal(Vec::<CalendarDay>::new()),
+            calendar_weekday: signal(1_i64),
+            calendar_loading: signal(false),
+            calendar_loaded: signal(false),
+            home_all: signal(Vec::<Candidate>::new()),
+            home_all_has_more: signal(false),
+            home_movie: signal(Vec::<Candidate>::new()),
+            home_movie_has_more: signal(false),
+            home_tv: signal(Vec::<Candidate>::new()),
+            home_tv_has_more: signal(false),
+            home_showing: signal(Vec::<Candidate>::new()),
+            home_showing_has_more: signal(false),
             home_loading: signal(false),
             home_loaded: signal(false),
             home_error: signal(String::new()),
             home_unsupported: signal(false),
+            more_category: signal(String::from("all")),
+            more_items: signal(Vec::<Candidate>::new()),
+            more_page: signal(1_i64),
+            more_has_more: signal(false),
+            more_loading: signal(false),
+            more_error: signal(String::new()),
+            detail_target: signal(Option::<DetailTarget>::None),
+            detail_data: signal(Option::<MediaDetail>::None),
+            detail_loading: signal(false),
+            detail_error: signal(String::new()),
+            detail_req_seq: signal(0_u64),
+            detail_season: signal(1_i64),
+            detail_sub_busy: signal(false),
+            detail_sub_feedback: signal(String::new()),
+            detail_sub_ok: signal(true),
             subs: signal(Vec::<Subscription>::new()),
+            subs_total: signal(0_i64),
+            subs_page: signal(1_i64),
+            subs_has_more: signal(false),
+            subs_loading_more: signal(false),
             subs_grid: signal(
                 Storage::get_item(SUBS_VIEW_KEY)
                     .map(|v| v.trim() != "list")
@@ -109,9 +202,15 @@ impl State {
             selected_server: signal(String::new()),
             selected_library: signal(String::from("latest")),
             emby_items: signal(Vec::<EmbyCard>::new()),
+            emby_total_count: signal(0_i64),
+            emby_has_more: signal(false),
+            emby_next_start: signal(Option::<i64>::None),
+            emby_latest_count: signal(EMBY_LATEST_STEP),
+            emby_loading_more: signal(false),
             emby_loading: signal(false),
             emby_error: signal(String::new()),
             emby_query: signal(String::new()),
+            emby_search_open: signal(false),
             emby_search_mode: signal(false),
             emby_search_keyword: signal(String::new()),
             emby_loaded: signal(false),
@@ -231,23 +330,59 @@ fn clear_session(s: State) {
     s.profile_loading.set(false);
     s.profile_error.set(String::new());
     s.tab.set(Tab::Home);
-    s.home_category.set(String::from("all"));
-    s.home_items.set(Vec::new());
+    s.nav_stack.set(Vec::new());
+    s.calendar_days.set(Vec::new());
+    s.calendar_weekday.set(1);
+    s.calendar_loading.set(false);
+    s.calendar_loaded.set(false);
+    s.home_all.set(Vec::new());
+    s.home_all_has_more.set(false);
+    s.home_movie.set(Vec::new());
+    s.home_movie_has_more.set(false);
+    s.home_tv.set(Vec::new());
+    s.home_tv_has_more.set(false);
+    s.home_showing.set(Vec::new());
+    s.home_showing_has_more.set(false);
     s.home_loading.set(false);
     s.home_loaded.set(false);
     s.home_error.set(String::new());
     s.home_unsupported.set(false);
+    s.more_category.set(String::from("all"));
+    s.more_items.set(Vec::new());
+    s.more_page.set(1);
+    s.more_has_more.set(false);
+    s.more_loading.set(false);
+    s.more_error.set(String::new());
+    s.detail_target.set(None);
+    s.detail_data.set(None);
+    s.detail_loading.set(false);
+    s.detail_error.set(String::new());
+    s.detail_req_seq.set(0);
+    s.detail_season.set(1);
+    s.detail_sub_busy.set(false);
+    s.detail_sub_feedback.set(String::new());
+    s.detail_sub_ok.set(true);
     s.subs.set(Vec::new());
+    s.subs_total.set(0);
+    s.subs_page.set(1);
+    s.subs_has_more.set(false);
+    s.subs_loading_more.set(false);
     s.subs_loading.set(false);
     s.subs_error.set(String::new());
     s.emby_servers.set(Vec::new());
     s.emby_libraries.set(Vec::new());
     s.emby_items.set(Vec::new());
+    s.emby_total_count.set(0);
+    s.emby_has_more.set(false);
+    s.emby_next_start.set(None);
+    s.emby_latest_count.set(EMBY_LATEST_STEP);
+    s.emby_loading_more.set(false);
     s.emby_loaded.set(false);
     s.emby_loading.set(false);
     s.selected_server.set(String::new());
     s.selected_library.set("latest".into());
     s.emby_query.set(String::new());
+    s.emby_search_open.set(false);
     s.emby_search_mode.set(false);
     s.emby_search_keyword.set(String::new());
     s.emby_error.set(String::new());
@@ -260,37 +395,388 @@ fn clear_session(s: State) {
     s.logout_busy.set(false);
 }
 
-fn load_trending(s: State, category: String, force_refresh: bool) {
-    let token = s.token.get();
-    if token.is_empty() || s.home_loading.get() {
+fn switch_main_tab(s: State, target: Tab) {
+    s.nav_stack.set(Vec::new());
+    s.tab.set(target);
+}
+
+fn push_subpage(s: State, target: Tab) {
+    let current = s.tab.get();
+    if current == target {
         return;
     }
-    s.home_category.set(category.clone());
-    s.home_loading.set(true);
-    s.home_error.set(String::new());
-    s.home_unsupported.set(false);
+    let mut stack = s.nav_stack.get();
+    stack.push(current);
+    s.nav_stack.set(stack);
+    s.tab.set(target);
+}
+
+fn pop_subpage(s: State) {
+    let mut stack = s.nav_stack.get();
+    if let Some(prev) = stack.pop() {
+        s.nav_stack.set(stack);
+        s.tab.set(prev);
+    } else {
+        s.tab.set(Tab::Home);
+    }
+}
+
+fn active_main_tab(s: State) -> Tab {
+    let stack = s.nav_stack.get();
+    let root = stack.first().copied().unwrap_or_else(|| s.tab.get());
+    match root {
+        Tab::Home | Tab::Subscriptions | Tab::Emby | Tab::Profile => root,
+        _ => Tab::Home,
+    }
+}
+
+fn rail_signals(s: State, category: &str) -> (Signal<Vec<Candidate>>, Signal<bool>) {
+    match category {
+        "movie" => (s.home_movie, s.home_movie_has_more),
+        "tv" => (s.home_tv, s.home_tv_has_more),
+        "showing" => (s.home_showing, s.home_showing_has_more),
+        _ => (s.home_all, s.home_all_has_more),
+    }
+}
+
+fn load_home_calendar(s: State, force_refresh: bool) {
+    let token = s.token.get();
+    if token.is_empty() || s.calendar_loading.get() {
+        return;
+    }
+    s.calendar_loading.set(true);
     let _ = spawn(async move {
-        match api::fetch_trending(&token, &category, force_refresh).await {
+        match api::fetch_calendar(&token, force_refresh).await {
             Ok(data) => {
-                s.home_items.set(data.items);
-                s.home_loaded.set(true);
-                s.home_error.set(String::new());
-                s.home_unsupported.set(false);
+                let prev_wd = s.calendar_weekday.get();
+                let target_wd = if !s.calendar_loaded.get() || !(1..=7).contains(&prev_wd) {
+                    if (1..=7).contains(&data.today_weekday) {
+                        data.today_weekday
+                    } else {
+                        data.days
+                            .iter()
+                            .find(|d| d.is_today)
+                            .map(|d| d.weekday)
+                            .unwrap_or(1)
+                    }
+                } else {
+                    prev_wd
+                };
+                s.calendar_days.set(data.days);
+                s.calendar_weekday.set(target_wd);
+                s.calendar_loaded.set(true);
+            }
+            Err(err) => {
+                if err.unauthorized {
+                    handle_unauthorized(s, err);
+                }
+                s.calendar_loaded.set(true);
+            }
+        }
+        s.calendar_loading.set(false);
+    });
+}
+
+fn load_home_rail(s: State, category: &'static str, force_refresh: bool) {
+    let token = s.token.get();
+    if token.is_empty() {
+        return;
+    }
+    let (items_sig, has_more_sig) = rail_signals(s, category);
+    let is_primary = category == "all";
+    if is_primary {
+        s.home_loading.set(true);
+        s.home_error.set(String::new());
+        s.home_unsupported.set(false);
+    }
+    let _ = spawn(async move {
+        match api::fetch_trending(&token, category, 1, force_refresh).await {
+            Ok(data) => {
+                let has_more = data.has_more || data.items.len() >= 20;
+                items_sig.set(data.items);
+                has_more_sig.set(has_more);
+                if is_primary {
+                    s.home_loaded.set(true);
+                    s.home_error.set(String::new());
+                    s.home_unsupported.set(false);
+                }
             }
             Err(err) if err.not_found => {
-                s.home_items.set(Vec::new());
-                s.home_loaded.set(true);
-                s.home_unsupported.set(true);
-                s.home_error.set(String::new());
+                items_sig.set(Vec::new());
+                has_more_sig.set(false);
+                if is_primary {
+                    s.home_loaded.set(true);
+                    s.home_unsupported.set(true);
+                    s.home_error.set(String::new());
+                }
             }
             Err(err) => {
                 let message = handle_unauthorized(s, err);
-                s.home_error.set(message);
-                s.home_loaded.set(true);
+                if is_primary {
+                    s.home_error.set(message);
+                    s.home_loaded.set(true);
+                }
             }
         }
-        s.home_loading.set(false);
+        if is_primary {
+            s.home_loading.set(false);
+        }
     });
+}
+
+fn load_home_all(s: State, force_refresh: bool) {
+    let token = s.token.get();
+    if token.is_empty() {
+        return;
+    }
+    load_home_calendar(s, force_refresh);
+    load_home_rail(s, "all", force_refresh);
+    load_home_rail(s, "movie", force_refresh);
+    load_home_rail(s, "tv", force_refresh);
+    load_home_rail(s, "showing", force_refresh);
+}
+
+fn candidate_dedup_key(item: &Candidate) -> String {
+    if !item.media_id.trim().is_empty() {
+        format!("{}|{}", item.media_source.trim(), item.media_id.trim())
+    } else {
+        format!("{}|{}", item.title.trim(), item.year.trim())
+    }
+}
+
+fn open_category_more(s: State, category: &'static str) {
+    let (rail_items, rail_has_more) = rail_signals(s, category);
+    let initial = rail_items.get();
+    let has_more = rail_has_more.get();
+    s.more_category.set(String::from(category));
+    s.more_items.set(initial.clone());
+    s.more_page.set(1);
+    s.more_has_more.set(has_more);
+    s.more_error.set(String::new());
+    s.more_loading.set(false);
+    push_subpage(s, Tab::CategoryMore);
+    if initial.is_empty() {
+        load_category_more_page(s, String::from(category), 1, false, false);
+    }
+}
+
+fn load_category_more_page(
+    s: State,
+    category: String,
+    page: i64,
+    append: bool,
+    force_refresh: bool,
+) {
+    let token = s.token.get();
+    if token.is_empty() || s.more_loading.get() {
+        return;
+    }
+    s.more_loading.set(true);
+    s.more_error.set(String::new());
+    let _ = spawn(async move {
+        match api::fetch_trending(&token, &category, page, force_refresh).await {
+            Ok(data) => {
+                if append {
+                    let mut existing = s.more_items.get();
+                    let mut seen: Vec<String> =
+                        existing.iter().map(candidate_dedup_key).collect();
+                    let mut added = 0_usize;
+                    for item in data.items {
+                        let key = candidate_dedup_key(&item);
+                        if !seen.contains(&key) {
+                            seen.push(key);
+                            existing.push(item);
+                            added += 1;
+                        }
+                    }
+                    s.more_items.set(existing);
+                    s.more_page.set(page);
+                    s.more_has_more.set(data.has_more && added > 0);
+                } else {
+                    s.more_items.set(data.items);
+                    s.more_page.set(page);
+                    s.more_has_more.set(data.has_more);
+                }
+                s.more_error.set(String::new());
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.more_error.set(message);
+            }
+        }
+        s.more_loading.set(false);
+    });
+}
+
+fn open_detail(s: State, target: DetailTarget) {
+    let next_seq = s.detail_req_seq.get().wrapping_add(1);
+    s.detail_req_seq.set(next_seq);
+    s.detail_target.set(Some(target.clone()));
+    s.detail_data.set(None);
+    s.detail_error.set(String::new());
+    s.detail_season.set(1);
+    s.detail_sub_busy.set(false);
+    s.detail_sub_feedback.set(String::new());
+    s.detail_sub_ok.set(true);
+    push_subpage(s, Tab::Detail);
+    fetch_detail_for_current(s, target, next_seq, None);
+}
+
+fn fetch_detail_for_current(
+    s: State,
+    target: DetailTarget,
+    seq: u64,
+    season: Option<i64>,
+) {
+    let token = s.token.get();
+    if token.is_empty() {
+        return;
+    }
+    s.detail_loading.set(true);
+    s.detail_error.set(String::new());
+    let _ = spawn(async move {
+        let res = api::fetch_media_detail(
+            &token,
+            &target.media_source,
+            &target.media_id,
+            &target.media_type,
+            &target.title,
+            &target.year,
+            season,
+        )
+        .await;
+        if s.detail_req_seq.get() != seq {
+            return;
+        }
+        match res {
+            Ok(detail) => {
+                if let Some(req_season) = season.filter(|v| *v > 0) {
+                    s.detail_season.set(req_season);
+                } else if let Some(sel) = detail.selected_season.filter(|v| *v > 0) {
+                    s.detail_season.set(sel);
+                } else if let Some(first_season) = detail
+                    .seasons
+                    .iter()
+                    .find(|item| item.season_number > 0)
+                    .map(|item| item.season_number)
+                {
+                    s.detail_season.set(first_season);
+                }
+                s.detail_data.set(Some(detail));
+                s.detail_error.set(String::new());
+            }
+            Err(err) if err.not_found => {
+                // 服务端尚未升级到 v1.0.6 时仍展示已有基础信息，同时明确提示升级插件以拉取主创/演职员与完整资料。
+                s.detail_error.set(String::from(
+                    "服务端插件尚未更新到 v1.0.6，暂无法拉取主创团队与完整资料",
+                ));
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.detail_error.set(message);
+            }
+        }
+        s.detail_loading.set(false);
+    });
+}
+
+fn open_candidate_detail(s: State, candidate: Candidate) {
+    open_detail(
+        s,
+        DetailTarget {
+            title: candidate.title,
+            year: candidate.year,
+            media_type: candidate.media_type,
+            media_source: candidate.media_source,
+            media_id: candidate.media_id,
+            poster: candidate.poster,
+            backdrop: candidate.backdrop,
+            vote: candidate.vote,
+            overview: candidate.overview,
+            release_date: candidate.release_date,
+            number_of_seasons: candidate.number_of_seasons,
+            context_badge: String::new(),
+        },
+    );
+}
+
+fn open_subscription_detail(s: State, sub: Subscription) {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((label, _, _)) = format_subscription_state(&sub.state) {
+        parts.push(format!("订阅状态：{label}"));
+    }
+    if let (Some(total), Some(lack)) = (sub.total_episode, sub.lack_episode) {
+        if total > 0 {
+            parts.push(format!("已更新 {}/{} 集", (total - lack).max(0), total));
+        }
+    }
+    open_detail(
+        s,
+        DetailTarget {
+            title: if sub.name.trim().is_empty() {
+                String::from("未命名订阅")
+            } else {
+                sub.name
+            },
+            year: sub.year,
+            media_type: sub.media_type,
+            media_source: sub.media_source.unwrap_or_default(),
+            media_id: sub.media_id.unwrap_or_default(),
+            poster: sub.poster,
+            backdrop: sub.backdrop,
+            vote: sub.vote,
+            overview: sub.description,
+            release_date: String::new(),
+            number_of_seasons: sub.season,
+            context_badge: parts.join(" · "),
+        },
+    );
+}
+
+fn open_emby_detail(s: State, item: EmbyCard) {
+    let media_type = match item.media_type.trim() {
+        "Movie" | "movie" => String::from("电影"),
+        "Series" | "series" | "Episode" | "episode" | "Season" | "season" => {
+            String::from("电视剧")
+        }
+        other => other.to_owned(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if !item.server.trim().is_empty() {
+        parts.push(format!("媒体库：{}", item.server.trim()));
+    }
+    if let Some(pct) = item
+        .played_percentage
+        .or(item.percent)
+        .filter(|value| *value > 0.0)
+    {
+        parts.push(format!("已看 {}%", pct.round() as i64));
+    }
+    open_detail(
+        s,
+        DetailTarget {
+            title: item.title,
+            year: item.year,
+            media_type,
+            media_source: String::new(),
+            media_id: String::new(),
+            poster: item.image,
+            backdrop: item.backdrop,
+            vote: item.rating,
+            overview: item.overview,
+            release_date: String::new(),
+            number_of_seasons: item.season_number,
+            context_badge: parts.join(" · "),
+        },
+    );
+}
+
+fn open_search(s: State) {
+    push_subpage(s, Tab::Search);
+}
+
+fn close_search(s: State) {
+    pop_subpage(s);
 }
 
 fn open_in_search(s: State, title: String) {
@@ -298,7 +784,7 @@ fn open_in_search(s: State, title: String) {
     if keyword.is_empty() {
         return;
     }
-    s.tab.set(Tab::Search);
+    open_search(s);
     s.search_query.set(keyword.clone());
     run_search(s, keyword);
 }
@@ -324,9 +810,14 @@ async fn load_subscriptions_inner(s: State, token: &str) {
         return;
     }
     s.subs_loading.set(true);
-    match api::fetch_subscriptions(token).await {
+    match api::fetch_subscriptions(token, 1, SUBS_PAGE_SIZE).await {
         Ok(data) => {
+            let loaded = data.items.len() as i64;
+            let total = data.total.max(loaded);
             s.subs.set(data.items);
+            s.subs_total.set(total);
+            s.subs_page.set(1);
+            s.subs_has_more.set(loaded < total && loaded > 0);
             s.subs_error.set(String::new());
         }
         Err(err) => {
@@ -335,6 +826,45 @@ async fn load_subscriptions_inner(s: State, token: &str) {
         }
     }
     s.subs_loading.set(false);
+}
+
+fn load_more_subscriptions(s: State) {
+    let token = s.token.get();
+    if token.is_empty() || s.subs_loading.get() || s.subs_loading_more.get() || !s.subs_has_more.get() {
+        return;
+    }
+    let next_page = s.subs_page.get() + 1;
+    s.subs_loading_more.set(true);
+    let _ = spawn(async move {
+        match api::fetch_subscriptions(&token, next_page, SUBS_PAGE_SIZE).await {
+            Ok(data) => {
+                let mut existing = s.subs.get();
+                let mut added = 0_usize;
+                for item in data.items {
+                    let dup = existing.iter().any(|cur| {
+                        (cur.id.is_some() && cur.id == item.id)
+                            || (cur.id.is_none() && cur.name == item.name && cur.season == item.season)
+                    });
+                    if !dup {
+                        existing.push(item);
+                        added += 1;
+                    }
+                }
+                let loaded = existing.len() as i64;
+                let total = data.total.max(loaded);
+                s.subs.set(existing);
+                s.subs_total.set(total);
+                s.subs_page.set(next_page);
+                s.subs_has_more.set(loaded < total && added > 0);
+                s.subs_error.set(String::new());
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.subs_error.set(message);
+            }
+        }
+        s.subs_loading_more.set(false);
+    });
 }
 
 fn load_emby_initial(s: State) {
@@ -397,20 +927,42 @@ fn load_emby_initial(s: State) {
 
 async fn load_emby_content_inner(s: State, token: &str, server: &str, library: &str) {
     s.emby_loading.set(true);
-    let result = if library == "latest" {
-        api::fetch_emby_latest(token, Some(server)).await.map(|data| data.items)
-    } else {
-        api::fetch_emby_items(token, server, library).await.map(|data| data.items)
-    };
-    match result {
-        Ok(items) => {
-            s.emby_items.set(items);
-            s.emby_error.set(String::new());
+    s.emby_loading_more.set(false);
+    if library == "latest" {
+        match api::fetch_emby_latest(token, Some(server), EMBY_LATEST_STEP).await {
+            Ok(data) => {
+                let loaded = data.items.len() as i64;
+                s.emby_items.set(data.items);
+                s.emby_total_count.set(loaded);
+                s.emby_latest_count.set(EMBY_LATEST_STEP);
+                s.emby_next_start.set(None);
+                s.emby_has_more.set(data.has_more);
+                s.emby_error.set(String::new());
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.emby_error.set(message);
+                s.emby_items.set(Vec::new());
+                s.emby_has_more.set(false);
+            }
         }
-        Err(err) => {
-            let message = handle_unauthorized(s, err);
-            s.emby_error.set(message);
-            s.emby_items.set(Vec::new());
+    } else {
+        match api::fetch_emby_items(token, server, library, 0, EMBY_ITEMS_PAGE_SIZE).await {
+            Ok(data) => {
+                let loaded = data.items.len() as i64;
+                s.emby_items.set(data.items);
+                s.emby_total_count.set(data.total_count.max(loaded));
+                s.emby_next_start.set(data.next_start_index);
+                s.emby_has_more.set(data.has_more);
+                s.emby_error.set(String::new());
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.emby_error.set(message);
+                s.emby_items.set(Vec::new());
+                s.emby_has_more.set(false);
+                s.emby_next_start.set(None);
+            }
         }
     }
     s.emby_loading.set(false);
@@ -423,6 +975,75 @@ fn load_emby_content(s: State, server: String, library: String) {
     }
     let _ = spawn(async move {
         load_emby_content_inner(s, &token, &server, &library).await;
+    });
+}
+
+fn load_more_emby(s: State) {
+    let token = s.token.get();
+    let server = s.selected_server.get();
+    let library = s.selected_library.get();
+    if token.is_empty()
+        || server.is_empty()
+        || s.emby_search_mode.get()
+        || s.emby_loading.get()
+        || s.emby_loading_more.get()
+        || !s.emby_has_more.get()
+    {
+        return;
+    }
+    s.emby_loading_more.set(true);
+    let _ = spawn(async move {
+        if library == "latest" {
+            let next_count = (s.emby_latest_count.get() + EMBY_LATEST_STEP).min(100);
+            match api::fetch_emby_latest(&token, Some(&server), next_count).await {
+                Ok(data) => {
+                    let prev_len = s.emby_items.get().len();
+                    let new_len = data.items.len();
+                    s.emby_items.set(data.items);
+                    s.emby_total_count.set(new_len as i64);
+                    s.emby_latest_count.set(next_count);
+                    s.emby_has_more.set(data.has_more && new_len > prev_len && next_count < 100);
+                    s.emby_error.set(String::new());
+                }
+                Err(err) => {
+                    let message = handle_unauthorized(s, err);
+                    s.emby_error.set(message);
+                }
+            }
+        } else {
+            let start = s
+                .emby_next_start
+                .get()
+                .unwrap_or_else(|| s.emby_items.get().len() as i64);
+            match api::fetch_emby_items(&token, &server, &library, start, EMBY_ITEMS_PAGE_SIZE)
+                .await
+            {
+                Ok(data) => {
+                    let mut existing = s.emby_items.get();
+                    let mut added = 0_usize;
+                    for item in data.items {
+                        let dup = existing
+                            .iter()
+                            .any(|cur| cur.item_id == item.item_id && cur.server == item.server);
+                        if !dup {
+                            existing.push(item);
+                            added += 1;
+                        }
+                    }
+                    let loaded = existing.len() as i64;
+                    s.emby_items.set(existing);
+                    s.emby_total_count.set(data.total_count.max(loaded));
+                    s.emby_next_start.set(data.next_start_index);
+                    s.emby_has_more.set(data.has_more && added > 0);
+                    s.emby_error.set(String::new());
+                }
+                Err(err) => {
+                    let message = handle_unauthorized(s, err);
+                    s.emby_error.set(message);
+                }
+            }
+        }
+        s.emby_loading_more.set(false);
     });
 }
 
@@ -442,6 +1063,8 @@ fn run_emby_search(s: State, keyword: String) {
         match api::search_emby(&token, &keyword, server_opt).await {
             Ok(data) => {
                 s.emby_items.set(data.items);
+                s.emby_has_more.set(false);
+                s.emby_next_start.set(None);
                 s.emby_search_mode.set(true);
                 s.emby_search_keyword.set(keyword);
                 s.emby_error.set(String::new());
@@ -450,6 +1073,7 @@ fn run_emby_search(s: State, keyword: String) {
                 let message = handle_unauthorized(s, err);
                 s.emby_error.set(message);
                 s.emby_items.set(Vec::new());
+                s.emby_has_more.set(false);
             }
         }
         s.emby_loading.set(false);
@@ -458,6 +1082,7 @@ fn run_emby_search(s: State, keyword: String) {
 
 fn clear_emby_search(s: State) {
     s.emby_query.set(String::new());
+    s.emby_search_open.set(false);
     let server = s.selected_server.get();
     let library = s.selected_library.get();
     let token = s.token.get();
@@ -469,27 +1094,10 @@ fn clear_emby_search(s: State) {
     if s.emby_loading.get() {
         return;
     }
-    s.emby_loading.set(true);
     let _ = spawn(async move {
-        let result = if library == "latest" {
-            api::fetch_emby_latest(&token, Some(&server)).await.map(|data| data.items)
-        } else {
-            api::fetch_emby_items(&token, &server, &library).await.map(|data| data.items)
-        };
-        match result {
-            Ok(items) => {
-                s.emby_items.set(items);
-                s.emby_error.set(String::new());
-            }
-            Err(err) => {
-                let message = handle_unauthorized(s, err);
-                s.emby_error.set(message);
-                s.emby_items.set(Vec::new());
-            }
-        }
+        load_emby_content_inner(s, &token, &server, &library).await;
         s.emby_search_keyword.set(String::new());
         s.emby_search_mode.set(false);
-        s.emby_loading.set(false);
     });
 }
 
@@ -531,6 +1139,7 @@ fn apply_emby_library(s: State, server: String, library: String) {
     s.selected_library.set(library.clone());
     s.emby_query.set(String::new());
     s.emby_search_keyword.set(String::new());
+    s.emby_search_open.set(false);
     s.emby_search_mode.set(false);
     load_emby_content(s, server, library);
 }
@@ -627,6 +1236,129 @@ fn subscribe_candidate(
     });
 }
 
+// ---------- Unified Liquid Glass Design System ----------
+
+fn glass_canvas<T: Styled>(el: T) -> T {
+    el.bg_linear_to_b()
+        .gradient_from(rgb(BG_TOP))
+        .gradient_via(rgb(BG_MID))
+        .gradient_to(rgb(BG_BOT))
+}
+
+fn glass_surface<T: Styled>(el: T) -> T {
+    el.border_1()
+        .border_color(rgba(0xffffffe8))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xffffffe6))
+        .gradient_to(rgba(0xffffffbd))
+        .backdrop_blur(px(18.0))
+        .backdrop_saturate(1.7)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+/// Lighter translucent card without backdrop_blur for repeating list rows so scrolling stays 60fps.
+fn glass_list_card<T: Styled>(el: T) -> T {
+    el.border_1()
+        .border_color(rgba(0xffffffeb))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xffffffeb))
+        .gradient_to(rgba(0xffffffcc))
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+fn glass_input_surface<T: Styled>(el: T) -> T {
+    el.rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0x0f172a1c))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xffffffec))
+        .gradient_to(rgba(0xffffffc7))
+        .backdrop_blur(px(16.0))
+        .backdrop_saturate(1.6)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+fn glass_primary_pill<T: Styled>(el: T) -> T {
+    el.rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0x6ee7b799))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0x10b981eb))
+        .gradient_via(rgba(0x059669f2))
+        .gradient_to(rgba(0x047857f7))
+        .backdrop_blur(px(18.0))
+        .backdrop_saturate(1.8)
+        .shadow_md()
+        .inset_shadow_xs()
+}
+
+fn glass_secondary_pill<T: Styled>(el: T) -> T {
+    el.rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0x0f172a18))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xffffffeb))
+        .gradient_to(rgba(0xffffffbd))
+        .backdrop_blur(px(16.0))
+        .backdrop_saturate(1.7)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+fn glass_accent_pill<T: Styled>(el: T) -> T {
+    el.rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0x10b98159))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xd1fae5d9))
+        .gradient_to(rgba(0xa7f3d0a8))
+        .backdrop_blur(px(16.0))
+        .backdrop_saturate(1.7)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+fn glass_danger_pill<T: Styled>(el: T) -> T {
+    el.rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0xf871716b))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xfee2e2de))
+        .gradient_to(rgba(0xfecacaa8))
+        .backdrop_blur(px(16.0))
+        .backdrop_saturate(1.6)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+fn glass_dark_pill<T: Styled>(el: T) -> T {
+    el.rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0xffffff3d))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xffffff2e))
+        .gradient_to(rgba(0xffffff14))
+        .backdrop_blur(px(18.0))
+        .backdrop_saturate(1.8)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
+fn glass_dark_card<T: Styled>(el: T) -> T {
+    el.border_1()
+        .border_color(rgba(0xffffff26))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0xffffff1c))
+        .gradient_to(rgba(0xffffff0c))
+        .backdrop_blur(px(16.0))
+        .backdrop_saturate(1.6)
+        .shadow_sm()
+        .inset_shadow_xs()
+}
+
 fn choice_chip(
     label: String,
     selected: Signal<String>,
@@ -637,30 +1369,37 @@ fn choice_chip(
     let bg_value = value.clone();
     let text_value = value;
     view()
-        .px(px(12.0))
-        .py(px(7.0))
+        .flex_shrink_0()
+        .h(px(34.0))
+        .px(px(14.0))
+        .items_center()
+        .justify_center()
         .rounded(px(999.0))
         .border_1()
         .border_color(move || {
             if selected.get() == border_value {
-                rgb(ACCENT)
+                rgba(0x6ee7b799)
             } else {
-                rgb(BORDER)
+                rgba(0x0f172a18)
             }
         })
         .bg(move || {
             if selected.get() == bg_value {
-                rgb(ACCENT)
+                rgba(0x059669ec)
             } else {
-                rgb(CARD)
+                rgba(0xffffffd8)
             }
         })
-        .active(|style| style.opacity(0.7))
+        .backdrop_blur(px(14.0))
+        .backdrop_saturate(1.6)
+        .shadow_sm()
+        .inset_shadow_xs()
+        .active(|style| style.opacity(0.75))
         .on_press(on_press)
         .child(
             text(label)
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if selected.get() == text_value {
                         rgb(0xffffff)
@@ -679,13 +1418,17 @@ fn login_button(
     busy: Signal<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    view()
+    let base = view()
         .w_full()
         .h(px(46.0))
         .items_center()
-        .justify_center()
-        .rounded(px(12.0))
-        .bg(if primary { AdaptiveColor::rgb(0x057a55, 0x057a55) } else { AdaptiveColor::rgb(0xe2f6ec, 0x174a38) })
+        .justify_center();
+    let styled = if primary {
+        glass_primary_pill(base)
+    } else {
+        glass_accent_pill(base)
+    };
+    styled
         .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
         .active(|style| style.opacity(0.8))
         .on_press(move || {
@@ -697,33 +1440,88 @@ fn login_button(
             text(label)
                 .text_size(px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if primary { AdaptiveColor::rgb(0xffffff, 0xffffff) } else { AdaptiveColor::rgb(0x056044, 0xcdf9e6) }),
+                .text_color(if primary { rgb(0xffffff) } else { rgb(ACCENT_DARK) }),
         )
 }
 
 fn text_link(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
-    view()
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(8.0))
-        .active(|style| style.opacity(0.6))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_DARK)),
-        )
+    glass_secondary_pill(
+        view()
+            .h(px(32.0))
+            .px(px(14.0))
+            .items_center()
+            .justify_center(),
+    )
+    .active(|style| style.opacity(0.7))
+    .on_press(on_press)
+    .child(
+        text(label)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(ACCENT_DARK)),
+    )
+}
+
+fn icon_img(asset_uri: &'static str, size: f32) -> impl IntoElement {
+    image(asset_uri)
+        .w(px(size))
+        .h(px(size))
+        .object_fit(ResizeMode::Contain)
+}
+
+fn header_icon_button(asset_uri: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    glass_secondary_pill(
+        view()
+            .w(px(36.0))
+            .h(px(36.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center(),
+    )
+    .active(|style| style.opacity(0.7))
+    .on_press(on_press)
+    .child(icon_img(asset_uri, 18.0))
+}
+
+fn search_icon_button(on_press: impl Fn() + 'static) -> impl IntoElement {
+    header_icon_button("asset:/icons/search.png", on_press)
+}
+
+fn refresh_icon_button(on_press: impl Fn() + 'static) -> impl IntoElement {
+    header_icon_button("asset:/icons/refresh.png", on_press)
+}
+
+fn chevron_pill(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    glass_secondary_pill(
+        view()
+            .h(px(30.0))
+            .pl(px(12.0))
+            .pr(px(9.0))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0)),
+    )
+    .active(|style| style.opacity(0.7))
+    .on_press(on_press)
+    .child(
+        text(label)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(TEXT)),
+    )
+    .child(icon_img("asset:/icons/chevron-right.png", 13.0))
 }
 
 fn page_header(
+    s: State,
     title: &'static str,
     subtitle: impl IntoReactive<SharedString> + 'static,
     on_refresh: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
         .flex_row()
-        .items_end()
+        .items_center()
         .justify_between()
         .gap(px(12.0))
         .px(px(18.0))
@@ -746,7 +1544,14 @@ fn page_header(
                         .text_color(rgb(MUTED)),
                 ),
         )
-        .child(text_link("刷新", on_refresh))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(refresh_icon_button(on_refresh))
+                .child(search_icon_button(move || open_search(s))),
+        )
 }
 
 fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl IntoElement {
@@ -761,12 +1566,17 @@ fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl 
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
-                .rounded(px(12.0))
+                .rounded(px(18.0))
                 .border_1()
-                .border_color(rgb(0xfecaca))
-                .bg(rgb(0xfef2f2))
-                .px(px(12.0))
-                .py(px(9.0))
+                .border_color(rgba(0xf8717166))
+                .bg_linear_to_b()
+                .gradient_from(rgba(0xfef2f2e8))
+                .gradient_to(rgba(0xfee2e2c8))
+                .backdrop_blur(px(16.0))
+                .backdrop_saturate(1.6)
+                .shadow_sm()
+                .px(px(14.0))
+                .py(px(10.0))
                 .child(
                     text(move || message.get())
                         .flex_1()
@@ -774,18 +1584,21 @@ fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl 
                         .text_color(rgb(0xb91c1c)),
                 )
                 .child(
-                    view()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .active(|style| style.opacity(0.6))
-                        .on_press(move || retry())
-                        .child(
-                            text("重试")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xb91c1c)),
-                        ),
+                    glass_danger_pill(
+                        view()
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .items_center()
+                            .justify_center(),
+                    )
+                    .active(|style| style.opacity(0.7))
+                    .on_press(move || retry())
+                    .child(
+                        text("重试")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(DANGER)),
+                    ),
                 )
         },
     )
@@ -820,20 +1633,52 @@ fn empty_state(icon: &'static str, title: &'static str, hint: &'static str) -> i
         )
 }
 
-fn two_col_rows<T>(items: Vec<T>) -> Vec<(T, Option<T>)> {
-    let mut rows = Vec::with_capacity(items.len().div_ceil(2));
+fn three_col_rows<T>(items: Vec<T>) -> Vec<(T, Option<T>, Option<T>)> {
+    let mut rows = Vec::with_capacity(items.len().div_ceil(3));
     let mut iter = items.into_iter();
     while let Some(first) = iter.next() {
-        rows.push((first, iter.next()));
+        let second = iter.next();
+        let third = iter.next();
+        rows.push((first, second, third));
     }
     rows
+}
+
+fn three_col_key<T>(row: &(T, Option<T>, Option<T>), key_fn: impl Fn(&T) -> String) -> String {
+    let mut out = key_fn(&row.0);
+    if let Some(second) = row.1.as_ref() {
+        out.push_str("##");
+        out.push_str(&key_fn(second));
+    }
+    if let Some(third) = row.2.as_ref() {
+        out.push_str("##");
+        out.push_str(&key_fn(third));
+    }
+    out
+}
+
+fn poster_score_badge(score: String) -> impl IntoElement {
+    view()
+        .absolute()
+        .right(px(5.0))
+        .bottom(px(5.0))
+        .px(px(5.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(rgba(0x000000ba))
+        .child(
+            text(score)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffffff)),
+        )
 }
 
 fn grid_poster(src: Option<&str>, fallback_title: &str) -> impl IntoElement {
     let mut poster = view()
         .w_full()
         .aspect_ratio(2.0 / 3.0)
-        .rounded(px(12.0))
+        .rounded(px(10.0))
         .overflow_hidden()
         .bg(rgb(0xe5e7eb))
         .items_center()
@@ -859,7 +1704,7 @@ fn grid_poster(src: Option<&str>, fallback_title: &str) -> impl IntoElement {
     poster
 }
 
-fn poster_box(src: Option<&str>, width: f32, height: f32) -> impl IntoElement {
+fn poster_box(src: Option<&str>, width: f32, height: f32) -> impl IntoElement + use<> {
     let mut frame = view()
         .w(px(width))
         .h(px(height))
@@ -889,6 +1734,67 @@ fn vote_text(vote: Option<f64>) -> String {
     }
 }
 
+fn vote_short(vote: Option<f64>) -> String {
+    match vote {
+        Some(value) if value > 0.0 => format!("{:.1}", value),
+        _ => String::new(),
+    }
+}
+
+fn load_more_footer(
+    has_more: Signal<bool>,
+    busy: Signal<bool>,
+    count: impl Fn() -> usize + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let on_press: Rc<dyn Fn()> = Rc::new(on_press);
+    view()
+        .pt(px(6.0))
+        .pb(px(8.0))
+        .child(when(
+            move || has_more.get(),
+            move || {
+                let on_press = on_press.clone();
+                glass_accent_pill(
+                    view()
+                        .h(px(44.0))
+                        .w_full()
+                        .items_center()
+                        .justify_center(),
+                )
+                .opacity(move || if busy.get() { 0.6_f32 } else { 1.0_f32 })
+                .active(|style| style.opacity(0.78))
+                .on_press(move || {
+                    if !busy.get() {
+                        on_press();
+                    }
+                })
+                .child(
+                    text(move || {
+                        if busy.get() {
+                            String::from("正在加载更多…")
+                        } else {
+                            String::from("加载更多")
+                        }
+                    })
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ACCENT_DARK)),
+                )
+            },
+        ))
+        .child(when(
+            move || !has_more.get() && count() > 0,
+            move || {
+                view().items_center().py(px(6.0)).child(
+                    text(move || format!("已展示全部 {} 项", count()))
+                        .text_size(px(11.0))
+                        .text_color(rgb(SUBTLE)),
+                )
+            },
+        ))
+}
+
 // ---------- App ----------
 
 #[native_module("emby-portal-mp/native")]
@@ -900,9 +1806,7 @@ fn native(registry: &mut Registry) {
 #[component]
 pub fn App() -> impl IntoElement {
     let state = State::new();
-    view()
-        .flex_1()
-        .bg(rgb(BG))
+    glass_canvas(view().flex_1())
         .child(when(
             move || state.booting.get(),
             move || boot_screen(),
@@ -925,12 +1829,17 @@ fn boot_screen() -> impl IntoElement {
         .gap(px(12.0))
         .child(
             view()
-                .h(px(56.0))
-                .w(px(56.0))
+                .h(px(58.0))
+                .w(px(58.0))
                 .items_center()
                 .justify_center()
-                .rounded(px(16.0))
-                .bg(rgb(ACCENT))
+                .rounded(px(18.0))
+                .border_1()
+                .border_color(rgba(0x6ee7b799))
+                .bg_linear_to_b()
+                .gradient_from(rgba(0x10b981f0))
+                .gradient_to(rgba(0x047857fa))
+                .shadow_md()
                 .child(
                     text("E")
                         .text_size(px(26.0))
@@ -958,8 +1867,13 @@ fn login_screen(s: State) -> impl IntoElement {
                             .w(px(64.0))
                             .items_center()
                             .justify_center()
-                            .rounded(px(18.0))
-                            .bg(rgb(ACCENT))
+                            .rounded(px(20.0))
+                            .border_1()
+                            .border_color(rgba(0x6ee7b799))
+                            .bg_linear_to_b()
+                            .gradient_from(rgba(0x10b981f0))
+                            .gradient_to(rgba(0x047857fa))
+                            .shadow_md()
                             .child(
                                 text("E")
                                     .text_size(px(30.0))
@@ -980,14 +1894,13 @@ fn login_screen(s: State) -> impl IntoElement {
                     ),
             )
             .child(
-                view()
-                    .gap(px(12.0))
-                    .rounded(px(20.0))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .px(px(18.0))
-                    .py(px(20.0))
+                glass_surface(
+                    view()
+                        .gap(px(12.0))
+                        .rounded(px(24.0))
+                        .px(px(18.0))
+                        .py(px(22.0)),
+                )
                     .child(
                         login_button("微信一键登录", true, s.login_busy, move || {
                             do_login(s, LoginMode::Wechat)
@@ -1023,7 +1936,7 @@ fn login_screen(s: State) -> impl IntoElement {
                             view()
                                 .gap(px(12.0))
                                 .pt(px(4.0))
-                                .child(view().h(px(1.0)).w_full().bg(rgb(BORDER)))
+                                .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a12)))
                                 .child(
                                     view()
                                         .flex_row()
@@ -1046,31 +1959,29 @@ fn login_screen(s: State) -> impl IntoElement {
                                         .text_color(rgb(MUTED)),
                                 )
                                 .child(
-                                    input()
-                                        .value(s.login_code)
-                                        .on_change(move |text: &str| {
-                                            let digits: String = text
-                                                .chars()
-                                                .filter(|ch| ch.is_ascii_digit())
-                                                .take(6)
-                                                .collect();
-                                            s.login_code.set(digits);
-                                        })
-                                        .placeholder("输入 6 位绑定码")
-                                        .max_length(6u32)
-                                        .placeholder_color(rgb(SUBTLE))
-                                        .caret_color(rgb(ACCENT_DARK))
-                                        .text_color(rgb(TEXT))
-                                        .text_size(px(20.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .w_full()
-                                        .h(px(50.0))
-                                        .rounded(px(12.0))
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .bg(rgb(0xf9fafb))
-                                        .px(px(14.0))
-                                        .text_center(),
+                                    glass_input_surface(
+                                        input()
+                                            .value(s.login_code)
+                                            .on_change(move |text: &str| {
+                                                let digits: String = text
+                                                    .chars()
+                                                    .filter(|ch| ch.is_ascii_digit())
+                                                    .take(6)
+                                                    .collect();
+                                                s.login_code.set(digits);
+                                            })
+                                            .placeholder("输入 6 位绑定码")
+                                            .max_length(6u32)
+                                            .placeholder_color(rgb(SUBTLE))
+                                            .caret_color(rgb(ACCENT_DARK))
+                                            .text_color(rgb(TEXT))
+                                            .text_size(px(20.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .w_full()
+                                            .h(px(50.0))
+                                            .px(px(18.0))
+                                            .text_center(),
+                                    ),
                                 )
                                 .child(login_button(
                                     "绑定微信并登录",
@@ -1099,113 +2010,247 @@ fn login_screen(s: State) -> impl IntoElement {
     )
 }
 
+fn keep_alive_tab<E: IntoElement + 'static>(
+    s: State,
+    tab: Tab,
+    initial: bool,
+    build: impl Fn() -> E + 'static,
+) -> impl IntoElement {
+    let mounted = Rc::new(Cell::new(initial));
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .style_when(move || s.tab.get() != tab, |st| st.invisible())
+        .child(when(
+            move || {
+                if mounted.get() {
+                    return true;
+                }
+                if s.tab.get() == tab {
+                    mounted.set(true);
+                    return true;
+                }
+                false
+            },
+            build,
+        ))
+}
+
 fn main_screen(s: State) -> impl IntoElement {
     // 请求属于登录后的页面，不随登录表单卸载而取消。
-    load_trending(s, s.home_category.get(), false);
+    load_home_all(s, false);
     load_subscriptions(s);
     view()
+        .relative()
         .flex_1()
+        .overflow_hidden()
+        .child(keep_alive_tab(s, Tab::Home, true, move || home_screen(s)))
+        .child(keep_alive_tab(s, Tab::Subscriptions, false, move || {
+            subscriptions_screen(s)
+        }))
+        .child(keep_alive_tab(s, Tab::Emby, false, move || emby_screen(s)))
+        .child(keep_alive_tab(s, Tab::Profile, false, move || {
+            profile_screen(s)
+        }))
+        .child(
+            // 在分类列表页进入详情页时保持列表挂载，返回时完整保留滚动位置。
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .style_when(
+                    move || s.tab.get() != Tab::CategoryMore,
+                    |st| st.invisible(),
+                )
+                .child(when(
+                    move || {
+                        s.tab.get() == Tab::CategoryMore
+                            || s.nav_stack.get().contains(&Tab::CategoryMore)
+                    },
+                    move || category_more_screen(s),
+                )),
+        )
+        .child(
+            // 在搜索页进入详情页时保持搜索结果与滚动位置。
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .style_when(move || s.tab.get() != Tab::Search, |st| st.invisible())
+                .child(when(
+                    move || {
+                        s.tab.get() == Tab::Search
+                            || s.nav_stack.get().contains(&Tab::Search)
+                    },
+                    move || search_screen(s),
+                )),
+        )
         .child(
             view()
-                .flex_1()
-                .child(when(move || s.tab.get() == Tab::Home, move || home_screen(s)))
-                .child(when(move || s.tab.get() == Tab::Subscriptions, move || subscriptions_screen(s)))
-                .child(when(move || s.tab.get() == Tab::Emby, move || emby_screen(s)))
-                .child(when(move || s.tab.get() == Tab::Search, move || search_screen(s)))
-                .child(when(move || s.tab.get() == Tab::Profile, move || profile_screen(s))),
+                .absolute()
+                .inset(px(0.0))
+                .style_when(move || s.tab.get() != Tab::Detail, |st| st.invisible())
+                .child(when(
+                    move || s.tab.get() == Tab::Detail,
+                    move || detail_screen(s),
+                )),
         )
         .child(bottom_nav(s))
 }
 
 fn bottom_nav(s: State) -> impl IntoElement {
+    let is_dark = move || s.tab.get() == Tab::Detail;
     view()
+        .absolute()
+        .left(px(14.0))
+        .right(px(14.0))
+        .bottom(px(16.0))
         .flex_row()
-        .gap(px(2.0))
-        .border_t_1()
-        .border_t_color(rgb(BORDER))
-        .bg(rgb(CARD))
+        .gap(px(4.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || {
+            if is_dark() {
+                rgba(0xffffff2e)
+            } else {
+                rgba(0xffffffeb)
+            }
+        })
+        .bg(move || {
+            if is_dark() {
+                rgba(0x161c28cc)
+            } else {
+                rgba(0xffffffc8)
+            }
+        })
+        .backdrop_blur(px(24.0))
+        .backdrop_saturate(1.9)
+        .shadow_lg()
+        .inset_shadow_xs()
         .px(px(6.0))
-        .pt(px(8.0))
-        .pb(px(20.0))
+        .py(px(6.0))
         .child(nav_item(
+            s,
             "首页",
-            move || s.tab.get() == Tab::Home,
+            "asset:/icons/home-active.png",
+            "asset:/icons/home-line.png",
+            move || active_main_tab(s) == Tab::Home,
             move || {
-                s.tab.set(Tab::Home);
+                switch_main_tab(s, Tab::Home);
                 if !s.home_loaded.get() {
-                    load_trending(s, s.home_category.get(), false);
+                    load_home_all(s, false);
                 }
             },
         ))
         .child(nav_item(
+            s,
             "订阅",
-            move || s.tab.get() == Tab::Subscriptions,
-            move || s.tab.set(Tab::Subscriptions),
+            "asset:/icons/bookmark-active.png",
+            "asset:/icons/bookmark-line.png",
+            move || active_main_tab(s) == Tab::Subscriptions,
+            move || switch_main_tab(s, Tab::Subscriptions),
         ))
         .child(nav_item(
+            s,
             "媒体库",
-            move || s.tab.get() == Tab::Emby,
+            "asset:/icons/film-active.png",
+            "asset:/icons/film-line.png",
+            move || active_main_tab(s) == Tab::Emby,
             move || {
-                s.tab.set(Tab::Emby);
+                switch_main_tab(s, Tab::Emby);
                 if !s.emby_loaded.get() {
                     load_emby_initial(s);
                 }
             },
         ))
         .child(nav_item(
-            "搜索",
-            move || s.tab.get() == Tab::Search,
-            move || s.tab.set(Tab::Search),
-        ))
-        .child(nav_item(
+            s,
             "我的",
-            move || s.tab.get() == Tab::Profile,
-            move || s.tab.set(Tab::Profile),
+            "asset:/icons/user-active.png",
+            "asset:/icons/user-line.png",
+            move || active_main_tab(s) == Tab::Profile,
+            move || switch_main_tab(s, Tab::Profile),
         ))
 }
 
 fn nav_item(
+    s: State,
     label: &'static str,
+    active_icon: &'static str,
+    inactive_icon: &'static str,
     active: impl Fn() -> bool + Clone + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let active_bg = active.clone();
-    let active_dot = active.clone();
+    let active_border = active.clone();
+    let active_on = active.clone();
+    let active_off = active.clone();
     view()
         .flex_1()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .py(px(6.0))
-        .rounded(px(12.0))
-        .bg(move || {
-            if active_bg() {
-                rgb(ACCENT_SOFT)
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || {
+            if active_border() {
+                if s.tab.get() == Tab::Detail {
+                    rgba(0x34d39955)
+                } else {
+                    rgba(0x10b98144)
+                }
             } else {
-                rgb(CARD)
+                rgba(0x00000000)
             }
         })
-        .active(|style| style.opacity(0.6))
+        .bg(move || {
+            if active_bg() {
+                if s.tab.get() == Tab::Detail {
+                    rgba(0x10b98133)
+                } else {
+                    rgba(0x10b98122)
+                }
+            } else {
+                rgba(0x00000000)
+            }
+        })
+        .active(|style| style.opacity(0.75))
         .on_press(on_press)
         .child(
             view()
-                .h(px(3.0))
-                .w(px(18.0))
-                .rounded(px(2.0))
-                .bg(move || {
-                    if active_dot() {
-                        rgb(ACCENT)
-                    } else {
-                        rgb(CARD)
-                    }
-                }),
+                .relative()
+                .w(px(21.0))
+                .h(px(21.0))
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(0.0))
+                        .items_center()
+                        .justify_center()
+                        .style_when(move || !active_on(), |st| st.invisible())
+                        .child(icon_img(active_icon, 20.0)),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(0.0))
+                        .items_center()
+                        .justify_center()
+                        .style_when(move || active_off(), |st| st.invisible())
+                        .child(icon_img(inactive_icon, 20.0)),
+                ),
         )
         .child(
             text(label)
-                .text_size(px(12.0))
+                .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if active() {
-                        rgb(ACCENT_DARK)
+                        if s.tab.get() == Tab::Detail {
+                            rgb(0x6ee7b7)
+                        } else {
+                            rgb(ACCENT_DARK)
+                        }
+                    } else if s.tab.get() == Tab::Detail {
+                        rgba(0xffffffa6)
                     } else {
                         rgb(MUTED)
                     }
@@ -1213,21 +2258,21 @@ fn nav_item(
         )
 }
 
-// ---------- Home screen (Trending movies & TV) ----------
+// ---------- Home screen (TV Calendar + Horizontal Category Rails) ----------
 
 fn trending_category_label(category: &str) -> &'static str {
     match category {
         "movie" => "热门电影",
         "tv" => "热门剧集",
         "showing" => "正在热映",
-        _ => "全部热门",
+        _ => "流行趋势",
     }
 }
 
-fn is_candidate_subscribed(s: State, candidate: &Candidate) -> bool {
+fn is_media_subscribed(s: State, media_id: &str, title: &str) -> bool {
     let subs = s.subs.get();
-    let cand_id = candidate.media_id.trim();
-    let cand_title = candidate.title.trim();
+    let cand_id = media_id.trim();
+    let cand_title = title.trim();
     subs.iter().any(|sub| {
         if !cand_id.is_empty() {
             if let Some(sub_id) = sub.media_id.as_deref() {
@@ -1240,6 +2285,10 @@ fn is_candidate_subscribed(s: State, candidate: &Candidate) -> bool {
     })
 }
 
+fn is_candidate_subscribed(s: State, candidate: &Candidate) -> bool {
+    is_media_subscribed(s, &candidate.media_id, &candidate.title)
+}
+
 fn candidate_key(item: &Candidate) -> String {
     format!(
         "{}|{}|{}|{}|{:?}",
@@ -1247,126 +2296,431 @@ fn candidate_key(item: &Candidate) -> String {
     )
 }
 
+fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
+    let score = vote_short(candidate.vote);
+    let subtitle = if !candidate.year.trim().is_empty() {
+        candidate.year.clone()
+    } else if !candidate.release_date.trim().is_empty() {
+        candidate.release_date.chars().take(10).collect()
+    } else {
+        localize_media_type(&candidate.media_type)
+    };
+    let cand_for_press = candidate.clone();
+    let cand_for_sub = candidate.clone();
+
+    let mut poster = view()
+        .relative()
+        .w(px(108.0))
+        .h(px(162.0))
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(rgb(0xe5e7eb))
+        .items_center()
+        .justify_center();
+    if let Some(url) = image_url(candidate.poster.as_deref()) {
+        poster = poster.child(
+            image(url)
+                .w(px(108.0))
+                .h(px(162.0))
+                .object_fit(ResizeMode::Cover),
+        );
+    } else {
+        poster = poster.child(
+            text(candidate.title.clone())
+                .number_of_lines(3u32)
+                .px(px(8.0))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_center()
+                .text_color(rgb(MUTED)),
+        );
+    }
+    poster = poster.child(when(
+        move || is_candidate_subscribed(s, &cand_for_sub),
+        move || {
+            view()
+                .absolute()
+                .top(px(5.0))
+                .left(px(5.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgb(ACCENT))
+                .child(
+                    text("已订")
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff)),
+                )
+        },
+    ));
+    if !score.is_empty() {
+        poster = poster.child(poster_score_badge(score));
+    }
+
+    view()
+        .w(px(108.0))
+        .flex_shrink_0()
+        .gap(px(5.0))
+        .active(|style| style.opacity(0.82))
+        .on_press(move || open_candidate_detail(s, cand_for_press.clone()))
+        .child(poster)
+        .child(
+            view()
+                .gap(px(2.0))
+                .child(
+                    text(candidate.title.clone())
+                        .number_of_lines(1u32)
+                        .text_size(px(13.0))
+                        .line_height(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT)),
+                )
+                .child(
+                    text(subtitle)
+                        .number_of_lines(1u32)
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(rgb(MUTED)),
+                ),
+        )
+}
+
+fn home_calendar_section(s: State) -> impl IntoElement {
+    when(
+        move || !s.calendar_days.get().is_empty(),
+        move || {
+            view()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(18.0))
+                        .child(
+                            text("追剧日历")
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(
+                            text(move || {
+                                let wd = s.calendar_weekday.get();
+                                if let Some(day) = s
+                                    .calendar_days
+                                    .get()
+                                    .into_iter()
+                                    .find(|d| d.weekday == wd)
+                                {
+                                    let count = day.items.len();
+                                    if day.is_today {
+                                        format!("今日更新 · {count} 部")
+                                    } else {
+                                        format!("{} · {count} 部", day.label)
+                                    }
+                                } else {
+                                    String::from("本周剧集排期")
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .px(px(18.0))
+                        .child(each(
+                            move || s.calendar_days.get(),
+                            |day| format!("cal-day-{}", day.weekday),
+                            move |day, _| {
+                                let d = day.get();
+                                let wd = d.weekday;
+                                let short = if d.short_label.is_empty() {
+                                    d.label.clone()
+                                } else {
+                                    d.short_label.clone()
+                                };
+                                let day_num = if d.day_num > 0 {
+                                    d.day_num.to_string()
+                                } else {
+                                    String::from("-")
+                                };
+                                let is_today = d.is_today;
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .py(px(8.0))
+                                    .gap(px(2.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(16.0))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if s.calendar_weekday.get() == wd {
+                                            rgba(0x6ee7b799)
+                                        } else if is_today {
+                                            rgba(0x10b98166)
+                                        } else {
+                                            rgba(0x0f172a16)
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if s.calendar_weekday.get() == wd {
+                                            rgba(0x059669ec)
+                                        } else if is_today {
+                                            rgba(0xd1fae5c8)
+                                        } else {
+                                            rgba(0xffffffd4)
+                                        }
+                                    })
+                                    .backdrop_blur(px(14.0))
+                                    .backdrop_saturate(1.6)
+                                    .shadow_sm()
+                                    .inset_shadow_xs()
+                                    .active(|style| style.opacity(0.75))
+                                    .on_press(move || s.calendar_weekday.set(wd))
+                                    .child(
+                                        text(short)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if s.calendar_weekday.get() == wd {
+                                                    rgb(0xffffff)
+                                                } else if is_today {
+                                                    rgb(ACCENT_DARK)
+                                                } else {
+                                                    rgb(MUTED)
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        text(day_num)
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || {
+                                                if s.calendar_weekday.get() == wd {
+                                                    rgb(0xffffff)
+                                                } else if is_today {
+                                                    rgb(ACCENT_DARK)
+                                                } else {
+                                                    rgb(TEXT)
+                                                }
+                                            }),
+                                    )
+                            },
+                        )),
+                )
+                .child(when(
+                    move || {
+                        let wd = s.calendar_weekday.get();
+                        s.calendar_days
+                            .get()
+                            .into_iter()
+                            .find(|d| d.weekday == wd)
+                            .map(|d| d.items.is_empty())
+                            .unwrap_or(true)
+                    },
+                    move || {
+                        glass_surface(
+                            view()
+                                .mx(px(18.0))
+                                .py(px(18.0))
+                                .items_center()
+                                .rounded(px(18.0)),
+                        )
+                        .child(
+                            text("当日暂无排期剧集，可切换其他日期查看")
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED)),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || {
+                        let wd = s.calendar_weekday.get();
+                        s.calendar_days
+                            .get()
+                            .into_iter()
+                            .find(|d| d.weekday == wd)
+                            .map(|d| !d.items.is_empty())
+                            .unwrap_or(false)
+                    },
+                    move || {
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .w_full()
+                            .h(px(210.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(10.0))
+                                    .px(px(18.0))
+                                    .child(each(
+                                        move || {
+                                            let wd = s.calendar_weekday.get();
+                                            s.calendar_days
+                                                .get()
+                                                .into_iter()
+                                                .find(|d| d.weekday == wd)
+                                                .map(|d| d.items)
+                                                .unwrap_or_default()
+                                        },
+                                        |item| format!("cal|{}", candidate_key(item)),
+                                        move |item, _| rail_poster_card(s, item.get()),
+                                    )),
+                            )
+                    },
+                ))
+        },
+    )
+}
+
+fn home_category_rail(
+    s: State,
+    category: &'static str,
+    title: &'static str,
+    items: Signal<Vec<Candidate>>,
+) -> impl IntoElement {
+    when(
+        move || !items.get().is_empty(),
+        move || {
+            view()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(18.0))
+                        .child(
+                            text(title)
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(chevron_pill("全部", move || {
+                            open_category_more(s, category)
+                        })),
+                )
+                .child(
+                    scroll()
+                        .horizontal()
+                        .scrollbar(false)
+                        .w_full()
+                        .h(px(210.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .px(px(18.0))
+                                .child(each(
+                                    move || items.get(),
+                                    move |item| format!("{category}|{}", candidate_key(item)),
+                                    move |item, _| rail_poster_card(s, item.get()),
+                                )),
+                        ),
+                )
+        },
+    )
+}
+
 fn home_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
         .child(page_header(
+            s,
             "热门影视",
             move || {
-                let label = trending_category_label(&s.home_category.get());
-                let count = s.home_items.get().len();
-                if count > 0 {
-                    format!("{label} · 共 {count} 部")
+                if s.home_loading.get() && !s.home_loaded.get() {
+                    String::from("正在同步追剧日历与榜单…")
                 } else {
-                    format!("{label} · 发现电影与剧集")
+                    String::from("追剧日历 · 发现热门电影与剧集")
                 }
             },
-            move || load_trending(s, s.home_category.get(), true),
+            move || load_home_all(s, true),
         ))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(7.0))
-                .px(px(18.0))
-                .pb(px(10.0))
-                .child(choice_chip(
-                    String::from("全部热门"),
-                    s.home_category,
-                    String::from("all"),
-                    move || load_trending(s, String::from("all"), false),
-                ))
-                .child(choice_chip(
-                    String::from("热门电影"),
-                    s.home_category,
-                    String::from("movie"),
-                    move || load_trending(s, String::from("movie"), false),
-                ))
-                .child(choice_chip(
-                    String::from("热门剧集"),
-                    s.home_category,
-                    String::from("tv"),
-                    move || load_trending(s, String::from("tv"), false),
-                ))
-                .child(choice_chip(
-                    String::from("正在热映"),
-                    s.home_category,
-                    String::from("showing"),
-                    move || load_trending(s, String::from("showing"), false),
-                )),
-        )
-        .child(error_banner(s.home_error, move || {
-            load_trending(s, s.home_category.get(), true)
-        }))
+        .child(error_banner(s.home_error, move || load_home_all(s, true)))
         .child(when(
-            move || s.home_loading.get() && s.home_items.get().is_empty(),
+            move || {
+                s.home_loading.get()
+                    && s.home_all.get().is_empty()
+                    && s.calendar_days.get().is_empty()
+            },
             move || loading_hint("正在获取热门影视…"),
         ))
         .child(
             scroll().flex_1().child(
                 view()
-                    .px(px(18.0))
-                    .pb(px(24.0))
-                    .gap(px(12.0))
+                    .pt(px(4.0))
+                    .pb(px(102.0))
+                    .gap(px(18.0))
                     .child(when(
                         move || s.home_unsupported.get(),
                         move || {
-                            view()
-                                .gap(px(12.0))
-                                .rounded(px(16.0))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(CARD))
-                                .p(px(18.0))
-                                .child(
-                                    text("服务端插件待升级")
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT)),
-                                )
-                                .child(
-                                    text("更新 MoviePilot 里的「公众号订阅」插件到 v1.0.5 及以上版本后，首页将自动展示 TMDB / 豆瓣热门影视。")
-                                        .text_size(px(12.0))
-                                        .line_height(px(18.0))
-                                        .text_color(rgb(MUTED)),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(
+                            glass_surface(
+                                view()
+                                    .mx(px(18.0))
+                                    .gap(px(12.0))
+                                    .rounded(px(20.0))
+                                    .p(px(18.0)),
+                            )
+                            .child(
+                                text("服务端插件待升级")
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT)),
+                            )
+                            .child(
+                                text("更新 MoviePilot 里的「公众号订阅」插件到 v1.0.6 及以上版本后，首页将自动展示追剧日历与热门影视。")
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(rgb(MUTED)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        glass_primary_pill(
                                             view()
-                                                .px(px(14.0))
-                                                .py(px(8.0))
-                                                .rounded(px(10.0))
-                                                .bg(rgb(ACCENT))
-                                                .active(|style| style.opacity(0.8))
-                                                .on_press(move || s.tab.set(Tab::Search))
-                                                .child(
-                                                    text("去搜索订阅")
-                                                        .text_size(px(12.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0xffffff)),
-                                                ),
+                                                .h(px(36.0))
+                                                .px(px(16.0))
+                                                .items_center()
+                                                .justify_center(),
                                         )
+                                        .active(|style| style.opacity(0.8))
+                                        .on_press(move || open_search(s))
                                         .child(
-                                            view()
-                                                .px(px(14.0))
-                                                .py(px(8.0))
-                                                .rounded(px(10.0))
-                                                .border_1()
-                                                .border_color(rgb(BORDER))
-                                                .bg(rgb(CARD))
-                                                .active(|style| style.opacity(0.75))
-                                                .on_press(move || s.tab.set(Tab::Subscriptions))
-                                                .child(
-                                                    text("查看订阅")
-                                                        .text_size(px(12.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(TEXT)),
-                                                ),
+                                            text("去搜索订阅")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff)),
                                         ),
-                                )
+                                    )
+                                    .child(
+                                        glass_secondary_pill(
+                                            view()
+                                                .h(px(36.0))
+                                                .px(px(16.0))
+                                                .items_center()
+                                                .justify_center(),
+                                        )
+                                        .active(|style| style.opacity(0.75))
+                                        .on_press(move || {
+                                            switch_main_tab(s, Tab::Subscriptions)
+                                        })
+                                        .child(
+                                            text("查看订阅")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(TEXT)),
+                                        ),
+                                    ),
+                            )
                         },
                     ))
                     .child(when(
@@ -1374,25 +2728,93 @@ fn home_screen(s: State) -> impl IntoElement {
                             s.home_loaded.get()
                                 && !s.home_loading.get()
                                 && !s.home_unsupported.get()
-                                && s.home_items.get().is_empty()
+                                && s.home_all.get().is_empty()
+                                && s.home_movie.get().is_empty()
+                                && s.home_tv.get().is_empty()
+                                && s.home_showing.get().is_empty()
+                                && s.calendar_days.get().is_empty()
                                 && s.home_error.get().trim().is_empty()
                         },
                         move || {
                             empty_state(
                                 "🔥",
                                 "暂无热门影视数据",
-                                "可切换其他分类，或点击右上角刷新重试。",
+                                "可点击右上角刷新重试，或直接搜索片名订阅。",
                             )
                         },
                     ))
-                    .child(each(
-                        move || two_col_rows(s.home_items.get()),
-                        |(first, second)| match second {
-                            Some(sec) => format!("{}##{}", candidate_key(first), candidate_key(sec)),
-                            None => candidate_key(first),
+                    .child(home_calendar_section(s))
+                    .child(home_category_rail(s, "all", "流行趋势", s.home_all))
+                    .child(home_category_rail(s, "movie", "热门电影", s.home_movie))
+                    .child(home_category_rail(s, "tv", "热门剧集", s.home_tv))
+                    .child(home_category_rail(s, "showing", "正在热映", s.home_showing)),
+            ),
+        )
+}
+
+// ---------- Category "全部" Paginated Grid screen ----------
+
+fn category_more_screen(s: State) -> impl IntoElement {
+    glass_canvas(view().flex_1())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(18.0))
+                .pt(px(16.0))
+                .pb(px(10.0))
+                .child(header_icon_button("asset:/icons/chevron-left.png", move || {
+                    pop_subpage(s)
+                }))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(3.0))
+                        .child(
+                            text(move || trending_category_label(&s.more_category.get()))
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(
+                            text(move || format!("已加载 {} 部", s.more_items.get().len()))
+                                .number_of_lines(1u32)
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED)),
+                        ),
+                )
+                .child(refresh_icon_button(move || {
+                    load_category_more_page(s, s.more_category.get(), 1, false, true);
+                })),
+        )
+        .child(error_banner(s.more_error, move || {
+            load_category_more_page(s, s.more_category.get(), 1, false, true);
+        }))
+        .child(when(
+            move || s.more_loading.get() && s.more_items.get().is_empty(),
+            move || loading_hint("正在加载分类内容…"),
+        ))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .px(px(16.0))
+                    .pb(px(102.0))
+                    .gap(px(16.0))
+                    .child(when(
+                        move || {
+                            !s.more_loading.get()
+                                && s.more_items.get().is_empty()
+                                && s.more_error.get().trim().is_empty()
                         },
-                        move |pair, _| {
-                            let (first, second) = pair.get();
+                        move || empty_state("🎬", "暂无内容", "点击右上角刷新重试。"),
+                    ))
+                    .child(each(
+                        move || three_col_rows(s.more_items.get()),
+                        |row| three_col_key(row, candidate_key),
+                        move |row, _| {
+                            let (first, second, third) = row.get();
                             view()
                                 .flex_row()
                                 .gap(px(10.0))
@@ -1409,6 +2831,22 @@ fn home_screen(s: State) -> impl IntoElement {
                                         .child(trending_grid_card(s, item)),
                                     None => view().flex_1().min_w(px(0.0)),
                                 })
+                                .child(match third {
+                                    Some(item) => view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(trending_grid_card(s, item)),
+                                    None => view().flex_1().min_w(px(0.0)),
+                                })
+                        },
+                    ))
+                    .child(load_more_footer(
+                        s.more_has_more,
+                        s.more_loading,
+                        move || s.more_items.get().len(),
+                        move || {
+                            let next_page = s.more_page.get() + 1;
+                            load_category_more_page(s, s.more_category.get(), next_page, true, false);
                         },
                     )),
             ),
@@ -1416,13 +2854,6 @@ fn home_screen(s: State) -> impl IntoElement {
 }
 
 fn trending_grid_card(s: State, candidate: Candidate) -> impl IntoElement {
-    let busy = signal(false);
-    let feedback = signal(String::new());
-    let feedback_ok = signal(true);
-    let is_tv = candidate.media_type == "电视剧";
-    let can_direct_sub = !candidate.media_id.trim().is_empty()
-        && !candidate.media_source.trim().is_empty();
-
     let mut meta_parts: Vec<String> = Vec::new();
     if !candidate.year.trim().is_empty() {
         meta_parts.push(candidate.year.clone());
@@ -1432,141 +2863,2233 @@ fn trending_grid_card(s: State, candidate: Candidate) -> impl IntoElement {
         meta_parts.push(media_label);
     }
     let meta = meta_parts.join(" · ");
-    let vote = vote_text(candidate.vote);
+    let score = vote_short(candidate.vote);
 
-    let title_for_poster = candidate.title.clone();
-    let title_for_text = candidate.title.clone();
-    let cand_for_sub_check = candidate.clone();
-    let cand_for_sub_btn = candidate.clone();
-    let cand_for_label = candidate.clone();
+    let cand_for_press = candidate.clone();
+    let cand_for_sub = candidate.clone();
 
-    let mut meta_row = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(4.0))
-        .child(
-            text(meta)
-                .number_of_lines(1u32)
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED)),
-        );
-    if !vote.is_empty() {
-        meta_row = meta_row.child(
-            text(vote)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(AMBER)),
-        );
+    let mut poster_wrap = view()
+        .relative()
+        .child(grid_poster(candidate.poster.as_deref(), &candidate.title))
+        .child(when(
+            move || is_candidate_subscribed(s, &cand_for_sub),
+            move || {
+                view()
+                    .absolute()
+                    .top(px(5.0))
+                    .left(px(5.0))
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(ACCENT))
+                    .child(
+                        text("已订")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffffff)),
+                    )
+            },
+        ));
+    if !score.is_empty() {
+        poster_wrap = poster_wrap.child(poster_score_badge(score));
     }
 
     view()
         .gap(px(6.0))
-        .rounded(px(14.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .p(px(8.0))
+        .active(|style| style.opacity(0.8))
+        .on_press(move || open_candidate_detail(s, cand_for_press.clone()))
+        .child(poster_wrap)
         .child(
             view()
-                .active(|style| style.opacity(0.85))
-                .on_press(move || open_in_search(s, title_for_poster.clone()))
-                .child(grid_poster(candidate.poster.as_deref(), &candidate.title)),
-        )
-        .child(
-            view()
-                .gap(px(3.0))
+                .gap(px(2.0))
                 .child(
-                    view()
-                        .active(|style| style.opacity(0.75))
-                        .on_press(move || open_in_search(s, title_for_text.clone()))
-                        .child(
-                            text(candidate.title.clone())
-                                .number_of_lines(1u32)
-                                .text_size(px(13.0))
-                                .line_height(px(18.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT)),
-                        ),
+                    text(candidate.title.clone())
+                        .number_of_lines(1u32)
+                        .text_size(px(13.0))
+                        .line_height(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT)),
                 )
-                .child(meta_row),
-        )
-        .child(
-            view()
-                .h(px(32.0))
-                .w_full()
-                .items_center()
-                .justify_center()
-                .rounded(px(9.0))
-                .bg(move || {
-                    if is_candidate_subscribed(s, &cand_for_sub_check) {
-                        rgb(ACCENT_SOFT)
-                    } else {
-                        rgb(ACCENT)
-                    }
-                })
-                .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
-                .active(|style| style.opacity(0.78))
-                .on_press(move || {
-                    if busy.get() || is_candidate_subscribed(s, &cand_for_sub_btn) {
-                        return;
-                    }
-                    if !can_direct_sub {
-                        open_in_search(s, cand_for_sub_btn.title.clone());
-                        return;
-                    }
-                    let season = if is_tv { Some(1) } else { None };
-                    subscribe_candidate(
-                        s,
-                        cand_for_sub_btn.clone(),
-                        season,
-                        busy,
-                        feedback,
-                        feedback_ok,
-                    );
-                })
                 .child(
-                    text(move || {
-                        if busy.get() {
-                            String::from("处理中…")
-                        } else if is_candidate_subscribed(s, &cand_for_label) {
-                            String::from("已订阅")
-                        } else if can_direct_sub {
-                            String::from("一键订阅")
-                        } else {
-                            String::from("去搜索")
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || {
-                        if is_candidate_subscribed(s, &candidate) {
-                            rgb(ACCENT_DARK)
-                        } else {
-                            rgb(0xffffff)
-                        }
-                    }),
+                    text(meta)
+                        .number_of_lines(1u32)
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(rgb(MUTED)),
                 ),
         )
-        .child(when(
-            move || !feedback.get().trim().is_empty(),
-            move || {
-                text(move || feedback.get())
-                    .number_of_lines(2u32)
-                    .text_size(px(10.0))
-                    .line_height(px(14.0))
-                    .text_color(move || {
-                        if feedback_ok.get() {
-                            rgb(ACCENT_DARK)
-                        } else {
-                            rgb(DANGER)
-                        }
-                    })
+}
+
+// ---------- Rich Media Detail screen ----------
+
+const DETAIL_BG: u32 = 0x151821;
+
+#[derive(Clone, Default)]
+struct ResolvedDetail {
+    title: String,
+    original_title: String,
+    year: String,
+    media_type: String,
+    media_source: String,
+    media_id: String,
+    tmdb_id: Option<i64>,
+    imdb_id: String,
+    douban_id: String,
+    poster: Option<String>,
+    backdrop: Option<String>,
+    vote: Option<f64>,
+    vote_count: Option<i64>,
+    overview: String,
+    release_date: String,
+    runtime: Option<i64>,
+    status: String,
+    tagline: String,
+    original_language: String,
+    languages: Vec<String>,
+    studios: Vec<String>,
+    genres: Vec<String>,
+    countries: Vec<String>,
+    crew: Vec<CreditPerson>,
+    credits: Vec<CreditPerson>,
+    in_library: bool,
+    subscribed: bool,
+    number_of_seasons: Option<i64>,
+    number_of_episodes: Option<i64>,
+    seasons: Vec<SeasonInfo>,
+    episodes: Vec<EpisodeInfo>,
+    context_badge: String,
+}
+
+fn resolve_detail(s: State) -> ResolvedDetail {
+    let target = s.detail_target.get().unwrap_or_default();
+    if let Some(d) = s.detail_data.get() {
+        let title = if d.title.trim().is_empty() {
+            target.title.clone()
+        } else {
+            d.title
+        };
+        let original_title = if d.original_title.trim() == title.trim() {
+            String::new()
+        } else {
+            d.original_title
+        };
+        let poster = d.poster.or(target.poster);
+        let backdrop = d.backdrop.or(target.backdrop);
+        let mut crew = d.crew;
+        if crew.is_empty() {
+            for name in &d.directors {
+                if !name.trim().is_empty() {
+                    crew.push(CreditPerson {
+                        name: name.clone(),
+                        role: String::from("导演"),
+                        kind: String::from("director"),
+                        avatar: None,
+                    });
+                }
+            }
+        }
+        let mut credits = d.credits;
+        if credits.is_empty() {
+            for name in &d.actors {
+                if !name.trim().is_empty() {
+                    credits.push(CreditPerson {
+                        name: name.clone(),
+                        role: String::from("演员"),
+                        kind: String::from("actor"),
+                        avatar: None,
+                    });
+                }
+            }
+        }
+        ResolvedDetail {
+            title,
+            original_title,
+            year: if d.year.trim().is_empty() {
+                target.year
+            } else {
+                d.year
             },
-        ))
+            media_type: if d.media_type.trim().is_empty() {
+                target.media_type
+            } else {
+                d.media_type
+            },
+            media_source: if d.media_source.trim().is_empty() {
+                target.media_source
+            } else {
+                d.media_source
+            },
+            media_id: if d.media_id.trim().is_empty() {
+                target.media_id
+            } else {
+                d.media_id
+            },
+            tmdb_id: d.tmdb_id,
+            imdb_id: d.imdb_id,
+            douban_id: d.douban_id,
+            poster,
+            backdrop,
+            vote: d.vote.or(target.vote),
+            vote_count: d.vote_count,
+            overview: if d.overview.trim().is_empty() {
+                target.overview
+            } else {
+                d.overview
+            },
+            release_date: if d.release_date.trim().is_empty() {
+                target.release_date
+            } else {
+                d.release_date
+            },
+            runtime: d.runtime,
+            status: d.status,
+            tagline: d.tagline,
+            original_language: d.original_language,
+            languages: d.languages,
+            studios: d.studios,
+            genres: d.genres,
+            countries: d.countries,
+            crew,
+            credits,
+            in_library: d.in_library,
+            subscribed: d.subscribed,
+            number_of_seasons: d.number_of_seasons.or(target.number_of_seasons),
+            number_of_episodes: d.number_of_episodes,
+            seasons: d.seasons,
+            episodes: d.episodes,
+            context_badge: target.context_badge,
+        }
+    } else {
+        ResolvedDetail {
+            title: target.title,
+            year: target.year,
+            media_type: target.media_type,
+            media_source: target.media_source,
+            media_id: target.media_id,
+            poster: target.poster,
+            backdrop: target.backdrop,
+            vote: target.vote,
+            overview: target.overview,
+            release_date: target.release_date,
+            number_of_seasons: target.number_of_seasons,
+            context_badge: target.context_badge,
+            ..Default::default()
+        }
+    }
+}
+
+fn detail_season_numbers(info: &ResolvedDetail) -> Vec<i64> {
+    if !info.seasons.is_empty() {
+        let mut nums: Vec<i64> = info
+            .seasons
+            .iter()
+            .filter(|item| item.season_number > 0)
+            .map(|item| item.season_number)
+            .collect();
+        if !nums.is_empty() {
+            nums.sort_unstable();
+            nums.dedup();
+            return nums;
+        }
+    }
+    let count = info.number_of_seasons.unwrap_or(1).clamp(1, 30);
+    (1..=count).collect()
+}
+
+fn detail_is_tv(info: &ResolvedDetail) -> bool {
+    info.media_type == "电视剧" || info.media_type.eq_ignore_ascii_case("series")
+}
+
+fn person_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| String::from("?"))
+}
+
+fn episode_ranges(total: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < total {
+        let end = (start + 10).min(total);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+fn select_detail_season(s: State, season_num: i64) {
+    let season = season_num.max(1);
+    s.detail_season.set(season);
+    if let Some(target) = s.detail_target.get() {
+        let next_seq = s.detail_req_seq.get().wrapping_add(1);
+        s.detail_req_seq.set(next_seq);
+        fetch_detail_for_current(s, target, next_seq, Some(season));
+    }
+}
+
+fn submit_detail_subscribe(s: State) {
+    if s.detail_sub_busy.get() {
+        return;
+    }
+    let info = resolve_detail(s);
+    let can_sub = !info.media_id.trim().is_empty() && !info.media_source.trim().is_empty();
+    if !can_sub {
+        open_in_search(s, info.title);
+        return;
+    }
+    let is_tv = detail_is_tv(&info);
+    let season = if is_tv {
+        Some(s.detail_season.get().max(1))
+    } else {
+        None
+    };
+    let candidate = Candidate {
+        title: info.title,
+        year: info.year,
+        media_type: if is_tv {
+            String::from("电视剧")
+        } else {
+            String::from("电影")
+        },
+        media_source: info.media_source,
+        media_id: info.media_id,
+        number_of_seasons: info.number_of_seasons,
+        poster: info.poster,
+        backdrop: info.backdrop,
+        overview: info.overview,
+        vote: info.vote,
+        release_date: info.release_date,
+    };
+    subscribe_candidate(
+        s,
+        candidate,
+        season,
+        s.detail_sub_busy,
+        s.detail_sub_feedback,
+        s.detail_sub_ok,
+    );
+}
+
+fn detail_hero_icon_button(
+    asset_uri: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .w(px(36.0))
+        .h(px(36.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(rgba(0xffffff42))
+        .bg_linear_to_b()
+        .gradient_from(rgba(0x1f293799))
+        .gradient_to(rgba(0x0f172a7a))
+        .backdrop_blur(px(18.0))
+        .backdrop_saturate(1.8)
+        .shadow_md()
+        .inset_shadow_xs()
+        .active(|style| style.opacity(0.72))
+        .on_press(on_press)
+        .child(icon_img(asset_uri, 18.0))
+}
+
+
+
+fn detail_spec_row(label: &'static str, value: String) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(px(12.0))
+        .py(px(7.0))
+        .border_t_1()
+        .border_t_color(rgba(0xffffff12))
+        .child(
+            text(label)
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(rgba(0xffffff80)),
+        )
+        .child(
+            text(value)
+                .flex_1()
+                .text_right()
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(rgba(0xffffffe6)),
+        )
+}
+
+fn detail_screen(s: State) -> impl IntoElement {
+    let season_drawer = signal(false);
+    let synopsis_expanded = signal(false);
+    let all_seasons_expanded = signal(false);
+    let ep_range_idx = signal(0usize);
+    effect(move || {
+        let _ = s.detail_target.get();
+        untracked(|| {
+            season_drawer.set(false);
+            synopsis_expanded.set(false);
+            all_seasons_expanded.set(false);
+            ep_range_idx.set(0);
+        });
+    });
+    // Run season fetches under detail_screen's own owner so closing an ephemeral
+    // when(...) drawer immediately on press does not cancel the spawned request.
+    let season_switch_req = signal((0u64, 0i64));
+    effect(move || {
+        let (seq, season_num) = season_switch_req.get();
+        if seq > 0 && season_num > 0 {
+            untracked(|| {
+                ep_range_idx.set(0);
+                select_detail_season(s, season_num);
+            });
+        }
+    });
+
+    view()
+        .flex_1()
+        .bg(rgb(DETAIL_BG))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .pb(px(108.0))
+                    .gap(px(18.0))
+                    // 1. Full-bleed Immersive Hero Backdrop + Floating Controls + Centered Title & Actions
+                    .child(
+                        view()
+                            .relative()
+                            .w_full()
+                            .child(
+                                view()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(360.0))
+                                    .overflow_hidden()
+                                    .bg(rgb(0x1f2433))
+                                    .child(each(
+                                        move || {
+                                            let info = resolve_detail(s);
+                                            let hero = info
+                                                .backdrop
+                                                .or(info.poster)
+                                                .unwrap_or_default();
+                                            vec![(hero, info.title)]
+                                        },
+                                        |(src, title)| format!("hero|{src}|{title}"),
+                                        move |pair, _| {
+                                            let (src, _) = pair.get();
+                                            let src_opt = if src.is_empty() {
+                                                None
+                                            } else {
+                                                Some(src.as_str())
+                                            };
+                                            if let Some(url) = image_url(src_opt) {
+                                                view().w_full().h(px(360.0)).child(
+                                                    image(url)
+                                                        .w_full()
+                                                        .h(px(360.0))
+                                                        .object_fit(ResizeMode::Cover),
+                                                )
+                                            } else {
+                                                view()
+                                                    .w_full()
+                                                    .h(px(360.0))
+                                                    .bg(rgb(0x1f2937))
+                                            }
+                                        },
+                                    ))
+                                    // Smooth continuous native CSS linear-gradient scrims (zero banding)
+                                    .child(
+                                        view()
+                                            .absolute()
+                                            .top(px(0.0))
+                                            .left(px(0.0))
+                                            .right(px(0.0))
+                                            .h(px(108.0))
+                                            .bg_linear_to_b()
+                                            .gradient_from(rgba(0x15182180))
+                                            .gradient_via(rgba(0x15182124))
+                                            .gradient_via_position(percentage(0.55))
+                                            .gradient_to(rgba(0x15182100)),
+                                    )
+                                    .child(
+                                        view()
+                                            .absolute()
+                                            .top(px(96.0))
+                                            .left(px(0.0))
+                                            .right(px(0.0))
+                                            .bottom(px(0.0))
+                                            .bg_linear_to_b()
+                                            .gradient_from(rgba(0x15182100))
+                                            .gradient_via(rgba(0x15182199))
+                                            .gradient_via_position(percentage(0.58))
+                                            .gradient_to(rgb(DETAIL_BG)),
+                                    )
+                                    // Floating circular Back & Refresh buttons over backdrop
+                                    .child(
+                                        view()
+                                            .absolute()
+                                            .top(px(14.0))
+                                            .left(px(16.0))
+                                            .right(px(16.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(detail_hero_icon_button(
+                                                "asset:/icons/chevron-left-white.png",
+                                                move || pop_subpage(s),
+                                            ))
+                                            .child(detail_hero_icon_button(
+                                                "asset:/icons/refresh-white.png",
+                                                move || {
+                                                    if let Some(target) = s.detail_target.get() {
+                                                        let next_seq =
+                                                            s.detail_req_seq.get().wrapping_add(1);
+                                                        s.detail_req_seq.set(next_seq);
+                                                        let cur_season = s.detail_season.get();
+                                                        fetch_detail_for_current(
+                                                            s,
+                                                            target,
+                                                            next_seq,
+                                                            if cur_season > 0 {
+                                                                Some(cur_season)
+                                                            } else {
+                                                                None
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    // Centered Hero Title & Metadata anchored over lower backdrop
+                                    .child(
+                                        view()
+                                            .absolute()
+                                            .left(px(18.0))
+                                            .right(px(18.0))
+                                            .bottom(px(12.0))
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text(move || resolve_detail(s).title)
+                                                    .number_of_lines(2u32)
+                                                    .text_center()
+                                                    .text_size(px(24.0))
+                                                    .line_height(px(30.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xffffff)),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    !resolve_detail(s)
+                                                        .original_title
+                                                        .trim()
+                                                        .is_empty()
+                                                },
+                                                move || {
+                                                    text(move || resolve_detail(s).original_title)
+                                                        .number_of_lines(1u32)
+                                                        .text_center()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgba(0xffffffa8))
+                                                },
+                                            ))
+                                            // Pipe-separated metadata line: ★ 8.9 | 2023-09-29 | Madhouse | 动画, 奇幻
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(6.0))
+                                                    .child(when(
+                                                        move || {
+                                                            resolve_detail(s)
+                                                                .vote
+                                                                .is_some_and(|v| v > 0.0)
+                                                        },
+                                                        move || {
+                                                            text(move || {
+                                                                vote_text(resolve_detail(s).vote)
+                                                            })
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(0xfbbf24))
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        text(move || {
+                                                            let info = resolve_detail(s);
+                                                            let mut segs: Vec<String> = Vec::new();
+                                                            if !info.release_date.trim().is_empty()
+                                                            {
+                                                                segs.push(info.release_date);
+                                                            } else if !info.year.trim().is_empty() {
+                                                                segs.push(info.year);
+                                                            }
+                                                            if let Some(studio) =
+                                                                info.studios.first()
+                                                            {
+                                                                segs.push(studio.clone());
+                                                            } else if !info.countries.is_empty() {
+                                                                segs.push(
+                                                                    info.countries.join("/"),
+                                                                );
+                                                            }
+                                                            if !info.genres.is_empty() {
+                                                                segs.push(
+                                                                    info.genres
+                                                                        .iter()
+                                                                        .take(2)
+                                                                        .cloned()
+                                                                        .collect::<Vec<_>>()
+                                                                        .join(", "),
+                                                                );
+                                                            }
+                                                            if segs.is_empty() {
+                                                                String::new()
+                                                            } else if info
+                                                                .vote
+                                                                .is_some_and(|v| v > 0.0)
+                                                            {
+                                                                format!("|  {}", segs.join("  |  "))
+                                                            } else {
+                                                                segs.join("  |  ")
+                                                            }
+                                                        })
+                                                        .number_of_lines(1u32)
+                                                        .text_center()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgba(0xffffffd8)),
+                                                    ),
+                                            )
+                                            // Sub-meta: seasons / episodes / runtime / status
+                                            .child(
+                                                text(move || {
+                                                    let info = resolve_detail(s);
+                                                    let mut parts: Vec<String> = Vec::new();
+                                                    if detail_is_tv(&info) {
+                                                        if let Some(sc) = info
+                                                            .number_of_seasons
+                                                            .filter(|v| *v > 0)
+                                                        {
+                                                            parts.push(format!("共 {sc} 季"));
+                                                        }
+                                                        if let Some(ep) = info
+                                                            .number_of_episodes
+                                                            .filter(|v| *v > 0)
+                                                        {
+                                                            parts.push(format!("{ep} 集"));
+                                                        }
+                                                    } else {
+                                                        let label =
+                                                            localize_media_type(&info.media_type);
+                                                        if !label.is_empty() && label != "未知" {
+                                                            parts.push(label);
+                                                        }
+                                                    }
+                                                    if let Some(rt) =
+                                                        info.runtime.filter(|v| *v > 0)
+                                                    {
+                                                        parts.push(format!("{rt} 分钟"));
+                                                    }
+                                                    if !info.status.trim().is_empty() {
+                                                        parts.push(info.status);
+                                                    }
+                                                    if parts.is_empty() && s.detail_loading.get() {
+                                                        String::from("正在获取完整资料…")
+                                                    } else {
+                                                        parts.join(" · ")
+                                                    }
+                                                })
+                                                .number_of_lines(1u32)
+                                                .text_center()
+                                                .text_size(px(12.0))
+                                                .text_color(rgba(0xffffffa8)),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    let info = resolve_detail(s);
+                                                    info.in_library
+                                                        || !info.context_badge.trim().is_empty()
+                                                },
+                                                move || {
+                                                    view()
+                                                        .mt(px(2.0))
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap(px(6.0))
+                                                        .child(when(
+                                                            move || resolve_detail(s).in_library,
+                                                            move || {
+                                                                view()
+                                                                    .px(px(10.0))
+                                                                    .py(px(3.0))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(rgba(0x10b98138))
+                                                                    .border_1()
+                                                                    .border_color(rgba(0x34d39966))
+                                                                    .child(
+                                                                        text("已入库")
+                                                                            .text_size(px(11.0))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(rgb(
+                                                                                0x6ee7b7,
+                                                                            )),
+                                                                    )
+                                                            },
+                                                        ))
+                                                        .child(when(
+                                                            move || {
+                                                                !resolve_detail(s)
+                                                                    .context_badge
+                                                                    .trim()
+                                                                    .is_empty()
+                                                            },
+                                                            move || {
+                                                                view()
+                                                                    .px(px(10.0))
+                                                                    .py(px(3.0))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(rgba(0x10b98126))
+                                                                    .border_1()
+                                                                    .border_color(rgba(0x34d39948))
+                                                                    .child(
+                                                                        text(move || {
+                                                                            resolve_detail(s)
+                                                                                .context_badge
+                                                                        })
+                                                                        .number_of_lines(1u32)
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(rgb(0x6ee7b7)),
+                                                                    )
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // 2. Centered Primary Wide Action Pill + Centered Secondary Action Row (modeled on IMG_1847)
+                    .child(
+                        view()
+                            .px(px(18.0))
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(error_banner(s.detail_error, move || {
+                                if let Some(target) = s.detail_target.get() {
+                                    let next_seq = s.detail_req_seq.get().wrapping_add(1);
+                                    s.detail_req_seq.set(next_seq);
+                                    fetch_detail_for_current(s, target, next_seq, None);
+                                }
+                            }))
+                            // Wide centered primary Liquid Glass CTA pill (unified with Login & Search CTAs)
+                            .child(
+                                view()
+                                    .w(px(268.0))
+                                    .h(px(46.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(999.0))
+                                    .border_1()
+                                    .border_color(move || {
+                                        let info = resolve_detail(s);
+                                        let multi = detail_is_tv(&info)
+                                            && detail_season_numbers(&info).len() > 1;
+                                        let already_sub = info.subscribed
+                                            || (!multi
+                                                && is_media_subscribed(
+                                                    s,
+                                                    &info.media_id,
+                                                    &info.title,
+                                                ));
+                                        if already_sub {
+                                            rgba(0x6ee7b777)
+                                        } else {
+                                            rgba(0x6ee7b799)
+                                        }
+                                    })
+                                    .bg(move || {
+                                        let info = resolve_detail(s);
+                                        let multi = detail_is_tv(&info)
+                                            && detail_season_numbers(&info).len() > 1;
+                                        let already_sub = info.subscribed
+                                            || (!multi
+                                                && is_media_subscribed(
+                                                    s,
+                                                    &info.media_id,
+                                                    &info.title,
+                                                ));
+                                        if already_sub {
+                                            rgba(0x10b9813d)
+                                        } else {
+                                            rgba(0x059669f0)
+                                        }
+                                    })
+                                    .bg_linear_to_b()
+                                    .gradient_from(rgba(0xffffff2e))
+                                    .gradient_via(rgba(0xffffff08))
+                                    .gradient_to(rgba(0x0000001c))
+                                    .backdrop_blur(px(18.0))
+                                    .backdrop_saturate(1.8)
+                                    .shadow_md()
+                                    .inset_shadow_xs()
+                                    .opacity(move || {
+                                        if s.detail_sub_busy.get() {
+                                            0.6_f32
+                                        } else {
+                                            1.0_f32
+                                        }
+                                    })
+                                    .active(|style| style.opacity(0.82))
+                                    .on_press(move || submit_detail_subscribe(s))
+                                    .child(
+                                        text(move || {
+                                            if s.detail_sub_busy.get() {
+                                                return String::from("提交中…");
+                                            }
+                                            let info = resolve_detail(s);
+                                            let can_sub = !info.media_id.trim().is_empty()
+                                                && !info.media_source.trim().is_empty();
+                                            if !can_sub {
+                                                return String::from("搜片订阅");
+                                            }
+                                            let multi = detail_is_tv(&info)
+                                                && detail_season_numbers(&info).len() > 1;
+                                            if multi {
+                                                let sn = s.detail_season.get().max(1);
+                                                if info.subscribed {
+                                                    format!("第 {sn} 季已订阅")
+                                                } else {
+                                                    format!("订阅第 {sn} 季")
+                                                }
+                                            } else if info.subscribed
+                                                || is_media_subscribed(
+                                                    s,
+                                                    &info.media_id,
+                                                    &info.title,
+                                                )
+                                            {
+                                                String::from("已订阅")
+                                            } else {
+                                                String::from("订阅")
+                                            }
+                                        })
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || {
+                                            let info = resolve_detail(s);
+                                            let multi = detail_is_tv(&info)
+                                                && detail_season_numbers(&info).len() > 1;
+                                            let already_sub = info.subscribed
+                                                || (!multi
+                                                    && is_media_subscribed(
+                                                        s,
+                                                        &info.media_id,
+                                                        &info.title,
+                                                    ));
+                                            if already_sub {
+                                                rgb(0xa7f3d0)
+                                            } else {
+                                                rgb(0xffffff)
+                                            }
+                                        }),
+                                    ),
+                            )
+                            // Centered secondary Liquid Glass actions directly underneath primary pill
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(12.0))
+                                    .child(when(
+                                        move || {
+                                            let info = resolve_detail(s);
+                                            detail_is_tv(&info)
+                                                && detail_season_numbers(&info).len() > 1
+                                        },
+                                        move || {
+                                            view()
+                                                .h(px(36.0))
+                                                .pl(px(15.0))
+                                                .pr(px(11.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(4.0))
+                                                .rounded(px(999.0))
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if season_drawer.get() {
+                                                        rgba(0x6ee7b788)
+                                                    } else {
+                                                        rgba(0xffffff3d)
+                                                    }
+                                                })
+                                                .bg(move || {
+                                                    if season_drawer.get() {
+                                                        rgba(0x10b9813d)
+                                                    } else {
+                                                        rgba(0xffffff1c)
+                                                    }
+                                                })
+                                                .bg_linear_to_b()
+                                                .gradient_from(rgba(0xffffff24))
+                                                .gradient_to(rgba(0xffffff08))
+                                                .backdrop_blur(px(18.0))
+                                                .backdrop_saturate(1.8)
+                                                .shadow_sm()
+                                                .inset_shadow_xs()
+                                                .active(|style| style.opacity(0.75))
+                                                .on_press(move || {
+                                                    season_drawer.set(!season_drawer.get());
+                                                })
+                                                .child(
+                                                    text(move || {
+                                                        if season_drawer.get() {
+                                                            String::from("收起选季")
+                                                        } else {
+                                                            String::from("选季")
+                                                        }
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xffffff)),
+                                                )
+                                                .child(when(
+                                                    move || season_drawer.get(),
+                                                    move || {
+                                                        icon_img(
+                                                            "asset:/icons/chevron-up-white.png",
+                                                            12.0,
+                                                        )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || !season_drawer.get(),
+                                                    move || {
+                                                        icon_img(
+                                                            "asset:/icons/chevron-down-white.png",
+                                                            12.0,
+                                                        )
+                                                    },
+                                                ))
+                                        },
+                                    ))
+                                    .child(
+                                        glass_dark_pill(
+                                            view()
+                                                .h(px(36.0))
+                                                .px(px(16.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.0)),
+                                        )
+                                        .active(|style| style.opacity(0.75))
+                                        .on_press(move || {
+                                            let title = resolve_detail(s).title;
+                                            open_in_search(s, title);
+                                        })
+                                        .child(icon_img("asset:/icons/search-white.png", 14.0))
+                                        .child(
+                                            text("搜索")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff)),
+                                        ),
+                                    ),
+                            )
+                            // Progressive season picker drawer (disclosed on demand)
+                            .child(when(
+                                move || {
+                                    season_drawer.get()
+                                        && detail_season_numbers(&resolve_detail(s)).len() > 1
+                                },
+                                move || {
+                                    glass_dark_card(
+                                        view()
+                                            .w_full()
+                                            .rounded(px(20.0))
+                                            .p(px(14.0))
+                                            .gap(px(10.0)),
+                                    )
+                                        .child(
+                                            text("选择季数（同步切换分集与订阅目标）")
+                                                .text_size(px(11.0))
+                                                .text_color(rgba(0xffffff99)),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(7.0))
+                                                .child(each(
+                                                    move || {
+                                                        detail_season_numbers(&resolve_detail(s))
+                                                    },
+                                                    |num| format!("dseason-{num}"),
+                                                    move |num, _| {
+                                                        let season_num = num.get();
+                                                        view()
+                                                            .px(px(11.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(999.0))
+                                                            .border_1()
+                                                            .border_color(move || {
+                                                                if s.detail_season.get()
+                                                                    == season_num
+                                                                {
+                                                                    rgb(ACCENT)
+                                                                } else {
+                                                                    rgba(0xffffff24)
+                                                                }
+                                                            })
+                                                            .bg(move || {
+                                                                if s.detail_season.get()
+                                                                    == season_num
+                                                                {
+                                                                    rgb(ACCENT)
+                                                                } else {
+                                                                    rgba(0xffffff12)
+                                                                }
+                                                            })
+                                                            .active(|style| style.opacity(0.75))
+                                                            .on_press(move || {
+                                                                let next = season_switch_req
+                                                                    .get()
+                                                                    .0
+                                                                    .wrapping_add(1);
+                                                                season_switch_req
+                                                                    .set((next, season_num));
+                                                                season_drawer.set(false);
+                                                            })
+                                                            .child(
+                                                                text(format!("第 {season_num} 季"))
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(
+                                                                        FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(rgb(0xffffff)),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                },
+                            ))
+                            .child(when(
+                                move || !s.detail_sub_feedback.get().trim().is_empty(),
+                                move || {
+                                    view()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(999.0))
+                                        .bg(move || {
+                                            if s.detail_sub_ok.get() {
+                                                rgba(0x10b98133)
+                                            } else {
+                                                rgba(0xdc262633)
+                                            }
+                                        })
+                                        .child(
+                                            text(move || s.detail_sub_feedback.get())
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if s.detail_sub_ok.get() {
+                                                        rgb(0x6ee7b7)
+                                                    } else {
+                                                        rgb(0xfca5a5)
+                                                    }
+                                                }),
+                                        )
+                                },
+                            )),
+                    )
+                    // 3. Synopsis + Tagline + Centered Ratings & External ID Strip
+                    .child(when(
+                        move || {
+                            let info = resolve_detail(s);
+                            !info.overview.trim().is_empty()
+                                || !info.tagline.trim().is_empty()
+                                || info.vote.is_some_and(|v| v > 0.0)
+                                || !info.imdb_id.trim().is_empty()
+                                || !info.genres.is_empty()
+                        },
+                        move || {
+                            view()
+                                .px(px(18.0))
+                                .gap(px(10.0))
+                                .child(when(
+                                    move || !resolve_detail(s).tagline.trim().is_empty(),
+                                    move || {
+                                        text(move || format!("「{}」", resolve_detail(s).tagline))
+                                            .text_size(px(12.0))
+                                            .line_height(px(18.0))
+                                            .text_color(rgba(0xffffff99))
+                                    },
+                                ))
+                                .child(when(
+                                    move || !resolve_detail(s).overview.trim().is_empty(),
+                                    move || {
+                                        view()
+                                            .gap(px(6.0))
+                                            .child(when(
+                                                move || !synopsis_expanded.get(),
+                                                move || {
+                                                    text(move || resolve_detail(s).overview)
+                                                        .number_of_lines(3u32)
+                                                        .text_size(px(13.0))
+                                                        .line_height(px(21.0))
+                                                        .text_color(rgba(0xffffffd8))
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || synopsis_expanded.get(),
+                                                move || {
+                                                    text(move || resolve_detail(s).overview)
+                                                        .text_size(px(13.0))
+                                                        .line_height(px(21.0))
+                                                        .text_color(rgba(0xffffffd8))
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    resolve_detail(s).overview.chars().count() > 96
+                                                },
+                                                move || {
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_end()
+                                                        .child(
+                                                            glass_dark_pill(
+                                                                view()
+                                                                    .h(px(26.0))
+                                                                    .pl(px(11.0))
+                                                                    .pr(px(8.0))
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(2.0)),
+                                                            )
+                                                            .active(|style| style.opacity(0.7))
+                                                                .on_press(move || {
+                                                                    synopsis_expanded.set(
+                                                                        !synopsis_expanded.get(),
+                                                                    );
+                                                                })
+                                                                .child(
+                                                                    text(move || {
+                                                                        if synopsis_expanded.get() {
+                                                                            "收起"
+                                                                        } else {
+                                                                            "展开全部"
+                                                                        }
+                                                                    })
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(
+                                                                        FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(rgba(0xffffffd8)),
+                                                                )
+                                                                .child(when(
+                                                                    move || synopsis_expanded.get(),
+                                                                    move || {
+                                                                        icon_img(
+                                                                            "asset:/icons/chevron-up-white.png",
+                                                                            11.0,
+                                                                        )
+                                                                    },
+                                                                ))
+                                                                .child(when(
+                                                                    move || {
+                                                                        !synopsis_expanded.get()
+                                                                    },
+                                                                    move || {
+                                                                        icon_img(
+                                                                            "asset:/icons/chevron-down-white.png",
+                                                                            11.0,
+                                                                        )
+                                                                    },
+                                                                )),
+                                                        )
+                                                },
+                                            ))
+                                    },
+                                ))
+                                // Ratings, external IDs & genre chips strip (modeled on IMDb/score strip in IMG_1847)
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.0))
+                                        .child(when(
+                                            move || {
+                                                resolve_detail(s).vote.is_some_and(|v| v > 0.0)
+                                            },
+                                            move || {
+                                                view()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0xfbbf2426))
+                                                    .child(
+                                                        text(move || {
+                                                            let info = resolve_detail(s);
+                                                            let score = vote_short(info.vote);
+                                                            if let Some(cnt) =
+                                                                info.vote_count.filter(|c| *c > 0)
+                                                            {
+                                                                format!("TMDB {score} · {cnt} 评")
+                                                            } else {
+                                                                format!("TMDB {score}")
+                                                            }
+                                                        })
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xfcd34d)),
+                                                    )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || !resolve_detail(s).imdb_id.trim().is_empty(),
+                                            move || {
+                                                view()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0xf59e0b26))
+                                                    .child(
+                                                        text(move || {
+                                                            format!(
+                                                                "IMDb {}",
+                                                                resolve_detail(s).imdb_id
+                                                            )
+                                                        })
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xfde68a)),
+                                                    )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || !resolve_detail(s).douban_id.trim().is_empty(),
+                                            move || {
+                                                view()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0x10b98126))
+                                                    .child(
+                                                        text(move || {
+                                                            format!(
+                                                                "豆瓣 {}",
+                                                                resolve_detail(s).douban_id
+                                                            )
+                                                        })
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0x6ee7b7)),
+                                                    )
+                                            },
+                                        ))
+                                        .child(each(
+                                            move || resolve_detail(s).genres,
+                                            |g| format!("dgenre|{g}"),
+                                            move |g, _| {
+                                                view()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0xffffff14))
+                                                    .child(
+                                                        text(g.get())
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgba(0xffffffc8)),
+                                                    )
+                                            },
+                                        )),
+                                )
+                        },
+                    ))
+                    // 4. Episodes & Seasons Section (16:9 horizontal episode rail + 1-10 range pills, fallback to seasons rail)
+                    .child(when(
+                        move || {
+                            let info = resolve_detail(s);
+                            !info.episodes.is_empty() || !info.seasons.is_empty()
+                        },
+                        move || {
+                            view()
+                                .gap(px(10.0))
+                                // Header row: Season switcher on left + 全部分季 on right (like "三体 ⌄ | View All >")
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(18.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .active(|style| style.opacity(0.7))
+                                                .on_press(move || {
+                                                    if detail_season_numbers(&resolve_detail(s))
+                                                        .len()
+                                                        > 1
+                                                    {
+                                                        season_drawer.set(!season_drawer.get());
+                                                    }
+                                                })
+                                                .child(
+                                                    text(move || {
+                                                        let info = resolve_detail(s);
+                                                        if !info.episodes.is_empty() {
+                                                            format!(
+                                                                "第 {} 季 · {} 集",
+                                                                s.detail_season.get().max(1),
+                                                                info.episodes.len()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "分季信息 · 共 {} 季",
+                                                                info.seasons.len()
+                                                            )
+                                                        }
+                                                    })
+                                                    .text_size(px(17.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xffffff)),
+                                                )
+                                                .child(when(
+                                                    move || {
+                                                        detail_season_numbers(&resolve_detail(s))
+                                                            .len()
+                                                            > 1
+                                                    },
+                                                    move || {
+                                                        icon_img(
+                                                            "asset:/icons/chevron-down-white.png",
+                                                            14.0,
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                        .child(when(
+                                            move || !resolve_detail(s).seasons.is_empty(),
+                                            move || {
+                                                glass_dark_pill(
+                                                    view()
+                                                        .h(px(30.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(2.0))
+                                                        .pl(px(11.0))
+                                                        .pr(px(8.0)),
+                                                )
+                                                .active(|style| style.opacity(0.7))
+                                                    .on_press(move || {
+                                                        all_seasons_expanded.set(
+                                                            !all_seasons_expanded.get(),
+                                                        );
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            if all_seasons_expanded.get() {
+                                                                "收起分季"
+                                                            } else {
+                                                                "全部分季"
+                                                            }
+                                                        })
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgba(0xffffffd8)),
+                                                    )
+                                                    .child(when(
+                                                        move || all_seasons_expanded.get(),
+                                                        move || {
+                                                            icon_img(
+                                                                "asset:/icons/chevron-up-white.png",
+                                                                13.0,
+                                                            )
+                                                        },
+                                                    ))
+                                                    .child(when(
+                                                        move || !all_seasons_expanded.get(),
+                                                        move || {
+                                                            icon_img(
+                                                                "asset:/icons/chevron-right-white.png",
+                                                                13.0,
+                                                            )
+                                                        },
+                                                    ))
+                                            },
+                                        )),
+                                )
+                                // Horizontal 16:9 Episode Still Rail when episodes are available
+                                .child(when(
+                                    move || !resolve_detail(s).episodes.is_empty(),
+                                    move || {
+                                        view()
+                                            .gap(px(10.0))
+                                            .child(
+                                                scroll()
+                                                    .horizontal()
+                                                    .scrollbar(false)
+                                                    .w_full()
+                                                    .h(px(148.0))
+                                                    .child(
+                                                        view()
+                                                            .flex_row()
+                                                            .gap(px(10.0))
+                                                            .px(px(18.0))
+                                                            .child(each(
+                                                                move || {
+                                                                    let eps =
+                                                                        resolve_detail(s).episodes;
+                                                                    let ranges =
+                                                                        episode_ranges(eps.len());
+                                                                    let idx = ep_range_idx
+                                                                        .get()
+                                                                        .min(
+                                                                            ranges
+                                                                                .len()
+                                                                                .saturating_sub(1),
+                                                                        );
+                                                                    if let Some((start, end)) =
+                                                                        ranges.get(idx).copied()
+                                                                    {
+                                                                        eps[start..end].to_vec()
+                                                                    } else {
+                                                                        eps
+                                                                    }
+                                                                },
+                                                                |ep| {
+                                                                    format!(
+                                                                        "ep-{}-{}",
+                                                                        ep.episode_number, ep.name
+                                                                    )
+                                                                },
+                                                                move |ep_sig, _| {
+                                                                    let ep = ep_sig.get();
+                                                                    let fallback_img =
+                                                                        resolve_detail(s).backdrop;
+                                                                    let still = ep
+                                                                        .still
+                                                                        .as_deref()
+                                                                        .or(fallback_img
+                                                                            .as_deref());
+                                                                    let mut frame = view()
+                                                                        .relative()
+                                                                        .w(px(176.0))
+                                                                        .h(px(99.0))
+                                                                        .rounded(px(10.0))
+                                                                        .overflow_hidden()
+                                                                        .bg(rgba(0xffffff12))
+                                                                        .items_center()
+                                                                        .justify_center();
+                                                                    if let Some(url) =
+                                                                        image_url(still)
+                                                                    {
+                                                                        frame = frame.child(
+                                                                            image(url)
+                                                                                .w(px(176.0))
+                                                                                .h(px(99.0))
+                                                                                .object_fit(
+                                                                                    ResizeMode::Cover,
+                                                                                ),
+                                                                        );
+                                                                    } else {
+                                                                        frame = frame.child(
+                                                                            text(format!(
+                                                                                "E{:02}",
+                                                                                ep.episode_number
+                                                                            ))
+                                                                            .text_size(px(18.0))
+                                                                            .font_weight(
+                                                                                FontWeight::BOLD,
+                                                                            )
+                                                                            .text_color(rgba(
+                                                                                0xffffff66,
+                                                                            )),
+                                                                        );
+                                                                    }
+                                                                    if let Some(rt) = ep
+                                                                        .runtime
+                                                                        .filter(|v| *v > 0)
+                                                                    {
+                                                                        frame = frame.child(
+                                                                            view()
+                                                                                .absolute()
+                                                                                .right(px(5.0))
+                                                                                .bottom(px(5.0))
+                                                                                .px(px(5.0))
+                                                                                .py(px(2.0))
+                                                                                .rounded(px(5.0))
+                                                                                .bg(rgba(
+                                                                                    0x000000ba,
+                                                                                ))
+                                                                                .child(
+                                                                                    text(format!(
+                                                                                        "{rt}m"
+                                                                                    ))
+                                                                                    .text_size(px(
+                                                                                        10.0,
+                                                                                    ))
+                                                                                    .font_weight(
+                                                                                        FontWeight::SEMIBOLD,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        rgb(0xffffff),
+                                                                                    ),
+                                                                                ),
+                                                                        );
+                                                                    }
+                                                                    let ep_title = if ep
+                                                                        .name
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                    {
+                                                                        format!(
+                                                                            "第 {} 集",
+                                                                            ep.episode_number
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "{}. {}",
+                                                                            ep.episode_number,
+                                                                            ep.name
+                                                                        )
+                                                                    };
+                                                                    let mut card = view()
+                                                                        .w(px(176.0))
+                                                                        .flex_shrink_0()
+                                                                        .gap(px(5.0))
+                                                                        .child(frame)
+                                                                        .child(
+                                                                            text(ep_title)
+                                                                                .number_of_lines(
+                                                                                    1u32,
+                                                                                )
+                                                                                .text_size(px(12.0))
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(rgb(
+                                                                                    0xffffff,
+                                                                                )),
+                                                                        );
+                                                                    if !ep.air_date.trim().is_empty()
+                                                                    {
+                                                                        card = card.child(
+                                                                            text(ep.air_date)
+                                                                                .number_of_lines(
+                                                                                    1u32,
+                                                                                )
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(rgba(
+                                                                                    0xffffff78,
+                                                                                )),
+                                                                        );
+                                                                    }
+                                                                    card
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            // 1-10 / 11-20 / 21-30 episode range pills (exact match to IMG_1847)
+                                            .child(when(
+                                                move || resolve_detail(s).episodes.len() > 10,
+                                                move || {
+                                                    scroll()
+                                                        .horizontal()
+                                                        .scrollbar(false)
+                                                        .w_full()
+                                                        .h(px(32.0))
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(8.0))
+                                                                .px(px(18.0))
+                                                                .child(each(
+                                                                    move || {
+                                                                        episode_ranges(
+                                                                            resolve_detail(s)
+                                                                                .episodes
+                                                                                .len(),
+                                                                        )
+                                                                        .into_iter()
+                                                                        .enumerate()
+                                                                        .collect::<Vec<_>>()
+                                                                    },
+                                                                    |(idx, (st, en))| {
+                                                                        format!("epr-{idx}-{st}-{en}")
+                                                                    },
+                                                                    move |item, _| {
+                                                                        let (idx, (st, en)) =
+                                                                            item.get();
+                                                                        view()
+                                                                            .flex_shrink_0()
+                                                                            .h(px(30.0))
+                                                                            .px(px(13.0))
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .rounded(px(999.0))
+                                                                            .border_1()
+                                                                            .border_color(move || {
+                                                                                if ep_range_idx.get()
+                                                                                    == idx
+                                                                                {
+                                                                                    rgba(0x6ee7b788)
+                                                                                } else {
+                                                                                    rgba(0xffffff2e)
+                                                                                }
+                                                                            })
+                                                                            .bg(move || {
+                                                                                if ep_range_idx.get()
+                                                                                    == idx
+                                                                                {
+                                                                                    rgba(0x10b98144)
+                                                                                } else {
+                                                                                    rgba(0xffffff16)
+                                                                                }
+                                                                            })
+                                                                            .backdrop_blur(px(14.0))
+                                                                            .backdrop_saturate(1.7)
+                                                                            .active(|style| {
+                                                                                style.opacity(0.75)
+                                                                            })
+                                                                            .on_press(move || {
+                                                                                ep_range_idx
+                                                                                    .set(idx);
+                                                                            })
+                                                                            .child(
+                                                                                text(format!(
+                                                                                    "{}-{}",
+                                                                                    st + 1,
+                                                                                    en
+                                                                                ))
+                                                                                .text_size(px(11.0))
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(rgb(
+                                                                                    0xffffff,
+                                                                                )),
+                                                                            )
+                                                                    },
+                                                                )),
+                                                        )
+                                                },
+                                            ))
+                                    },
+                                ))
+                                // Fallback horizontal Season cards when no per-episode stills exist
+                                .child(when(
+                                    move || {
+                                        let info = resolve_detail(s);
+                                        info.episodes.is_empty()
+                                            && !info.seasons.is_empty()
+                                            && !all_seasons_expanded.get()
+                                    },
+                                    move || {
+                                        scroll()
+                                            .horizontal()
+                                            .scrollbar(false)
+                                            .w_full()
+                                            .h(px(92.0))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .gap(px(10.0))
+                                                    .px(px(18.0))
+                                                    .child(each(
+                                                        move || resolve_detail(s).seasons,
+                                                        |item| {
+                                                            format!(
+                                                                "srail-{}",
+                                                                item.season_number
+                                                            )
+                                                        },
+                                                        move |item, _| {
+                                                            let season = item.get();
+                                                            let snum = season.season_number;
+                                                            let mut meta: Vec<String> = Vec::new();
+                                                            if let Some(ep) = season
+                                                                .episode_count
+                                                                .filter(|v| *v > 0)
+                                                            {
+                                                                meta.push(format!("{ep} 集"));
+                                                            }
+                                                            if !season.air_date.trim().is_empty() {
+                                                                meta.push(season.air_date.clone());
+                                                            }
+                                                            view()
+                                                                .w(px(164.0))
+                                                                .h(px(86.0))
+                                                                .flex_shrink_0()
+                                                                .justify_between()
+                                                                .rounded(px(12.0))
+                                                                .border_1()
+                                                                .border_color(move || {
+                                                                    if s.detail_season.get() == snum
+                                                                    {
+                                                                        rgb(ACCENT)
+                                                                    } else {
+                                                                        rgba(0xffffff1a)
+                                                                    }
+                                                                })
+                                                                .bg(rgba(0xffffff0f))
+                                                                .p(px(10.0))
+                                                                .active(|style| style.opacity(0.75))
+                                                                .on_press(move || {
+                                                                    let next = season_switch_req
+                                                                        .get()
+                                                                        .0
+                                                                        .wrapping_add(1);
+                                                                    season_switch_req
+                                                                        .set((next, snum));
+                                                                })
+                                                                .child(
+                                                                    view()
+                                                                        .gap(px(2.0))
+                                                                        .child(
+                                                                            text(if season
+                                                                                .name
+                                                                                .trim()
+                                                                                .is_empty()
+                                                                            {
+                                                                                format!(
+                                                                                    "第 {snum} 季"
+                                                                                )
+                                                                            } else {
+                                                                                season.name.clone()
+                                                                            })
+                                                                            .number_of_lines(1u32)
+                                                                            .text_size(px(13.0))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(rgb(
+                                                                                0xffffff,
+                                                                            )),
+                                                                        )
+                                                                        .child(
+                                                                            text(meta.join(" · "))
+                                                                                .number_of_lines(
+                                                                                    1u32,
+                                                                                )
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(rgba(
+                                                                                    0xffffff88,
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .flex_row()
+                                                                        .justify_end()
+                                                                        .child(
+                                                                            view()
+                                                                                .px(px(9.0))
+                                                                                .py(px(3.0))
+                                                                                .rounded(px(999.0))
+                                                                                .bg(rgba(
+                                                                                    0x10b98133,
+                                                                                ))
+                                                                                .active(|style| {
+                                                                                    style.opacity(
+                                                                                        0.75,
+                                                                                    )
+                                                                                })
+                                                                                .on_press(
+                                                                                    move || {
+                                                                                        s.detail_season
+                                                                                            .set(
+                                                                                                snum.max(
+                                                                                                    1,
+                                                                                                ),
+                                                                                            );
+                                                                                        submit_detail_subscribe(s);
+                                                                                    },
+                                                                                )
+                                                                                .child(
+                                                                                    text("订阅")
+                                                                                        .text_size(
+                                                                                            px(10.0),
+                                                                                        )
+                                                                                        .font_weight(
+                                                                                            FontWeight::SEMIBOLD,
+                                                                                        )
+                                                                                        .text_color(
+                                                                                            rgb(0x6ee7b7),
+                                                                                        ),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                                // Expandable Full Seasons List ("全部分季")
+                                .child(when(
+                                    move || all_seasons_expanded.get(),
+                                    move || {
+                                        glass_dark_card(
+                                            view()
+                                                .mx(px(18.0))
+                                                .rounded(px(20.0))
+                                                .px(px(14.0))
+                                                .py(px(8.0)),
+                                        )
+                                            .child(each(
+                                                move || resolve_detail(s).seasons,
+                                                |item| {
+                                                    format!("season-info-{}", item.season_number)
+                                                },
+                                                move |item, _| {
+                                                    let season = item.get();
+                                                    let snum = season.season_number;
+                                                    let mut meta_parts: Vec<String> = Vec::new();
+                                                    if let Some(ep) =
+                                                        season.episode_count.filter(|v| *v > 0)
+                                                    {
+                                                        meta_parts.push(format!("{ep} 集"));
+                                                    }
+                                                    if !season.air_date.trim().is_empty() {
+                                                        meta_parts.push(season.air_date.clone());
+                                                    }
+                                                    let meta = meta_parts.join(" · ");
+                                                    let mut row = view()
+                                                        .gap(px(4.0))
+                                                        .py(px(9.0))
+                                                        .border_t_1()
+                                                        .border_t_color(rgba(0xffffff12))
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(8.0))
+                                                                .child(
+                                                                    view()
+                                                                        .flex_1()
+                                                                        .gap(px(2.0))
+                                                                        .child(
+                                                                            text(if season
+                                                                                .name
+                                                                                .trim()
+                                                                                .is_empty()
+                                                                            {
+                                                                                format!(
+                                                                                    "第 {snum} 季"
+                                                                                )
+                                                                            } else {
+                                                                                season.name.clone()
+                                                                            })
+                                                                            .text_size(px(13.0))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(rgb(
+                                                                                0xffffff,
+                                                                            )),
+                                                                        )
+                                                                        .child(
+                                                                            text(meta)
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(rgba(
+                                                                                    0xffffff80,
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .px(px(11.0))
+                                                                        .py(px(5.0))
+                                                                        .rounded(px(999.0))
+                                                                        .bg(rgba(0x10b98133))
+                                                                        .active(|style| {
+                                                                            style.opacity(0.75)
+                                                                        })
+                                                                        .on_press(move || {
+                                                                            s.detail_season
+                                                                                .set(snum.max(1));
+                                                                            submit_detail_subscribe(
+                                                                                s,
+                                                                            );
+                                                                        })
+                                                                        .child(
+                                                                            text("订阅")
+                                                                                .text_size(px(11.0))
+                                                                                .font_weight(
+                                                                                    FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(rgb(
+                                                                                    0x6ee7b7,
+                                                                                )),
+                                                                        ),
+                                                                ),
+                                                        );
+                                                    if !season.overview.trim().is_empty() {
+                                                        row = row.child(
+                                                            text(season.overview)
+                                                                .number_of_lines(2u32)
+                                                                .text_size(px(11.0))
+                                                                .line_height(px(17.0))
+                                                                .text_color(rgba(0xffffff99)),
+                                                        );
+                                                    }
+                                                    row
+                                                },
+                                            ))
+                                    },
+                                ))
+                        },
+                    ))
+                    // 5. Crew (Director / Creator / Writer / Producer, with directors fallback)
+                    .child(when(
+                        move || !resolve_detail(s).crew.is_empty(),
+                        move || {
+                            view()
+                                .px(px(18.0))
+                                .gap(px(10.0))
+                                .child(
+                                    text("主创团队")
+                                        .text_size(px(17.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .child(each(
+                                            move || resolve_detail(s).crew,
+                                            |p| format!("crew|{}|{}", p.name, p.role),
+                                            move |p_sig, _| {
+                                                let person = p_sig.get();
+                                                let mut avatar = view()
+                                                    .w(px(30.0))
+                                                    .h(px(30.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(999.0))
+                                                    .overflow_hidden()
+                                                    .bg(rgba(0xffffff1f))
+                                                    .items_center()
+                                                    .justify_center();
+                                                if let Some(url) =
+                                                    image_url(person.avatar.as_deref())
+                                                {
+                                                    avatar = avatar.child(
+                                                        image(url)
+                                                            .w(px(30.0))
+                                                            .h(px(30.0))
+                                                            .object_fit(ResizeMode::Cover),
+                                                    );
+                                                } else {
+                                                    avatar = avatar.child(
+                                                        text(person_initial(&person.name))
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgba(0xffffffcc)),
+                                                    );
+                                                }
+                                                glass_dark_card(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .pl(px(8.0))
+                                                        .pr(px(12.0))
+                                                        .py(px(7.0))
+                                                        .rounded(px(16.0)),
+                                                )
+                                                .child(avatar)
+                                                .child(
+                                                    view()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            text(person.role)
+                                                                .number_of_lines(1u32)
+                                                                .text_size(px(10.0))
+                                                                .text_color(rgba(0xffffff88)),
+                                                        )
+                                                        .child(
+                                                            text(person.name)
+                                                                .number_of_lines(1u32)
+                                                                .text_size(px(13.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0xffffff)),
+                                                        ),
+                                                )
+                                            },
+                                        )),
+                                )
+                        },
+                    ))
+                    // 6. Cast Horizontal Portrait Rail (exact match to IMG_1847 & MoviePilot V3)
+                    .child(when(
+                        move || !resolve_detail(s).credits.is_empty(),
+                        move || {
+                            view()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(18.0))
+                                        .child(
+                                            text("演员阵容")
+                                                .text_size(px(17.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xffffff)),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                format!("共 {} 人", resolve_detail(s).credits.len())
+                                            })
+                                            .text_size(px(12.0))
+                                            .text_color(rgba(0xffffff78)),
+                                        ),
+                                )
+                                .child(
+                                    scroll()
+                                        .horizontal()
+                                        .scrollbar(false)
+                                        .w_full()
+                                        .h(px(134.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .gap(px(10.0))
+                                                .px(px(18.0))
+                                                .child(each(
+                                                    move || resolve_detail(s).credits,
+                                                    |p| format!("credit|{}|{}|{}", p.kind, p.name, p.role),
+                                                    move |p_sig, _| {
+                                                        let person = p_sig.get();
+                                                        let mut avatar_box = view()
+                                                            .w(px(80.0))
+                                                            .h(px(80.0))
+                                                            .rounded(px(14.0))
+                                                            .overflow_hidden()
+                                                            .bg(rgba(0xffffff14))
+                                                            .items_center()
+                                                            .justify_center();
+                                                        if let Some(url) =
+                                                            image_url(person.avatar.as_deref())
+                                                        {
+                                                            avatar_box = avatar_box.child(
+                                                                image(url)
+                                                                    .w(px(80.0))
+                                                                    .h(px(80.0))
+                                                                    .object_fit(ResizeMode::Cover),
+                                                            );
+                                                        } else {
+                                                            avatar_box = avatar_box.child(
+                                                                text(person_initial(&person.name))
+                                                                    .text_size(px(24.0))
+                                                                    .font_weight(
+                                                                        FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(rgba(0xffffff88)),
+                                                            );
+                                                        }
+                                                        view()
+                                                            .w(px(80.0))
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(avatar_box)
+                                                            .child(
+                                                                text(person.name)
+                                                                    .number_of_lines(1u32)
+                                                                    .text_center()
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(0xffffff)),
+                                                            )
+                                                            .child(
+                                                                text(person.role)
+                                                                    .number_of_lines(1u32)
+                                                                    .text_center()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgba(0xffffff78)),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                        },
+                    ))
+                    // 6. Detailed Media Specs Card ("详细信息")
+                    .child(when(
+                        move || {
+                            let info = resolve_detail(s);
+                            !info.studios.is_empty()
+                                || !info.countries.is_empty()
+                                || !info.languages.is_empty()
+                                || !info.release_date.trim().is_empty()
+                                || info.runtime.is_some_and(|v| v > 0)
+                                || !info.status.trim().is_empty()
+                                || !info.imdb_id.trim().is_empty()
+                                || info.tmdb_id.is_some()
+                        },
+                        move || {
+                            glass_dark_card(
+                                view()
+                                    .mx(px(18.0))
+                                    .rounded(px(20.0))
+                                    .px(px(16.0))
+                                    .py(px(14.0))
+                                    .gap(px(4.0)),
+                            )
+                                .child(
+                                    text("详细信息")
+                                        .pb(px(4.0))
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff)),
+                                )
+                                .child(each(
+                                    move || {
+                                        let info = resolve_detail(s);
+                                        let is_tv = detail_is_tv(&info);
+                                        let mut rows: Vec<(&'static str, String)> = Vec::new();
+                                        if !info.original_title.trim().is_empty() {
+                                            rows.push(("原名", info.original_title));
+                                        }
+                                        if !info.release_date.trim().is_empty() {
+                                            rows.push((
+                                                if is_tv { "首播日期" } else { "上映日期" },
+                                                info.release_date,
+                                            ));
+                                        } else if !info.year.trim().is_empty() {
+                                            rows.push(("年份", info.year));
+                                        }
+                                        if !info.studios.is_empty() {
+                                            rows.push(("出品 / 制片", info.studios.join(" · ")));
+                                        }
+                                        if !info.countries.is_empty() {
+                                            rows.push(("国家 / 地区", info.countries.join(" · ")));
+                                        }
+                                        if !info.languages.is_empty() {
+                                            rows.push(("语言", info.languages.join(" · ")));
+                                        } else if !info.original_language.trim().is_empty() {
+                                            rows.push(("原声语言", info.original_language));
+                                        }
+                                        if let Some(rt) = info.runtime.filter(|v| *v > 0) {
+                                            rows.push((
+                                                if is_tv { "单集片长" } else { "片长" },
+                                                format!("{rt} 分钟"),
+                                            ));
+                                        }
+                                        if is_tv {
+                                            let mut scale: Vec<String> = Vec::new();
+                                            if let Some(sc) =
+                                                info.number_of_seasons.filter(|v| *v > 0)
+                                            {
+                                                scale.push(format!("共 {sc} 季"));
+                                            }
+                                            if let Some(ep) =
+                                                info.number_of_episodes.filter(|v| *v > 0)
+                                            {
+                                                scale.push(format!("{ep} 集"));
+                                            }
+                                            if !scale.is_empty() {
+                                                rows.push(("剧集规模", scale.join(" · ")));
+                                            }
+                                        }
+                                        if !info.status.trim().is_empty() {
+                                            rows.push(("播出状态", info.status));
+                                        }
+                                        let mut ext_ids: Vec<String> = Vec::new();
+                                        if let Some(tid) = info.tmdb_id.filter(|v| *v > 0) {
+                                            ext_ids.push(format!("TMDB #{tid}"));
+                                        }
+                                        if !info.imdb_id.trim().is_empty() {
+                                            ext_ids.push(format!("IMDb {}", info.imdb_id));
+                                        }
+                                        if !info.douban_id.trim().is_empty() {
+                                            ext_ids.push(format!("豆瓣 {}", info.douban_id));
+                                        }
+                                        if !ext_ids.is_empty() {
+                                            rows.push(("外部编号", ext_ids.join(" · ")));
+                                        }
+                                        rows
+                                    },
+                                    |(k, v)| format!("spec|{k}|{v}"),
+                                    move |pair, _| {
+                                        let (k, v) = pair.get();
+                                        detail_spec_row(k, v)
+                                    },
+                                ))
+                        },
+                    )),
+            ),
+        )
 }
 
 // ---------- Subscriptions screen ----------
+
+fn format_subscription_state(raw: &str) -> Option<(String, u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed.to_ascii_uppercase().as_str() {
+        "R" | "RUNNING" | "ACTIVE" => ("订阅中", ACCENT_SOFT, ACCENT_DARK),
+        "N" | "NEW" => ("未开始", 0xeff6ff, 0x2563eb),
+        "P" | "PENDING" => ("待定", 0xfffbeb, 0xb45309),
+        "S" | "STOPPED" | "PAUSED" | "SUSPENDED" => ("已暂停", 0xf3f4f6, 0x4b5563),
+        "C" | "COMPLETED" | "DONE" => ("已完成", ACCENT_SOFT, ACCENT_DARK),
+        _ => return Some((trimmed.to_owned(), ACCENT_SOFT, ACCENT_DARK)),
+    };
+    Some((String::from(mapped.0), mapped.1, mapped.2))
+}
+
+fn subscription_state_badge(
+    label: String,
+    bg_hex: u32,
+    fg_hex: u32,
+    px_pad: f32,
+    py_pad: f32,
+) -> impl IntoElement {
+    view()
+        .flex_shrink_0()
+        .px(px(px_pad))
+        .py(px(py_pad))
+        .rounded(px(999.0))
+        .bg(rgb(bg_hex))
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(fg_hex)),
+        )
+}
 
 fn subscription_key(item: &Subscription) -> String {
     format!(
@@ -1581,9 +5104,9 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
-                .items_end()
+                .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .px(px(18.0))
                 .pt(px(16.0))
                 .pb(px(10.0))
@@ -1598,10 +5121,13 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                 .text_color(rgb(TEXT)),
                         )
                         .child(
-                            text(move || format!("共 {} 部订阅", s.subs.get().len()))
-                                .number_of_lines(1u32)
-                                .text_size(px(12.0))
-                                .text_color(rgb(MUTED)),
+                            text(move || {
+                                let total = s.subs_total.get().max(s.subs.get().len() as i64);
+                                format!("共 {total} 部订阅")
+                            })
+                            .number_of_lines(1u32)
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED)),
                         ),
                 )
                 .child(
@@ -1610,15 +5136,24 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            view()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(999.0))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(CARD))
-                                .active(|style| style.opacity(0.65))
-                                .on_press(move || toggle_subs_view(s))
+                            glass_secondary_pill(
+                                view()
+                                    .h(px(36.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(12.0)),
+                            )
+                            .active(|style| style.opacity(0.72))
+                            .on_press(move || toggle_subs_view(s))
+                                .child(when(
+                                    move || s.subs_grid.get(),
+                                    move || icon_img("asset:/icons/layout-list.png", 13.0),
+                                ))
+                                .child(when(
+                                    move || !s.subs_grid.get(),
+                                    move || icon_img("asset:/icons/layout-grid.png", 13.0),
+                                ))
                                 .child(
                                     text(move || {
                                         if s.subs_grid.get() {
@@ -1632,7 +5167,8 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                     .text_color(rgb(TEXT)),
                                 ),
                         )
-                        .child(text_link("刷新", move || load_subscriptions(s))),
+                        .child(refresh_icon_button(move || load_subscriptions(s)))
+                        .child(search_icon_button(move || open_search(s))),
                 ),
         )
         .child(error_banner(s.subs_error, move || load_subscriptions(s)))
@@ -1644,7 +5180,7 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
             scroll().flex_1().child(
                 view()
                     .px(px(18.0))
-                    .pb(px(24.0))
+                    .pb(px(102.0))
                     .gap(px(10.0))
                     .child(when(
                         move || {
@@ -1661,35 +5197,32 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                     "去首页热门影视或搜索挑一部想看的电影和剧集吧。",
                                 ))
                                 .child(
-                                    view()
-                                        .px(px(22.0))
-                                        .py(px(8.0))
-                                        .rounded(px(10.0))
-                                        .bg(rgb(ACCENT))
-                                        .active(|style| style.opacity(0.8))
-                                        .on_press(move || s.tab.set(Tab::Search))
-                                        .child(
-                                            text("去搜索")
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xffffff)),
-                                        ),
+                                    glass_primary_pill(
+                                        view()
+                                            .h(px(42.0))
+                                            .px(px(24.0))
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .active(|style| style.opacity(0.8))
+                                    .on_press(move || open_search(s))
+                                    .child(
+                                        text("去搜索")
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff)),
+                                    ),
                                 )
                         },
                     ))
                     .child(when(
                         move || s.subs_grid.get(),
                         move || {
-                            view().gap(px(10.0)).child(each(
-                                move || two_col_rows(s.subs.get()),
-                                |(first, second)| match second {
-                                    Some(sec) => {
-                                        format!("{}##{}", subscription_key(first), subscription_key(sec))
-                                    }
-                                    None => subscription_key(first),
-                                },
-                                move |pair, _| {
-                                    let (first, second) = pair.get();
+                            view().gap(px(16.0)).child(each(
+                                move || three_col_rows(s.subs.get()),
+                                |row| three_col_key(row, subscription_key),
+                                move |row, _| {
+                                    let (first, second, third) = row.get();
                                     view()
                                         .flex_row()
                                         .gap(px(10.0))
@@ -1697,13 +5230,20 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                             view()
                                                 .flex_1()
                                                 .min_w(px(0.0))
-                                                .child(subscription_grid_card(first)),
+                                                .child(subscription_grid_card(s, first)),
                                         )
                                         .child(match second {
                                             Some(item) => view()
                                                 .flex_1()
                                                 .min_w(px(0.0))
-                                                .child(subscription_grid_card(item)),
+                                                .child(subscription_grid_card(s, item)),
+                                            None => view().flex_1().min_w(px(0.0)),
+                                        })
+                                        .child(match third {
+                                            Some(item) => view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(subscription_grid_card(s, item)),
                                             None => view().flex_1().min_w(px(0.0)),
                                         })
                                 },
@@ -1716,29 +5256,26 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                             view().gap(px(10.0)).child(each(
                                 move || s.subs.get(),
                                 subscription_key,
-                                move |item, _| subscription_card(item.get()),
+                                move |item, _| subscription_card(s, item.get()),
                             ))
                         },
+                    ))
+                    .child(load_more_footer(
+                        s.subs_has_more,
+                        s.subs_loading_more,
+                        move || s.subs.get().len(),
+                        move || load_more_subscriptions(s),
                     )),
             ),
         )
 }
 
-fn subscription_grid_card(sub: Subscription) -> impl IntoElement {
-    let mut meta_parts: Vec<String> = Vec::new();
-    if !sub.year.trim().is_empty() {
-        meta_parts.push(sub.year.clone());
-    }
-    if !sub.media_type.trim().is_empty() {
-        meta_parts.push(sub.media_type.clone());
-    }
-    if sub.media_type == "电视剧" {
-        if let Some(season) = sub.season {
-            meta_parts.push(format!("第 {season} 季"));
-        }
-    }
-    let meta = meta_parts.join(" · ");
-    let vote = vote_text(sub.vote);
+fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
+    let title = if sub.name.trim().is_empty() {
+        String::from("未命名订阅")
+    } else {
+        sub.name.clone()
+    };
     let progress = match (sub.total_episode, sub.lack_episode) {
         (Some(total), Some(lack)) if total > 0 => {
             format!("已更新 {}/{} 集", (total - lack).max(0), total)
@@ -1747,81 +5284,79 @@ fn subscription_grid_card(sub: Subscription) -> impl IntoElement {
         (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
         _ => String::new(),
     };
-    let title = if sub.name.trim().is_empty() {
-        String::from("未命名订阅")
+    let subtitle = if !progress.is_empty() {
+        progress
     } else {
-        sub.name.clone()
+        let mut parts: Vec<String> = Vec::new();
+        if !sub.year.trim().is_empty() {
+            parts.push(sub.year.clone());
+        }
+        if sub.media_type == "电视剧" {
+            if let Some(season) = sub.season {
+                parts.push(format!("第 {season} 季"));
+            } else {
+                parts.push(sub.media_type.clone());
+            }
+        } else if !sub.media_type.trim().is_empty() {
+            parts.push(sub.media_type.clone());
+        }
+        parts.join(" · ")
     };
 
-    let mut info = view().gap(px(4.0)).child(
-        text(title.clone())
+    let score = vote_short(sub.vote);
+    let mut poster_wrap = view()
+        .relative()
+        .child(grid_poster(sub.poster.as_deref(), &title));
+    if let Some((label, bg, fg)) = format_subscription_state(&sub.state) {
+        poster_wrap = poster_wrap.child(
+            view()
+                .absolute()
+                .top(px(5.0))
+                .left(px(5.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgb(bg))
+                .child(
+                    text(label)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg)),
+                ),
+        );
+    }
+    if !score.is_empty() {
+        poster_wrap = poster_wrap.child(poster_score_badge(score));
+    }
+
+    let mut info = view().gap(px(2.0)).child(
+        text(title)
             .number_of_lines(1u32)
             .text_size(px(13.0))
-            .line_height(px(18.0))
+            .line_height(px(17.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(TEXT)),
     );
-    if !meta.is_empty() {
+    if !subtitle.is_empty() {
         info = info.child(
-            text(meta)
+            text(subtitle)
                 .number_of_lines(1u32)
                 .text_size(px(11.0))
+                .line_height(px(15.0))
                 .text_color(rgb(MUTED)),
         );
     }
-    if !sub.state.trim().is_empty() || !vote.is_empty() {
-        let mut badge_row = view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0));
-        if !sub.state.trim().is_empty() {
-            badge_row = badge_row.child(
-                view()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(999.0))
-                    .bg(rgb(ACCENT_SOFT))
-                    .child(
-                        text(sub.state.clone())
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(ACCENT_DARK)),
-                    ),
-            );
-        }
-        if !vote.is_empty() {
-            badge_row = badge_row.child(
-                text(vote)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(AMBER)),
-            );
-        }
-        info = info.child(badge_row);
-    }
-    if !progress.is_empty() {
-        info = info.child(
-            text(progress)
-                .number_of_lines(1u32)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_DARK)),
-        );
-    }
 
+    let sub_for_press = sub.clone();
     view()
-        .gap(px(7.0))
-        .rounded(px(14.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .p(px(8.0))
-        .child(grid_poster(sub.poster.as_deref(), &title))
+        .gap(px(6.0))
+        .active(|style| style.opacity(0.8))
+        .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
+        .child(poster_wrap)
         .child(info)
 }
 
-fn subscription_card(sub: Subscription) -> impl IntoElement {
+fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
     let mut meta_parts: Vec<String> = Vec::new();
     if !sub.year.trim().is_empty() {
         meta_parts.push(sub.year.clone());
@@ -1860,21 +5395,8 @@ fn subscription_card(sub: Subscription) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT)),
     );
-    if !sub.state.trim().is_empty() {
-        header_row = header_row.child(
-            view()
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(999.0))
-                .bg(rgb(ACCENT_SOFT))
-                .child(
-                    text(sub.state.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(ACCENT_DARK)),
-                ),
-        );
+    if let Some((label, bg, fg)) = format_subscription_state(&sub.state) {
+        header_row = header_row.child(subscription_state_badge(label, bg, fg, 8.0, 3.0));
     }
 
     let mut meta_row = view()
@@ -1924,14 +5446,16 @@ fn subscription_card(sub: Subscription) -> impl IntoElement {
         );
     }
 
-    view()
-        .flex_row()
-        .gap(px(12.0))
-        .rounded(px(16.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .p(px(12.0))
+    let sub_for_press = sub.clone();
+    glass_list_card(
+        view()
+            .flex_row()
+            .gap(px(12.0))
+            .rounded(px(20.0))
+            .p(px(12.0)),
+    )
+    .active(|style| style.opacity(0.82))
+    .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
         .child(poster_box(sub.poster.as_deref(), 72.0, 108.0))
         .child(info)
 }
@@ -1962,115 +5486,204 @@ fn emby_subtitle(s: State) -> String {
 fn emby_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
-        .child(page_header(
-            "媒体库",
-            move || emby_subtitle(s),
-            move || refresh_emby(s),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(18.0))
+                .pt(px(16.0))
+                .pb(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(3.0))
+                        .child(
+                            text("媒体库")
+                                .text_size(px(24.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(
+                            text(move || emby_subtitle(s))
+                                .number_of_lines(1u32)
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(refresh_icon_button(move || refresh_emby(s)))
+                        .child(
+                            view()
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
+                                        rgba(0x10b98177)
+                                    } else {
+                                        rgba(0x0f172a18)
+                                    }
+                                })
+                                .bg(move || {
+                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
+                                        rgba(0xd1fae5d9)
+                                    } else {
+                                        rgba(0xffffffdc)
+                                    }
+                                })
+                                .backdrop_blur(px(16.0))
+                                .backdrop_saturate(1.7)
+                                .shadow_sm()
+                                .inset_shadow_xs()
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || {
+                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
+                                        if s.emby_search_mode.get() {
+                                            clear_emby_search(s);
+                                        } else {
+                                            s.emby_search_open.set(false);
+                                            s.emby_query.set(String::new());
+                                        }
+                                    } else {
+                                        s.emby_search_open.set(true);
+                                    }
+                                })
+                                .child(icon_img("asset:/icons/search.png", 18.0)),
+                        ),
+                ),
+        )
         .child(error_banner(s.emby_error, move || refresh_emby(s)))
         .child(when(
             move || !s.selected_server.get().is_empty(),
             move || {
                 view()
-                    .gap(px(8.0))
-                    .px(px(18.0))
+                    .gap(px(6.0))
                     .pb(px(8.0))
                     .child(when(
                         move || s.emby_servers.get().len() > 1,
                         move || {
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(7.0))
-                                .child(each(
-                                    move || s.emby_servers.get(),
-                                    |server| server.name.clone(),
-                                    move |server, _| {
-                                        let item = server.get();
-                                        let name = item.name.clone();
-                                        choice_chip(
-                                            item.name.clone(),
-                                            s.selected_server,
-                                            item.name.clone(),
-                                            move || select_emby_server(s, name.clone()),
-                                        )
-                                    },
-                                ))
+                            scroll()
+                                .horizontal()
+                                .scrollbar(false)
+                                .w_full()
+                                .h(px(40.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .px(px(18.0))
+                                        .py(px(2.0))
+                                        .child(each(
+                                            move || s.emby_servers.get(),
+                                            |server| server.name.clone(),
+                                            move |server, _| {
+                                                let item = server.get();
+                                                let name = item.name.clone();
+                                                choice_chip(
+                                                    item.name.clone(),
+                                                    s.selected_server,
+                                                    item.name.clone(),
+                                                    move || select_emby_server(s, name.clone()),
+                                                )
+                                            },
+                                        )),
+                                )
                         },
                     ))
                     .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(7.0))
-                            .child(choice_chip(
-                                String::from("最近入库"),
-                                s.selected_library,
-                                String::from("latest"),
-                                move || {
-                                    let server = s.selected_server.get();
-                                    apply_emby_library(s, server, String::from("latest"));
-                                },
-                            ))
-                            .child(each(
-                                move || s.emby_libraries.get(),
-                                |library| format!("{}|{}", library.id, library.name),
-                                move |library, _| {
-                                    let item = library.get();
-                                    let server = s.selected_server.get();
-                                    let name = item.name.clone();
-                                    choice_chip(
-                                        name.clone(),
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .w_full()
+                            .h(px(40.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .px(px(18.0))
+                                    .py(px(2.0))
+                                    .child(choice_chip(
+                                        String::from("最近入库"),
                                         s.selected_library,
-                                        item.id.clone(),
+                                        String::from("latest"),
                                         move || {
-                                            apply_emby_library(
-                                                s,
-                                                server.clone(),
-                                                item.id.clone(),
-                                            );
+                                            let server = s.selected_server.get();
+                                            apply_emby_library(s, server, String::from("latest"));
                                         },
-                                    )
-                                },
-                            )),
+                                    ))
+                                    .child(each(
+                                        move || s.emby_libraries.get(),
+                                        |library| format!("{}|{}", library.id, library.name),
+                                        move |library, _| {
+                                            let item = library.get();
+                                            let server = s.selected_server.get();
+                                            let name = item.name.clone();
+                                            choice_chip(
+                                                name.clone(),
+                                                s.selected_library,
+                                                item.id.clone(),
+                                                move || {
+                                                    apply_emby_library(
+                                                        s,
+                                                        server.clone(),
+                                                        item.id.clone(),
+                                                    );
+                                                },
+                                            )
+                                        },
+                                    )),
+                            ),
                     )
             },
         ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(18.0))
-                .pb(px(10.0))
-                .child(
-                    input()
-                        .value(s.emby_query)
-                        .on_change(move |text: &str| s.emby_query.set(text.to_owned()))
-                        .on_submit(move |text: &str| run_emby_search(s, text.to_owned()))
-                        .placeholder("在媒体库中搜索…")
-                        .placeholder_color(rgb(0x9ca3af))
-                        .caret_color(rgb(ACCENT_DARK))
-                        .text_color(rgb(TEXT))
-                        .text_size(px(14.0))
-                        .w_full()
-                        .flex_1()
-                        .h(px(42.0))
-                        .rounded(px(12.0))
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(CARD))
-                        .px(px(12.0)),
+        .child(when(
+            move || s.emby_search_open.get() || s.emby_search_mode.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(18.0))
+                    .pb(px(10.0))
+                    .child(
+                        glass_input_surface(
+                            input()
+                                .value(s.emby_query)
+                                .on_change(move |text: &str| s.emby_query.set(text.to_owned()))
+                                .on_submit(move |text: &str| run_emby_search(s, text.to_owned()))
+                                .placeholder("在媒体库中搜索…")
+                                .placeholder_color(rgb(SUBTLE))
+                                .caret_color(rgb(ACCENT_DARK))
+                                .text_color(rgb(TEXT))
+                                .text_size(px(14.0))
+                                .w_full()
+                                .flex_1()
+                                .h(px(44.0))
+                                .px(px(16.0)),
+                        ),
                 )
                 .child(
-                    view()
-                        .h(px(42.0))
-                        .px(px(16.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(12.0))
-                        .bg(rgb(ACCENT))
-                        .active(|style| style.opacity(0.8))
+                    glass_primary_pill(
+                        view()
+                            .h(px(44.0))
+                            .px(px(18.0))
+                            .items_center()
+                            .justify_center(),
+                    )
+                    .opacity(move || if s.emby_loading.get() { 0.6_f32 } else { 1.0_f32 })
+                    .active(|style| style.opacity(0.82))
                         .on_press(move || {
                             let keyword = s.emby_query.get();
                             if s.emby_search_mode.get() && keyword.trim().is_empty() {
@@ -2095,8 +5708,9 @@ fn emby_screen(s: State) -> impl IntoElement {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff)),
                         ),
-                ),
-        )
+                )
+            },
+        ))
         .child(when(
             move || s.emby_search_mode.get(),
             move || {
@@ -2133,9 +5747,9 @@ fn emby_screen(s: State) -> impl IntoElement {
         .child(
             scroll().flex_1().child(
                 view()
-                    .px(px(18.0))
-                    .pb(px(24.0))
-                    .gap(px(10.0))
+                    .px(px(16.0))
+                    .pb(px(102.0))
+                    .gap(px(16.0))
                     .child(when(
                         move || {
                             s.emby_loaded.get()
@@ -2169,21 +5783,40 @@ fn emby_screen(s: State) -> impl IntoElement {
                                 && s.emby_error.get().trim().is_empty()
                         },
                         move || {
-                            empty_state(
-                                "🔎",
-                                "媒体库里没有找到",
-                                "换个关键词试试，搜索范围是全部已启用的 Emby 媒体库。",
-                            )
+                            view()
+                                .gap(px(10.0))
+                                .items_center()
+                                .child(empty_state(
+                                    "🔎",
+                                    "媒体库里没有找到",
+                                    "换个关键词试试，也可以直接去搜片订阅。",
+                                ))
+                                .child(
+                                    glass_primary_pill(
+                                        view()
+                                            .h(px(40.0))
+                                            .px(px(20.0))
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .active(|style| style.opacity(0.8))
+                                    .on_press(move || {
+                                        open_in_search(s, s.emby_search_keyword.get())
+                                    })
+                                    .child(
+                                        text("去搜片订阅")
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff)),
+                                    ),
+                                )
                         },
                     ))
                     .child(each(
-                        move || two_col_rows(s.emby_items.get()),
-                        |(first, second)| match second {
-                            Some(sec) => format!("{}##{}", emby_item_key(first), emby_item_key(sec)),
-                            None => emby_item_key(first),
-                        },
-                        move |pair, _| {
-                            let (first, second) = pair.get();
+                        move || three_col_rows(s.emby_items.get()),
+                        |row| three_col_key(row, emby_item_key),
+                        move |row, _| {
+                            let (first, second, third) = row.get();
                             view()
                                 .flex_row()
                                 .gap(px(10.0))
@@ -2191,16 +5824,29 @@ fn emby_screen(s: State) -> impl IntoElement {
                                     view()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .child(emby_grid_card(first)),
+                                        .child(emby_grid_card(s, first)),
                                 )
                                 .child(match second {
                                     Some(item) => view()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .child(emby_grid_card(item)),
+                                        .child(emby_grid_card(s, item)),
+                                    None => view().flex_1().min_w(px(0.0)),
+                                })
+                                .child(match third {
+                                    Some(item) => view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(emby_grid_card(s, item)),
                                     None => view().flex_1().min_w(px(0.0)),
                                 })
                         },
+                    ))
+                    .child(load_more_footer(
+                        s.emby_has_more,
+                        s.emby_loading_more,
+                        move || s.emby_items.get().len(),
+                        move || load_more_emby(s),
                     )),
             ),
         )
@@ -2230,14 +5876,10 @@ fn localize_media_type(raw: &str) -> String {
     }
 }
 
-fn emby_grid_card(item: EmbyCard) -> impl IntoElement {
+fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
     let mut meta_parts: Vec<String> = Vec::new();
     if !item.year.trim().is_empty() {
         meta_parts.push(item.year.clone());
-    }
-    let media_label = localize_media_type(&item.media_type);
-    if !media_label.is_empty() {
-        meta_parts.push(media_label);
     }
     let subtitle = item.subtitle.trim();
     if !subtitle.is_empty() {
@@ -2250,20 +5892,67 @@ fn emby_grid_card(item: EmbyCard) -> impl IntoElement {
             (Some(s), Some(e)) => meta_parts.push(format!("S{s}E{e}")),
             (Some(s), None) => meta_parts.push(format!("第 {s} 季")),
             (None, Some(e)) => meta_parts.push(format!("第 {e} 集")),
-            (None, None) => {}
+            (None, None) => {
+                let media_label = localize_media_type(&item.media_type);
+                if !media_label.is_empty() {
+                    meta_parts.push(media_label);
+                }
+            }
         }
     }
     let meta = meta_parts.join(" · ");
-    let rating = vote_text(item.rating);
+    let score = vote_short(item.rating);
     let progress = item
         .played_percentage
         .or(item.percent)
         .filter(|value| *value > 0.0)
         .map(|value| format!("已看 {}%", value.round() as i64));
 
-    let mut info = view().gap(px(3.0)).child(
+    let mut poster_wrap = view()
+        .relative()
+        .child(grid_poster(item.image.as_deref(), &item.title));
+    if let Some(progress_label) = progress {
+        poster_wrap = poster_wrap.child(
+            view()
+                .absolute()
+                .top(px(5.0))
+                .left(px(5.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x059669dc))
+                .child(
+                    text(progress_label)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff)),
+                ),
+        );
+    } else if item.played == Some(true) {
+        poster_wrap = poster_wrap.child(
+            view()
+                .absolute()
+                .top(px(5.0))
+                .left(px(5.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x000000ba))
+                .child(
+                    text("已看")
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff)),
+                ),
+        );
+    }
+    if !score.is_empty() {
+        poster_wrap = poster_wrap.child(poster_score_badge(score));
+    }
+
+    let mut info = view().gap(px(2.0)).child(
         text(item.title.clone())
-            .number_of_lines(2u32)
+            .number_of_lines(1u32)
             .text_size(px(13.0))
             .line_height(px(17.0))
             .font_weight(FontWeight::SEMIBOLD)
@@ -2272,40 +5961,19 @@ fn emby_grid_card(item: EmbyCard) -> impl IntoElement {
     if !meta.is_empty() {
         info = info.child(
             text(meta)
-                .number_of_lines(2u32)
+                .number_of_lines(1u32)
                 .text_size(px(11.0))
+                .line_height(px(15.0))
                 .text_color(rgb(MUTED)),
         );
     }
-    if !rating.is_empty() || progress.is_some() {
-        let mut foot = view().flex_row().items_center().gap(px(8.0));
-        if !rating.is_empty() {
-            foot = foot.child(
-                text(rating)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(AMBER)),
-            );
-        }
-        if let Some(progress) = progress {
-            foot = foot.child(
-                text(progress)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(ACCENT_DARK)),
-            );
-        }
-        info = info.child(foot);
-    }
 
+    let item_for_press = item.clone();
     view()
-        .gap(px(7.0))
-        .rounded(px(14.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .p(px(8.0))
-        .child(grid_poster(item.image.as_deref(), &item.title))
+        .gap(px(6.0))
+        .active(|style| style.opacity(0.8))
+        .on_press(move || open_emby_detail(s, item_for_press.clone()))
+        .child(poster_wrap)
         .child(info)
 }
 
@@ -2319,28 +5987,54 @@ fn search_subtitle(s: State) -> String {
             s.search_results.get().len()
         )
     } else {
-        String::from("搜索电影或剧集，添加到 MoviePilot 自动追更")
+        String::from("搜索电影或剧集，一键添加追更")
     }
 }
 
 fn search_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
-        .child(page_header(
-            "搜索订阅",
-            move || search_subtitle(s),
-            move || {
-                let keyword = s.search_query.get();
-                let keyword = if keyword.trim().is_empty() {
-                    s.search_keyword.get()
-                } else {
-                    keyword
-                };
-                if !keyword.trim().is_empty() {
-                    run_search(s, keyword);
-                }
-            },
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(18.0))
+                .pt(px(16.0))
+                .pb(px(10.0))
+                .child(header_icon_button("asset:/icons/chevron-left.png", move || {
+                    close_search(s)
+                }))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(3.0))
+                        .child(
+                            text("搜索订阅")
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT)),
+                        )
+                        .child(
+                            text(move || search_subtitle(s))
+                                .number_of_lines(1u32)
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED)),
+                        ),
+                )
+                .child(refresh_icon_button(move || {
+                    let keyword = s.search_query.get();
+                    let keyword = if keyword.trim().is_empty() {
+                        s.search_keyword.get()
+                    } else {
+                        keyword
+                    };
+                    if !keyword.trim().is_empty() {
+                        run_search(s, keyword);
+                    }
+                })),
+        )
         .child(
             view()
                 .flex_row()
@@ -2349,34 +6043,32 @@ fn search_screen(s: State) -> impl IntoElement {
                 .px(px(18.0))
                 .pb(px(10.0))
                 .child(
-                    input()
-                        .value(s.search_query)
-                        .on_change(move |text: &str| s.search_query.set(text.to_owned()))
-                        .on_submit(move |text: &str| run_search(s, text.to_owned()))
-                        .placeholder("输入片名，例如：三体")
-                        .placeholder_color(rgb(0x9ca3af))
-                        .caret_color(rgb(ACCENT_DARK))
-                        .text_color(rgb(TEXT))
-                        .text_size(px(14.0))
-                        .w_full()
-                        .flex_1()
-                        .h(px(42.0))
-                        .rounded(px(12.0))
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(CARD))
-                        .px(px(12.0)),
+                    glass_input_surface(
+                        input()
+                            .value(s.search_query)
+                            .on_change(move |text: &str| s.search_query.set(text.to_owned()))
+                            .on_submit(move |text: &str| run_search(s, text.to_owned()))
+                            .placeholder("输入片名，例如：三体")
+                            .placeholder_color(rgb(SUBTLE))
+                            .caret_color(rgb(ACCENT_DARK))
+                            .text_color(rgb(TEXT))
+                            .text_size(px(14.0))
+                            .w_full()
+                            .flex_1()
+                            .h(px(44.0))
+                            .px(px(16.0)),
+                    ),
                 )
                 .child(
-                    view()
-                        .h(px(42.0))
-                        .px(px(16.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(12.0))
-                        .bg(rgb(ACCENT))
-                        .opacity(move || if s.search_loading.get() { 0.6_f32 } else { 1.0_f32 })
-                        .active(|style| style.opacity(0.8))
+                    glass_primary_pill(
+                        view()
+                            .h(px(44.0))
+                            .px(px(18.0))
+                            .items_center()
+                            .justify_center(),
+                    )
+                    .opacity(move || if s.search_loading.get() { 0.6_f32 } else { 1.0_f32 })
+                    .active(|style| style.opacity(0.82))
                         .on_press(move || {
                             if !s.search_loading.get() {
                                 run_search(s, s.search_query.get());
@@ -2415,7 +6107,7 @@ fn search_screen(s: State) -> impl IntoElement {
             scroll().flex_1().child(
                 view()
                     .px(px(18.0))
-                    .pb(px(24.0))
+                    .pb(px(102.0))
                     .gap(px(10.0))
                     .child(when(
                         move || !s.search_searched.get(),
@@ -2455,56 +6147,55 @@ fn search_screen(s: State) -> impl IntoElement {
 }
 
 fn search_how_to(s: State) -> impl IntoElement {
-    view()
-        .gap(px(10.0))
-        .rounded(px(16.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .px(px(16.0))
-        .py(px(16.0))
-        .child(
-            text("怎么用")
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT)),
-        )
-        .child(
-            text("输入片名搜索电影或剧集，选择季数后一键添加到 MoviePilot 自动追更。")
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(rgb(MUTED)),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(quick_search_chip(s, "三体"))
-                .child(quick_search_chip(s, "沙丘"))
-                .child(quick_search_chip(s, "繁花")),
-        )
+    glass_surface(
+        view()
+            .gap(px(10.0))
+            .rounded(px(20.0))
+            .px(px(16.0))
+            .py(px(16.0)),
+    )
+    .child(
+        text("怎么用")
+            .text_size(px(14.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(TEXT)),
+    )
+    .child(
+        text("输入片名搜索电影或剧集，选择季数后一键添加到 MoviePilot 自动追更。")
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(rgb(MUTED)),
+    )
+    .child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(quick_search_chip(s, "三体"))
+            .child(quick_search_chip(s, "沙丘"))
+            .child(quick_search_chip(s, "繁花")),
+    )
 }
 
 fn quick_search_chip(s: State, keyword: &'static str) -> impl IntoElement {
-    view()
-        .px(px(12.0))
-        .py(px(7.0))
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(0xf9fafb))
-        .active(|style| style.opacity(0.7))
-        .on_press(move || {
-            s.search_query.set(String::from(keyword));
-            run_search(s, String::from(keyword));
-        })
-        .child(
-            text(keyword)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_DARK)),
-        )
+    glass_secondary_pill(
+        view()
+            .h(px(32.0))
+            .px(px(14.0))
+            .items_center()
+            .justify_center(),
+    )
+    .active(|style| style.opacity(0.72))
+    .on_press(move || {
+        s.search_query.set(String::from(keyword));
+        run_search(s, String::from(keyword));
+    })
+    .child(
+        text(keyword)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(ACCENT_DARK)),
+    )
 }
 
 fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
@@ -2514,6 +6205,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         .unwrap_or(1)
         .clamp(1, 30);
     let selected_season = signal(1_i64);
+    let show_seasons = signal(false);
     let busy = signal(false);
     let feedback = signal(String::new());
     let feedback_ok = signal(true);
@@ -2547,16 +6239,26 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         );
     }
 
+    let cand_for_title = candidate.clone();
+    let cand_for_poster = candidate.clone();
+    let cand_for_detail = candidate.clone();
+    let cand_for_button = candidate.clone();
+
     let mut info = view()
         .flex_1()
         .gap(px(5.0))
         .child(
-            text(candidate.title.clone())
-                .number_of_lines(2u32)
-                .text_size(px(15.0))
-                .line_height(px(20.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT)),
+            view()
+                .active(|style| style.opacity(0.75))
+                .on_press(move || open_candidate_detail(s, cand_for_title.clone()))
+                .child(
+                    text(candidate.title.clone())
+                        .number_of_lines(2u32)
+                        .text_size(px(15.0))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT)),
+                ),
         )
         .child(meta_row);
     if !candidate.overview.trim().is_empty() {
@@ -2568,139 +6270,219 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .text_color(rgb(MUTED)),
         );
     }
-    if is_tv && season_count > 1 {
-        info = info.child(
-            view()
-                .gap(px(4.0))
+
+    let mut action_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .pt(px(2.0))
+        .child(
+            glass_primary_pill(
+                view()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .items_center()
+                    .justify_center(),
+            )
+            .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
+            .active(|style| style.opacity(0.82))
+                .on_press(move || {
+                    if busy.get() {
+                        return;
+                    }
+                    let season = if is_tv {
+                        Some(selected_season.get())
+                    } else {
+                        None
+                    };
+                    subscribe_candidate(
+                        s,
+                        cand_for_button.clone(),
+                        season,
+                        busy,
+                        feedback,
+                        feedback_ok,
+                    );
+                })
                 .child(
-                    text("选择季数")
-                        .text_size(px(11.0))
-                        .text_color(rgb(MUTED)),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(5.0))
-                        .child(each(
-                            move || (1..=season_count).collect::<Vec<i64>>(),
-                            |season| season.to_string(),
-                            move |season, _| {
-                                let season_number = season.get();
-                                view()
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(999.0))
-                                    .border_1()
-                                    .border_color(move || {
-                                        if selected_season.get() == season_number {
-                                            rgb(ACCENT)
-                                        } else {
-                                            rgb(BORDER)
-                                        }
-                                    })
-                                    .bg(move || {
-                                        if selected_season.get() == season_number {
-                                            rgb(ACCENT)
-                                        } else {
-                                            rgb(CARD)
-                                        }
-                                    })
-                                    .active(|style| style.opacity(0.7))
-                                    .on_press(move || selected_season.set(season_number))
-                                    .child(
-                                        text(format!("第 {season_number} 季"))
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                if selected_season.get() == season_number {
-                                                    rgb(0xffffff)
-                                                } else {
-                                                    rgb(TEXT)
-                                                }
-                                            }),
-                                    )
-                            },
-                        )),
+                    text(move || {
+                        if busy.get() {
+                            String::from("提交中…")
+                        } else if is_tv && season_count > 1 {
+                            format!("订阅第 {} 季", selected_season.get())
+                        } else {
+                            String::from("订阅")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff)),
                 ),
+        );
+
+    if is_tv && season_count > 1 {
+        action_row = action_row.child(
+            view()
+                .h(px(32.0))
+                .pl(px(12.0))
+                .pr(px(9.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(move || {
+                    if show_seasons.get() {
+                        rgba(0x10b98177)
+                    } else {
+                        rgba(0x0f172a18)
+                    }
+                })
+                .bg(move || {
+                    if show_seasons.get() {
+                        rgba(0xd1fae5d9)
+                    } else {
+                        rgba(0xffffffdc)
+                    }
+                })
+                .shadow_sm()
+                .inset_shadow_xs()
+                .active(|style| style.opacity(0.75))
+                .on_press(move || show_seasons.set(!show_seasons.get()))
+                .child(
+                    text(move || {
+                        if show_seasons.get() {
+                            String::from("收起选季")
+                        } else {
+                            String::from("选季")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if show_seasons.get() {
+                            rgb(ACCENT_DARK)
+                        } else {
+                            rgb(TEXT)
+                        }
+                    }),
+                )
+                .child(when(
+                    move || show_seasons.get(),
+                    move || icon_img("asset:/icons/chevron-up.png", 12.0),
+                ))
+                .child(when(
+                    move || !show_seasons.get(),
+                    move || icon_img("asset:/icons/chevron-down.png", 12.0),
+                )),
         );
     }
 
-    let candidate_for_button = candidate.clone();
-    info = info
-        .child(
+    action_row = action_row.child(
+        glass_secondary_pill(
             view()
-                .pt(px(2.0))
-                .child(
-                    view()
-                        .h(px(38.0))
-                        .px(px(16.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(10.0))
-                        .bg(rgb(ACCENT))
-                        .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
-                        .active(|style| style.opacity(0.8))
-                        .on_press(move || {
-                            if busy.get() {
-                                return;
-                            }
-                            let season = if is_tv {
-                                Some(selected_season.get())
-                            } else {
-                                None
-                            };
-                            subscribe_candidate(
-                                s,
-                                candidate_for_button.clone(),
-                                season,
-                                busy,
-                                feedback,
-                                feedback_ok,
-                            );
-                        })
-                        .child(
-                            text(move || {
-                                if busy.get() {
-                                    String::from("处理中…")
-                                } else if is_tv && season_count > 1 {
-                                    format!("订阅第 {} 季", selected_season.get())
-                                } else {
-                                    String::from("添加订阅")
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff)),
-                        ),
-                ),
+                .h(px(32.0))
+                .px(px(13.0))
+                .items_center()
+                .justify_center(),
         )
-        .child(when(
-            move || !feedback.get().trim().is_empty(),
+        .active(|style| style.opacity(0.75))
+        .on_press(move || open_candidate_detail(s, cand_for_detail.clone()))
+        .child(
+            text("详情")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT)),
+        ),
+    );
+
+    info = info.child(action_row);
+
+    if is_tv && season_count > 1 {
+        info = info.child(when(
+            move || show_seasons.get(),
             move || {
-                text(move || feedback.get())
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if feedback_ok.get() {
-                            rgb(ACCENT_DARK)
-                        } else {
-                            rgb(DANGER)
-                        }
-                    })
+                view()
+                    .pt(px(4.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .child(each(
+                        move || (1..=season_count).collect::<Vec<i64>>(),
+                        |season| season.to_string(),
+                        move |season, _| {
+                            let season_number = season.get();
+                            view()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if selected_season.get() == season_number {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(BORDER)
+                                    }
+                                })
+                                .bg(move || {
+                                    if selected_season.get() == season_number {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(CARD)
+                                    }
+                                })
+                                .active(|style| style.opacity(0.7))
+                                .on_press(move || selected_season.set(season_number))
+                                .child(
+                                    text(format!("第 {season_number} 季"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if selected_season.get() == season_number {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(TEXT)
+                                            }
+                                        }),
+                                )
+                        },
+                    ))
             },
         ));
+    }
 
-    view()
-        .flex_row()
-        .gap(px(12.0))
-        .rounded(px(16.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .p(px(12.0))
-        .child(poster_box(candidate.poster.as_deref(), 84.0, 126.0))
-        .child(info)
+    info = info.child(when(
+        move || !feedback.get().trim().is_empty(),
+        move || {
+            text(move || feedback.get())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if feedback_ok.get() {
+                        rgb(ACCENT_DARK)
+                    } else {
+                        rgb(DANGER)
+                    }
+                })
+        },
+    ));
+
+    glass_list_card(
+        view()
+            .flex_row()
+            .gap(px(12.0))
+            .rounded(px(20.0))
+            .p(px(12.0)),
+    )
+    .child(
+        view()
+            .active(|style| style.opacity(0.82))
+            .on_press(move || open_candidate_detail(s, cand_for_poster.clone()))
+            .child(poster_box(candidate.poster.as_deref(), 82.0, 122.0)),
+    )
+    .child(info)
 }
 
 // ---------- Profile screen ----------
@@ -2733,28 +6515,27 @@ fn profile_stat_card(
     label: impl IntoReactive<SharedString> + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    view()
-        .flex_1()
-        .gap(px(4.0))
-        .rounded(px(16.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .px(px(14.0))
-        .py(px(14.0))
-        .active(|style| style.opacity(0.75))
-        .on_press(on_press)
-        .child(
-            text(value)
-                .text_size(px(22.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT)),
-        )
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .text_color(rgb(MUTED)),
-        )
+    glass_surface(
+        view()
+            .flex_1()
+            .gap(px(4.0))
+            .rounded(px(20.0))
+            .px(px(15.0))
+            .py(px(15.0)),
+    )
+    .active(|style| style.opacity(0.75))
+    .on_press(on_press)
+    .child(
+        text(value)
+            .text_size(px(22.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(TEXT)),
+    )
+    .child(
+        text(label)
+            .text_size(px(12.0))
+            .text_color(rgb(MUTED)),
+    )
 }
 
 fn profile_info_row(
@@ -2785,117 +6566,124 @@ fn profile_info_row(
 fn wechat_account(s: State) -> impl IntoElement {
     let confirming = signal(false);
     let error = signal(String::new());
-    view()
-        .gap(px(8.0))
-        .rounded(px(16.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .px(px(16.0))
-        .py(px(14.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("微信一键登录")
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT)),
-                )
-                .child(
+    glass_surface(
+        view()
+            .gap(px(10.0))
+            .rounded(px(20.0))
+            .px(px(16.0))
+            .py(px(15.0)),
+    )
+    .child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                text("微信一键登录")
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT)),
+            )
+            .child(
+                view()
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgba(0x10b98144))
+                    .bg(rgba(0xd1fae5cc))
+                    .child(
+                        text("已开启")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT_DARK)),
+                    ),
+            ),
+    )
+    .child(
+        text(move || {
+            if confirming.get() {
+                "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。"
+            } else {
+                "下次打开免绑定码登录；退出登录会保留微信关联。"
+            }
+        })
+        .text_size(px(12.0))
+        .line_height(px(18.0))
+        .text_color(rgb(MUTED)),
+    )
+    .child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                glass_danger_pill(
                     view()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(ACCENT_SOFT))
-                        .child(
-                            text("已开启")
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ACCENT_DARK)),
-                        ),
-                ),
-        )
-        .child(
-            text(move || {
-                if confirming.get() {
-                    "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。"
-                } else {
-                    "下次打开免绑定码登录；退出登录会保留微信关联。"
-                }
-            })
-            .text_size(px(12.0))
-            .line_height(px(18.0))
-            .text_color(rgb(MUTED)),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .py(px(6.0))
-                        .active(|style| style.opacity(0.6))
-                        .on_press(move || {
-                            if s.logout_busy.get() {
-                                return;
-                            }
-                            if !confirming.get() {
-                                confirming.set(true);
-                                return;
-                            }
-                            s.logout_busy.set(true);
-                            error.set(String::new());
-                            let token = s.token.get();
-                            let _ = spawn(async move {
-                                match api::unlink(&token).await {
-                                    Ok(_) => clear_session(s),
-                                    Err(err) if err.unauthorized => {
-                                        handle_unauthorized(s, err);
-                                    }
-                                    Err(err) => {
-                                        s.logout_busy.set(false);
-                                        error.set(err.message);
-                                    }
-                                }
-                            });
-                        })
-                        .child(
-                            text(move || {
-                                if confirming.get() {
-                                    "确认解除"
-                                } else {
-                                    "解除微信关联"
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(DANGER)),
-                        ),
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .items_center()
+                        .justify_center(),
                 )
-                .child(when(
-                    move || confirming.get(),
-                    move || {
-                        text_link("取消", move || {
-                            if !s.logout_busy.get() {
-                                confirming.set(false);
-                                error.set(String::new());
+                .active(|style| style.opacity(0.7))
+                .on_press(move || {
+                    if s.logout_busy.get() {
+                        return;
+                    }
+                    if !confirming.get() {
+                        confirming.set(true);
+                        return;
+                    }
+                    s.logout_busy.set(true);
+                    error.set(String::new());
+                    let token = s.token.get();
+                    let _ = spawn(async move {
+                        match api::unlink(&token).await {
+                            Ok(_) => clear_session(s),
+                            Err(err) if err.unauthorized => {
+                                handle_unauthorized(s, err);
                             }
-                        })
-                    },
-                )),
-        )
-        .child(when(
-            move || !error.get().is_empty(),
-            move || {
-                text(move || error.get())
+                            Err(err) => {
+                                s.logout_busy.set(false);
+                                error.set(err.message);
+                            }
+                        }
+                    });
+                })
+                .child(
+                    text(move || {
+                        if confirming.get() {
+                            "确认解除"
+                        } else {
+                            "解除微信关联"
+                        }
+                    })
                     .text_size(px(12.0))
-                    .text_color(rgb(DANGER))
-            },
-        ))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(DANGER)),
+                ),
+            )
+            .child(when(
+                move || confirming.get(),
+                move || {
+                    text_link("取消", move || {
+                        if !s.logout_busy.get() {
+                            confirming.set(false);
+                            error.set(String::new());
+                        }
+                    })
+                },
+            )),
+    )
+    .child(when(
+        move || !error.get().is_empty(),
+        move || {
+            text(move || error.get())
+                .text_size(px(12.0))
+                .text_color(rgb(DANGER))
+        },
+    ))
 }
 
 fn profile_screen(s: State) -> impl IntoElement {
@@ -2904,6 +6692,7 @@ fn profile_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
         .child(page_header(
+            s,
             "我的",
             move || {
                 if s.profile_loading.get() {
@@ -2919,18 +6708,17 @@ fn profile_screen(s: State) -> impl IntoElement {
             scroll().flex_1().child(
                 view()
                     .px(px(18.0))
-                    .pb(px(28.0))
+                    .pb(px(108.0))
                     .gap(px(12.0))
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(14.0))
-                            .rounded(px(18.0))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(CARD))
-                            .p(px(16.0))
+                        glass_surface(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(14.0))
+                                .rounded(px(22.0))
+                                .p(px(16.0)),
+                        )
                             .child(
                                 view()
                                     .h(px(54.0))
@@ -2939,7 +6727,12 @@ fn profile_screen(s: State) -> impl IntoElement {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(999.0))
-                                    .bg(rgb(ACCENT))
+                                    .border_1()
+                                    .border_color(rgba(0x6ee7b799))
+                                    .bg_linear_to_b()
+                                    .gradient_from(rgba(0x10b981f0))
+                                    .gradient_to(rgba(0x047857fa))
+                                    .shadow_sm()
                                     .child(
                                         text(move || {
                                             s.user
@@ -3056,9 +6849,14 @@ fn profile_screen(s: State) -> impl IntoElement {
                             .flex_row()
                             .gap(px(10.0))
                             .child(profile_stat_card(
-                                move || s.subs.get().len().to_string(),
+                                move || {
+                                    s.subs_total
+                                        .get()
+                                        .max(s.subs.get().len() as i64)
+                                        .to_string()
+                                },
                                 "当前订阅",
-                                move || s.tab.set(Tab::Subscriptions),
+                                move || switch_main_tab(s, Tab::Subscriptions),
                             ))
                             .child(profile_stat_card(
                                 move || {
@@ -3076,7 +6874,7 @@ fn profile_screen(s: State) -> impl IntoElement {
                                     }
                                 },
                                 move || {
-                                    s.tab.set(Tab::Emby);
+                                    switch_main_tab(s, Tab::Emby);
                                     if !s.emby_loaded.get() {
                                         load_emby_initial(s);
                                     }
@@ -3084,66 +6882,65 @@ fn profile_screen(s: State) -> impl IntoElement {
                             )),
                     )
                     .child(
-                        view()
-                            .rounded(px(16.0))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(CARD))
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .child(
-                                view().pb(px(4.0)).child(
-                                    text("账号信息")
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT)),
-                                ),
-                            )
-                            .child(profile_info_row(
-                                "Emby 账号",
-                                move || match s.user.get() {
-                                    Some(user) if is_real_emby_user(&user) => user.username,
-                                    _ => String::from("未绑定（白名单模式）"),
-                                },
-                                move || false,
-                            ))
-                            .child(view().h(px(1.0)).w_full().bg(rgb(0xf3f4f6)))
-                            .child(profile_info_row(
-                                "媒体服务器",
-                                move || {
-                                    let server = resolved_server_name(s);
-                                    if server.is_empty() {
-                                        String::from("进入媒体库后同步")
-                                    } else {
-                                        server
-                                    }
-                                },
-                                move || false,
-                            ))
-                            .child(view().h(px(1.0)).w_full().bg(rgb(0xf3f4f6)))
-                            .child(profile_info_row(
-                                "授权方式",
-                                move || {
-                                    if s.user.get().as_ref().is_some_and(is_real_emby_user) {
-                                        String::from("Emby 账号关联")
-                                    } else {
-                                        String::from("公众号白名单")
-                                    }
-                                },
-                                move || false,
-                            ))
-                            .child(view().h(px(1.0)).w_full().bg(rgb(0xf3f4f6)))
-                            .child(profile_info_row(
-                                "登录方式",
-                                move || {
-                                    if s.user.get().is_some_and(|u| u.wechat_linked) {
-                                        String::from("微信一键登录")
-                                    } else {
-                                        String::from("绑定码登录")
-                                    }
-                                },
-                                move || s.user.get().is_some_and(|u| u.wechat_linked),
-                            )),
+                        glass_surface(
+                            view()
+                                .rounded(px(20.0))
+                                .px(px(16.0))
+                                .py(px(12.0)),
+                        )
+                        .child(
+                            view().pb(px(4.0)).child(
+                                text("账号信息")
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT)),
+                            ),
+                        )
+                        .child(profile_info_row(
+                            "Emby 账号",
+                            move || match s.user.get() {
+                                Some(user) if is_real_emby_user(&user) => user.username,
+                                _ => String::from("未绑定（白名单模式）"),
+                            },
+                            move || false,
+                        ))
+                        .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a0f)))
+                        .child(profile_info_row(
+                            "媒体服务器",
+                            move || {
+                                let server = resolved_server_name(s);
+                                if server.is_empty() {
+                                    String::from("进入媒体库后同步")
+                                } else {
+                                    server
+                                }
+                            },
+                            move || false,
+                        ))
+                        .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a0f)))
+                        .child(profile_info_row(
+                            "授权方式",
+                            move || {
+                                if s.user.get().as_ref().is_some_and(is_real_emby_user) {
+                                    String::from("Emby 账号关联")
+                                } else {
+                                    String::from("公众号白名单")
+                                }
+                            },
+                            move || false,
+                        ))
+                        .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a0f)))
+                        .child(profile_info_row(
+                            "登录方式",
+                            move || {
+                                if s.user.get().is_some_and(|u| u.wechat_linked) {
+                                    String::from("微信一键登录")
+                                } else {
+                                    String::from("绑定码登录")
+                                }
+                            },
+                            move || s.user.get().is_some_and(|u| u.wechat_linked),
+                        )),
                     )
                     .child(when(
                         move || s.user.get().is_some_and(|user| user.wechat_linked),
@@ -3152,47 +6949,44 @@ fn profile_screen(s: State) -> impl IntoElement {
                     .child(when(
                         move || s.user.get().is_some_and(|user| !user.wechat_linked),
                         move || {
-                            view()
-                                .gap(px(6.0))
-                                .rounded(px(16.0))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(CARD))
-                                .px(px(16.0))
-                                .py(px(14.0))
-                                .child(
-                                    text("未开启微信一键登录")
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT)),
-                                )
-                                .child(
-                                    text("退出后选择「绑定微信并登录」，下次打开即可免绑定码直接登录。")
-                                        .text_size(px(12.0))
-                                        .line_height(px(18.0))
-                                        .text_color(rgb(MUTED)),
-                                )
+                            glass_surface(
+                                view()
+                                    .gap(px(6.0))
+                                    .rounded(px(20.0))
+                                    .px(px(16.0))
+                                    .py(px(14.0)),
+                            )
+                            .child(
+                                text("未开启微信一键登录")
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT)),
+                            )
+                            .child(
+                                text("退出后选择「绑定微信并登录」，下次打开即可免绑定码直接登录。")
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(rgb(MUTED)),
+                            )
                         },
                     ))
                     .child(
-                        view()
-                            .h(px(46.0))
-                            .w_full()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(12.0))
-                            .border_1()
-                            .border_color(rgb(0xfecaca))
-                            .bg(rgb(CARD))
-                            .opacity(move || if s.logout_busy.get() { 0.55_f32 } else { 1.0_f32 })
-                            .active(|style| style.opacity(0.7))
-                            .on_press(move || do_logout(s))
-                            .child(
-                                text("退出登录")
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(DANGER)),
-                            ),
+                        glass_danger_pill(
+                            view()
+                                .h(px(46.0))
+                                .w_full()
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .opacity(move || if s.logout_busy.get() { 0.55_f32 } else { 1.0_f32 })
+                        .active(|style| style.opacity(0.75))
+                        .on_press(move || do_logout(s))
+                        .child(
+                            text("退出登录")
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(DANGER)),
+                        ),
                     )
                     .child(
                         view().items_center().pt(px(4.0)).child(

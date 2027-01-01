@@ -63,7 +63,15 @@ pub fn item(item: &MountItem) -> Option<Value> {
             round(frame.size.width.0),
             round(frame.size.height.0)
         ]),
-        MountItem::ViewStyle { id, style } => json!(["s", id, css(style)]),
+        MountItem::ViewStyle { id, style } => {
+            let bl = round(style.borders.widths.left.0);
+            let bt = round(style.borders.widths.top.0);
+            if bl > 0.0 || bt > 0.0 {
+                json!(["s", id, css(style), [bl, bt]])
+            } else {
+                json!(["s", id, css(style)])
+            }
+        }
         MountItem::Text {
             id,
             layout,
@@ -301,8 +309,11 @@ pub fn css(style: &ViewStyle) -> String {
     if style.overflow_hidden {
         out.push_str("overflow:hidden;");
     }
+    // Every NSH node is positioned absolutely by Taffy, so `display:none`
+    // keeps layout intact while also hiding native Mini Program inputs and
+    // scroll views inside inactive keep-alive subtrees.
     if style.hidden {
-        out.push_str("visibility:hidden;");
+        out.push_str("display:none;");
     }
     crate::effects::write(&mut out, style);
     out
@@ -368,5 +379,27 @@ mod tests {
     fn image_sources() {
         assert_eq!(image_src("asset:/img/a.png"), "/assets/img/a.png");
         assert_eq!(image_src("https://x.dev/a.png"), "https://x.dev/a.png");
+    }
+
+    #[test]
+    fn border_origin_offset_emitted_when_bordered() {
+        let plain = item(&MountItem::ViewStyle {
+            id: 2,
+            style: Box::new(ViewStyle::default()),
+        })
+        .unwrap();
+        assert_eq!(plain, json!(["s", 2, ""]));
+
+        let mut style = ViewStyle::default();
+        style.borders.widths.left = Points(1.0);
+        style.borders.widths.top = Points(2.0);
+        let bordered = item(&MountItem::ViewStyle {
+            id: 3,
+            style: Box::new(style),
+        })
+        .unwrap();
+        assert_eq!(bordered[0], "s");
+        assert_eq!(bordered[1], 3);
+        assert_eq!(bordered[3], json!([1.0, 2.0]));
     }
 }

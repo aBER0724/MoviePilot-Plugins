@@ -176,12 +176,20 @@ fn package(app: &Path, out: &Path, options: &Options) -> anyhow::Result<()> {
     runner::write(&runner, &rust_app)?;
     let module = runner::build(&runner, options.verbose)?;
     wasm::check(&wasm::imports(&std::fs::read(&module)?)?)?;
-    let assets = app.join(".nsh/miniprogram/build/assets");
+    let build_assets = app.join(".nsh/miniprogram/build/assets");
+    let app_assets = app.join("assets");
+    let assets = if build_assets.is_dir() {
+        Some(build_assets.as_path())
+    } else if app_assets.is_dir() {
+        Some(app_assets.as_path())
+    } else {
+        None
+    };
     project::write(
         out,
         &config,
         &module,
-        assets.is_dir().then_some(assets.as_path()),
+        assets,
         options.appid.as_deref(),
     )
 }

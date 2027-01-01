@@ -88,6 +88,7 @@ pub struct Candidate {
     pub backdrop: Option<String>,
     pub overview: String,
     pub vote: Option<f64>,
+    pub release_date: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -103,6 +104,98 @@ pub struct TrendingData {
     pub items: Vec<Candidate>,
     pub category: String,
     pub page: i64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CalendarDay {
+    pub weekday: i64,
+    pub label: String,
+    pub short_label: String,
+    pub date: String,
+    pub day_num: i64,
+    pub is_today: bool,
+    pub items: Vec<Candidate>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CalendarData {
+    pub today_weekday: i64,
+    pub days: Vec<CalendarDay>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SeasonInfo {
+    pub season_number: i64,
+    pub name: String,
+    pub episode_count: Option<i64>,
+    pub air_date: String,
+    pub overview: String,
+    pub poster: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CreditPerson {
+    pub name: String,
+    pub role: String,
+    pub kind: String,
+    pub avatar: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct EpisodeInfo {
+    pub episode_number: i64,
+    pub name: String,
+    pub still: Option<String>,
+    pub air_date: String,
+    pub runtime: Option<i64>,
+    pub overview: String,
+    pub vote: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MediaDetail {
+    pub title: String,
+    pub original_title: String,
+    pub year: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub media_source: String,
+    pub media_id: String,
+    pub tmdb_id: Option<i64>,
+    pub imdb_id: String,
+    pub douban_id: String,
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub vote: Option<f64>,
+    pub vote_count: Option<i64>,
+    pub overview: String,
+    pub release_date: String,
+    pub runtime: Option<i64>,
+    pub status: String,
+    pub tagline: String,
+    pub original_language: String,
+    pub languages: Vec<String>,
+    pub studios: Vec<String>,
+    pub genres: Vec<String>,
+    pub countries: Vec<String>,
+    pub actors: Vec<String>,
+    pub directors: Vec<String>,
+    pub crew: Vec<CreditPerson>,
+    pub credits: Vec<CreditPerson>,
+    pub in_library: bool,
+    pub subscribed: bool,
+    pub number_of_seasons: Option<i64>,
+    pub number_of_episodes: Option<i64>,
+    pub selected_season: Option<i64>,
+    pub seasons: Vec<SeasonInfo>,
+    pub episodes: Vec<EpisodeInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -179,6 +272,8 @@ pub struct ItemsData {
 pub struct ListData {
     pub items: Vec<EmbyCard>,
     pub keyword: Option<String>,
+    pub count: Option<i64>,
+    pub has_more: bool,
 }
 
 pub fn image_url(path: Option<&str>) -> Option<String> {
@@ -284,10 +379,15 @@ pub async fn me(token: &str) -> Result<User, ApiError> {
     request(Some(token), "/api/me", "GET", None).await
 }
 
-pub async fn fetch_subscriptions(token: &str) -> Result<SubscriptionsData, ApiError> {
+pub async fn fetch_subscriptions(
+    token: &str,
+    page: i64,
+    count: i64,
+) -> Result<SubscriptionsData, ApiError> {
+    let query = format!("page={}&count={}", page.max(1), count.clamp(1, 100));
     request(
         Some(token),
-        "/api/subscriptions?page=1&count=100",
+        &format!("/api/subscriptions?{query}"),
         "GET",
         None,
     )
@@ -297,15 +397,67 @@ pub async fn fetch_subscriptions(token: &str) -> Result<SubscriptionsData, ApiEr
 pub async fn fetch_trending(
     token: &str,
     category: &str,
+    page: i64,
     refresh: bool,
 ) -> Result<TrendingData, ApiError> {
-    let mut query = format!("category={}&page=1", url_encode(category));
+    let mut query = format!(
+        "category={}&page={}",
+        url_encode(category),
+        page.clamp(1, 10)
+    );
     if refresh {
         query.push_str("&refresh=1");
     }
     request(
         Some(token),
         &format!("/api/media/trending?{query}"),
+        "GET",
+        None,
+    )
+    .await
+}
+
+pub async fn fetch_calendar(token: &str, refresh: bool) -> Result<CalendarData, ApiError> {
+    let path = if refresh {
+        "/api/media/calendar?refresh=1"
+    } else {
+        "/api/media/calendar"
+    };
+    request(Some(token), path, "GET", None).await
+}
+
+pub async fn fetch_media_detail(
+    token: &str,
+    media_source: &str,
+    media_id: &str,
+    media_type: &str,
+    title: &str,
+    year: &str,
+    season: Option<i64>,
+) -> Result<MediaDetail, ApiError> {
+    let mut parts: Vec<String> = Vec::new();
+    if !media_source.trim().is_empty() {
+        parts.push(format!("media_source={}", url_encode(media_source.trim())));
+    }
+    if !media_id.trim().is_empty() {
+        parts.push(format!("media_id={}", url_encode(media_id.trim())));
+    }
+    if !media_type.trim().is_empty() {
+        parts.push(format!("type={}", url_encode(media_type.trim())));
+    }
+    if !title.trim().is_empty() {
+        parts.push(format!("title={}", url_encode(title.trim())));
+    }
+    if !year.trim().is_empty() {
+        parts.push(format!("year={}", url_encode(year.trim())));
+    }
+    if let Some(season_num) = season.filter(|v| *v > 0) {
+        parts.push(format!("season={season_num}"));
+    }
+    let query = parts.join("&");
+    request(
+        Some(token),
+        &format!("/api/media/detail?{query}"),
         "GET",
         None,
     )
@@ -347,8 +499,9 @@ pub async fn fetch_emby_libraries(token: &str) -> Result<LibrariesData, ApiError
 pub async fn fetch_emby_latest(
     token: &str,
     server: Option<&str>,
+    count: i64,
 ) -> Result<ListData, ApiError> {
-    let mut query = String::from("count=24");
+    let mut query = format!("count={}", count.clamp(1, 100));
     if let Some(server) = server.filter(|value| !value.is_empty()) {
         query.push_str("&server=");
         query.push_str(&url_encode(server));
@@ -366,11 +519,15 @@ pub async fn fetch_emby_items(
     token: &str,
     server: &str,
     library_id: &str,
+    start: i64,
+    limit: i64,
 ) -> Result<ItemsData, ApiError> {
     let query = format!(
-        "server={}&library_id={}&start=0&limit=30",
+        "server={}&library_id={}&start={}&limit={}",
         url_encode(server),
-        url_encode(library_id)
+        url_encode(library_id),
+        start.max(0),
+        limit.clamp(1, 100)
     );
     request(
         Some(token),

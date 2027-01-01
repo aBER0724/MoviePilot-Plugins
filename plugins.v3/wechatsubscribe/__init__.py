@@ -16,6 +16,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urlencode, urlparse
@@ -56,7 +57,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -82,6 +83,8 @@ class WechatSubscribe(_PluginBase):
     PORTAL_MAX_SESSIONS = 300
     PORTAL_TRENDING_CACHE_TTL = 600.0
     PORTAL_TRENDING_LIMIT = 24
+    PORTAL_CALENDAR_CACHE_TTL = 900.0
+    PORTAL_DETAIL_CACHE_TTL = 600.0
     PORTAL_API_PREFIX = "/api/v1/plugin/WechatSubscribe"
     USERNAME = "公众号订阅"
     WECHAT_API_BASE = "https://api.weixin.qq.com"
@@ -130,6 +133,10 @@ class WechatSubscribe(_PluginBase):
         self._portal_secret_cache: Optional[str] = None
         self._portal_trending_cache: Dict[
             Tuple[str, int], Tuple[float, List[Dict[str, Any]]]
+        ] = {}
+        self._portal_calendar_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._portal_detail_cache: Dict[
+            Tuple[str, str, str], Tuple[float, Dict[str, Any]]
         ] = {}
         self._access_token: Optional[str] = None
         self._access_token_expire_at: float = 0.0
@@ -838,6 +845,8 @@ class WechatSubscribe(_PluginBase):
             self._portal_api("/portal/api/me", "GET", self.api_portal_me, "门户当前登录用户"),
             self._portal_api("/portal/api/subscriptions", "GET", self.api_portal_subscriptions, "门户订阅列表"),
             self._portal_api("/portal/api/media/trending", "GET", self.api_portal_media_trending, "门户热门影视"),
+            self._portal_api("/portal/api/media/calendar", "GET", self.api_portal_media_calendar, "门户追剧日历"),
+            self._portal_api("/portal/api/media/detail", "GET", self.api_portal_media_detail, "门户影视详情"),
             self._portal_api("/portal/api/media/search", "POST", self.api_portal_media_search, "门户媒体搜索"),
             self._portal_api("/portal/api/media/subscribe", "POST", self.api_portal_media_subscribe, "门户添加订阅"),
             self._portal_api("/portal/api/emby/libraries", "GET", self.api_portal_emby_libraries, "门户 Emby 媒体库"),
@@ -1476,13 +1485,24 @@ class WechatSubscribe(_PluginBase):
 
     @staticmethod
     def _media_source(value: Any) -> Optional[MediaSource]:
-        """将枚举或字符串规范化为 MediaSource。"""
+        """将枚举或字符串（含常见小写别名）规范化为 MediaSource。"""
         if isinstance(value, MediaSource):
             return value
         if value is None:
             return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        aliases = {
+            "tmdb": MediaSource.TMDB,
+            "themoviedb": MediaSource.TMDB,
+            "douban": MediaSource.Douban,
+            "bangumi": MediaSource.Bangumi,
+        }
+        if raw.lower() in aliases:
+            return aliases[raw.lower()]
         try:
-            return MediaSource(value)
+            return MediaSource(raw)
         except (TypeError, ValueError):
             return None
 
@@ -3011,6 +3031,9 @@ class WechatSubscribe(_PluginBase):
             vote = float(vote_raw) if vote_raw not in (None, "") else None
         except (TypeError, ValueError):
             vote = None
+        release_date = str(
+            data.get("first_air_date") or data.get("release_date") or ""
+        ).strip()
         return {
             "title": title,
             "year": year,
@@ -3022,6 +3045,7 @@ class WechatSubscribe(_PluginBase):
             "backdrop": self._portal_image_url(backdrop) if backdrop else None,
             "overview": str(data.get("overview") or "").strip(),
             "vote": vote,
+            "release_date": release_date,
         }
 
     def _fetch_portal_trending(
@@ -3099,7 +3123,7 @@ class WechatSubscribe(_PluginBase):
             page = int(request.query_params.get("page") or 1)
         except (TypeError, ValueError):
             page = 1
-        page = max(1, min(page, 5))
+        page = max(1, min(page, 10))
         force = str(request.query_params.get("refresh") or "").strip() in {
             "1",
             "true",
@@ -3113,14 +3137,1049 @@ class WechatSubscribe(_PluginBase):
             with self._lock:
                 cached = self._portal_trending_cache.get(cache_key)
                 if cached and now - cached[0] <= self.PORTAL_TRENDING_CACHE_TTL:
+                    cached_items = list(cached[1])
                     return self._portal_ok(
-                        {"items": list(cached[1]), "category": category, "page": page}
+                        {
+                            "items": cached_items,
+                            "category": category,
+                            "page": page,
+                            "has_more": bool(cached_items) and page < 10,
+                        }
                     )
         items = await asyncio.to_thread(self._fetch_portal_trending, category, page)
         if items:
             with self._lock:
                 self._portal_trending_cache[cache_key] = (time.time(), list(items))
-        return self._portal_ok({"items": items, "category": category, "page": page})
+        return self._portal_ok(
+            {
+                "items": items,
+                "category": category,
+                "page": page,
+                "has_more": bool(items) and page < 10,
+            }
+        )
+
+    @staticmethod
+    def _parse_air_weekday(raw: Dict[str, Any]) -> Optional[int]:
+        """从条目中解析播出星期（1=周一 ... 7=周日）。"""
+        for key in ("air_weekday", "weekday"):
+            val = raw.get(key)
+            if isinstance(val, int) and 1 <= val <= 7:
+                return val
+            if isinstance(val, str) and val.strip().isdigit():
+                num = int(val.strip())
+                if 1 <= num <= 7:
+                    return num
+        for key in ("first_air_date", "release_date", "air_date"):
+            text = str(raw.get(key) or "").strip()[:10]
+            if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                try:
+                    return datetime.strptime(text, "%Y-%m-%d").isoweekday()
+                except ValueError:
+                    pass
+        return None
+
+    def _fetch_portal_calendar(self) -> Dict[str, Any]:
+        """聚合近期热播剧与每日放送，生成按周一至周日分组的追剧日历。"""
+        today = date.today()
+        today_wd = today.isoweekday()
+        monday = today - timedelta(days=today_wd - 1)
+        labels = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+        short_labels = ("一", "二", "三", "四", "五", "六", "日")
+        buckets: Dict[int, List[Dict[str, Any]]] = {wd: [] for wd in range(1, 8)}
+        fallback_pool: List[Dict[str, Any]] = []
+        seen: Set[Tuple[str, str]] = set()
+        chain = RecommendChain()
+
+        def _collect(raw_list: List[Any], trust_weekday: bool) -> None:
+            for raw in raw_list or []:
+                data = self._portal_dump(raw)
+                candidate = self._portal_trending_candidate(raw, MediaType.TV)
+                if candidate is None:
+                    continue
+                key = (
+                    (candidate["media_source"], candidate["media_id"])
+                    if candidate["media_id"]
+                    else (candidate["title"], candidate["year"])
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                wd = self._parse_air_weekday(data) if isinstance(data, dict) else None
+                if wd is not None and trust_weekday and len(buckets[wd]) < 10:
+                    buckets[wd].append(candidate)
+                elif wd is not None and len(buckets[wd]) < 6:
+                    buckets[wd].append(candidate)
+                else:
+                    fallback_pool.append(candidate)
+
+        for method_name, trust_wd, use_page in (
+            ("bangumi_calendar", True, False),
+            ("tmdb_tvs", False, True),
+            ("douban_tvs", False, True),
+            ("douban_tv_hot", False, True),
+        ):
+            func = getattr(chain, method_name, None)
+            if not callable(func):
+                continue
+            try:
+                raw_list = func(page=1) if use_page else func()
+            except TypeError:
+                try:
+                    raw_list = func()
+                except Exception as err:
+                    logger.warning(f"门户拉取追剧日历失败：{method_name} {err}")
+                    raw_list = []
+            except Exception as err:
+                logger.warning(f"门户拉取追剧日历失败：{method_name} {err}")
+                raw_list = []
+            _collect(raw_list or [], trust_wd)
+            if sum(len(v) for v in buckets.values()) >= 35:
+                break
+
+        # 用热门剧集补足偏少的日期，保证每天都有可浏览的热剧
+        if fallback_pool:
+            order = [today_wd] + [wd for wd in range(1, 8) if wd != today_wd]
+            for item in fallback_pool:
+                target = min(order, key=lambda wd: len(buckets[wd]))
+                if len(buckets[target]) >= 8:
+                    break
+                buckets[target].append(item)
+
+        days = []
+        for wd in range(1, 8):
+            day_date = monday + timedelta(days=wd - 1)
+            days.append(
+                {
+                    "weekday": wd,
+                    "label": labels[wd - 1],
+                    "short_label": short_labels[wd - 1],
+                    "date": day_date.strftime("%m-%d"),
+                    "day_num": day_date.strftime("%d"),
+                    "is_today": wd == today_wd,
+                    "items": buckets[wd],
+                }
+            )
+        return {"today_weekday": today_wd, "days": days}
+
+    async def api_portal_media_calendar(self, request: Request) -> Response:
+        """返回门户首页近 7 天热剧追剧日历。"""
+        self._ensure_state()
+        _session, error = self._portal_authenticate(request)
+        if error is not None:
+            return error
+        force = str(request.query_params.get("refresh") or "").strip() in {
+            "1",
+            "true",
+            "yes",
+        }
+        now = time.time()
+        if not hasattr(self, "_portal_calendar_cache"):
+            self._portal_calendar_cache = None
+        if not force:
+            with self._lock:
+                cached = self._portal_calendar_cache
+                if cached and now - cached[0] <= self.PORTAL_CALENDAR_CACHE_TTL:
+                    return self._portal_ok(cached[1])
+        payload = await asyncio.to_thread(self._fetch_portal_calendar)
+        if any(day.get("items") for day in payload.get("days", [])):
+            with self._lock:
+                self._portal_calendar_cache = (time.time(), payload)
+        return self._portal_ok(payload)
+
+    def _portal_tmdb_image(self, raw: Any, size: str = "w500") -> Optional[str]:
+        """将完整或相对 TMDB 图片路径转换为门户代理地址。"""
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        if text.startswith("/") and not text.startswith("/api/"):
+            text = f"https://image.tmdb.org/t/p/{size}{text}"
+        elif "/original/" in text and size:
+            text = text.replace("/original/", f"/{size}/")
+        return self._portal_image_url(text)
+
+    def _portal_serialize_episodes(self, raw_episodes: Any) -> List[Dict[str, Any]]:
+        """将分集列表规整为门户可展示结构。"""
+        items: List[Dict[str, Any]] = []
+        if not isinstance(raw_episodes, list):
+            return items
+        for ep in raw_episodes:
+            ep_dict = self._portal_dump(ep)
+            if not isinstance(ep_dict, dict):
+                continue
+            ep_num = ep_dict.get("episode_number")
+            try:
+                ep_num_int = int(ep_num)
+            except (TypeError, ValueError):
+                continue
+            if ep_num_int <= 0:
+                continue
+            try:
+                ep_runtime = int(ep_dict.get("runtime") or 0) or None
+            except (TypeError, ValueError):
+                ep_runtime = None
+            try:
+                ep_vote_raw = ep_dict.get("vote_average")
+                ep_vote = float(ep_vote_raw) if ep_vote_raw not in (None, "") else None
+            except (TypeError, ValueError):
+                ep_vote = None
+            still_raw = ep_dict.get("still_path") or ep_dict.get("still")
+            items.append(
+                {
+                    "episode_number": ep_num_int,
+                    "name": str(ep_dict.get("name") or f"第 {ep_num_int} 集").strip(),
+                    "still": self._portal_tmdb_image(still_raw, "w500"),
+                    "air_date": str(ep_dict.get("air_date") or "").strip(),
+                    "runtime": ep_runtime,
+                    "overview": str(ep_dict.get("overview") or "").strip(),
+                    "vote": ep_vote,
+                }
+            )
+        items.sort(key=lambda item: item["episode_number"])
+        return items[:120]
+
+    def _portal_detail_payload(
+        self,
+        media: Any,
+        fallback_title: str,
+        fallback_year: str,
+        fallback_type: Optional[MediaType],
+        fallback_source: Optional[MediaSource],
+        fallback_id: str,
+        selected_season: Optional[int] = None,
+        episodes: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """将宿主 MediaInfo 规整为门户影视详情结构。"""
+        data = self._portal_dump(media)
+        if not isinstance(data, dict):
+            data = {}
+        title = str(data.get("title") or fallback_title or "").strip()
+        original_title = str(
+            data.get("original_title") or data.get("en_title") or ""
+        ).strip()
+        if original_title == title:
+            original_title = ""
+        mtype = (
+            self._media_type(data.get("type") or data.get("media_type"))
+            or fallback_type
+            or MediaType.UNKNOWN
+        )
+        source = (
+            self._media_source(data.get("media_source") or data.get("source"))
+            or fallback_source
+        )
+        media_id = str(
+            data.get("media_id")
+            or data.get("tmdb_id")
+            or data.get("douban_id")
+            or fallback_id
+            or ""
+        ).strip()
+        year = str(data.get("year") or fallback_year or "").strip()
+        release_date = str(
+            data.get("release_date") or data.get("first_air_date") or ""
+        ).strip()
+        if not year and len(release_date) >= 4 and release_date[:4].isdigit():
+            year = release_date[:4]
+        poster = data.get("poster_path") or data.get("poster")
+        backdrop = data.get("backdrop_path") or data.get("backdrop")
+        try:
+            vote_raw = data.get("vote_average")
+            if vote_raw is None:
+                vote_raw = data.get("vote")
+            vote = float(vote_raw) if vote_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            vote = None
+        try:
+            vote_count = int(data.get("vote_count") or 0) or None
+        except (TypeError, ValueError):
+            vote_count = None
+        try:
+            runtime = int(data.get("runtime") or 0) or None
+        except (TypeError, ValueError):
+            runtime = None
+        if runtime is None and isinstance(data.get("episode_run_time"), list):
+            for rt in data.get("episode_run_time") or []:
+                try:
+                    rt_int = int(rt)
+                except (TypeError, ValueError):
+                    continue
+                if rt_int > 0:
+                    runtime = rt_int
+                    break
+
+        genres: List[str] = []
+        for g in data.get("genres") or []:
+            if isinstance(g, dict):
+                name = str(g.get("name") or "").strip()
+            else:
+                name = str(g or "").strip()
+            if name and name not in genres:
+                genres.append(name)
+            if len(genres) >= 6:
+                break
+
+        countries: List[str] = []
+        for c in data.get("production_countries") or data.get("origin_country") or []:
+            if isinstance(c, dict):
+                name = str(c.get("name") or c.get("iso_3166_1") or "").strip()
+            else:
+                name = str(c or "").strip()
+            if name and name not in countries:
+                countries.append(name)
+            if len(countries) >= 4:
+                break
+
+        studios: List[str] = []
+        for raw_studio in list(data.get("production_companies") or []) + list(
+            data.get("networks") or []
+        ):
+            if isinstance(raw_studio, dict):
+                name = str(raw_studio.get("name") or "").strip()
+            else:
+                name = str(raw_studio or "").strip()
+            if name and name not in studios:
+                studios.append(name)
+            if len(studios) >= 4:
+                break
+
+        spoken_languages: List[str] = []
+        for lang in data.get("spoken_languages") or []:
+            if isinstance(lang, dict):
+                name = str(
+                    lang.get("name")
+                    or lang.get("english_name")
+                    or lang.get("iso_639_1")
+                    or ""
+                ).strip()
+            else:
+                name = str(lang or "").strip()
+            if name and name not in spoken_languages:
+                spoken_languages.append(name)
+            if len(spoken_languages) >= 4:
+                break
+        original_language = str(data.get("original_language") or "").strip()
+        if not spoken_languages and original_language:
+            spoken_languages.append(original_language)
+
+        raw_tmdb_info = data.get("tmdb_info") if isinstance(data.get("tmdb_info"), dict) else None
+        crew, directors = self._portal_extract_crew(data, tmdb_info=raw_tmdb_info)
+
+        credits: List[Dict[str, Any]] = []
+        seen_credits: Set[str] = set()
+        actors: List[str] = []
+        for a in data.get("actors") or []:
+            person = self._portal_serialize_person(a, default_kind="actor", default_role="演员")
+            if not person:
+                continue
+            name = person["name"]
+            if name not in actors and len(actors) < 16:
+                actors.append(name)
+            if name not in seen_credits and len(credits) < 20:
+                seen_credits.add(name)
+                credits.append(person)
+
+        seasons_list: List[Dict[str, Any]] = []
+        raw_season_info = data.get("season_info") or []
+        if isinstance(raw_season_info, list):
+            for s_item in raw_season_info:
+                s_dict = self._portal_dump(s_item)
+                if not isinstance(s_dict, dict):
+                    continue
+                s_num = s_dict.get("season_number")
+                try:
+                    s_num_int = int(s_num)
+                except (TypeError, ValueError):
+                    continue
+                if s_num_int <= 0:
+                    continue
+                seasons_list.append(
+                    {
+                        "season_number": s_num_int,
+                        "name": str(s_dict.get("name") or f"第 {s_num_int} 季").strip(),
+                        "episode_count": s_dict.get("episode_count"),
+                        "air_date": str(s_dict.get("air_date") or "").strip(),
+                        "overview": str(s_dict.get("overview") or "").strip(),
+                        "poster": self._portal_tmdb_image(
+                            s_dict.get("poster_path") or s_dict.get("poster"), "w300"
+                        ),
+                    }
+                )
+        number_of_seasons = data.get("number_of_seasons")
+        try:
+            number_of_seasons = int(number_of_seasons) if number_of_seasons else None
+        except (TypeError, ValueError):
+            number_of_seasons = None
+        if not number_of_seasons and seasons_list:
+            number_of_seasons = len(seasons_list)
+        try:
+            number_of_episodes = int(data.get("number_of_episodes") or 0) or None
+        except (TypeError, ValueError):
+            number_of_episodes = None
+
+        tmdb_id: Optional[int] = None
+        raw_tmdb_id = data.get("tmdb_id") or (
+            media_id if source == MediaSource.TMDB else None
+        )
+        try:
+            tmdb_id = int(raw_tmdb_id) if raw_tmdb_id not in (None, "") else None
+        except (TypeError, ValueError):
+            tmdb_id = None
+        imdb_id = str(data.get("imdb_id") or "").strip()
+        douban_id = str(
+            data.get("douban_id")
+            or (media_id if source == MediaSource.Douban else "")
+            or ""
+        ).strip()
+
+        return {
+            "title": title,
+            "original_title": original_title,
+            "year": year,
+            "type": mtype.value if mtype is not None else "未知",
+            "media_source": source.value if source is not None else "",
+            "media_id": media_id,
+            "tmdb_id": tmdb_id,
+            "imdb_id": imdb_id,
+            "douban_id": douban_id,
+            "poster": self._portal_tmdb_image(poster, "w500"),
+            "backdrop": self._portal_tmdb_image(backdrop, "w1280"),
+            "vote": vote,
+            "vote_count": vote_count,
+            "overview": str(data.get("overview") or "").strip(),
+            "release_date": release_date,
+            "runtime": runtime,
+            "status": str(data.get("status") or "").strip(),
+            "tagline": str(data.get("tagline") or "").strip(),
+            "original_language": original_language,
+            "languages": spoken_languages,
+            "studios": studios,
+            "genres": genres,
+            "countries": countries,
+            "actors": actors,
+            "directors": directors,
+            "crew": crew,
+            "credits": credits,
+            "in_library": False,
+            "subscribed": False,
+            "number_of_seasons": number_of_seasons,
+            "number_of_episodes": number_of_episodes,
+            "selected_season": selected_season,
+            "seasons": seasons_list[:20],
+            "episodes": episodes or [],
+        }
+
+    @staticmethod
+    def _portal_localize_crew_role(raw_role: str) -> str:
+        """将常见 TMDB 英文主创职位转换为简洁中文标签。"""
+        role = str(raw_role or "").strip()
+        if not role:
+            return "主创"
+        mapping = {
+            "director": "导演",
+            "series director": "总导演",
+            "co-director": "联合导演",
+            "assistant director": "副导演",
+            "creator": "主创",
+            "original series creator": "主创",
+            "showrunner": "剧集统筹",
+            "executive producer": "监制",
+            "producer": "制片人",
+            "co-producer": "联合制片",
+            "writer": "编剧",
+            "screenplay": "编剧",
+            "teleplay": "编剧",
+            "story": "故事",
+            "series composition": "系列构成",
+            "novel": "原作",
+            "original story": "原作",
+            "comic book": "原作",
+            "manga": "原作",
+            "editor": "剪辑",
+            "director of photography": "摄影",
+            "original music composer": "配乐",
+            "music": "配乐",
+            "composer": "配乐",
+            "character designer": "角色设计",
+            "character design": "角色设计",
+            "animation director": "作画监督",
+            "art direction": "美术",
+            "production design": "美术设计",
+        }
+        return mapping.get(role.lower(), role)
+
+    def _portal_extract_crew(
+        self,
+        data: Dict[str, Any],
+        tmdb_info: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """聚合 MediaInfo.directors、剧集 created_by 与 TMDB credits.crew，输出去重主创团队。"""
+        crew: List[Dict[str, Any]] = []
+        seen_crew: Set[Tuple[str, str]] = set()
+        directors: List[str] = []
+
+        def _append_person(raw: Any, default_role: str) -> None:
+            person = self._portal_serialize_person(
+                raw, default_kind="director", default_role=default_role
+            )
+            if not person:
+                return
+            name = person["name"]
+            role = self._portal_localize_crew_role(person["role"])
+            person["role"] = role
+            person["kind"] = "director"
+            if name not in directors and len(directors) < 8:
+                directors.append(name)
+            key = (name, role)
+            if key not in seen_crew and len(crew) < 12:
+                seen_crew.add(key)
+                crew.append(person)
+
+        for d in data.get("directors") or []:
+            _append_person(d, "导演")
+
+        for c in data.get("created_by") or []:
+            _append_person(c, "主创")
+
+        info_dict = tmdb_info if isinstance(tmdb_info, dict) else {}
+        for c in info_dict.get("created_by") or []:
+            _append_person(c, "主创")
+
+        raw_crew_pool: List[Any] = []
+        if isinstance(data.get("crew"), list):
+            raw_crew_pool.extend(data.get("crew") or [])
+        credits_block = info_dict.get("credits")
+        if isinstance(credits_block, dict) and isinstance(credits_block.get("crew"), list):
+            raw_crew_pool.extend(credits_block.get("crew") or [])
+
+        if raw_crew_pool:
+            priority_jobs = {
+                "director": 0,
+                "series director": 1,
+                "creator": 2,
+                "original series creator": 2,
+                "showrunner": 3,
+                "series composition": 4,
+                "writer": 5,
+                "screenplay": 5,
+                "teleplay": 5,
+                "story": 6,
+                "novel": 7,
+                "original story": 7,
+                "comic book": 7,
+                "manga": 7,
+                "executive producer": 8,
+                "producer": 9,
+                "original music composer": 10,
+                "music": 10,
+                "character designer": 11,
+                "character design": 11,
+                "animation director": 12,
+                "director of photography": 13,
+                "editor": 14,
+            }
+            ranked: List[Tuple[int, int, Any]] = []
+            fallback: List[Any] = []
+            for idx, entry in enumerate(raw_crew_pool):
+                dumped = self._portal_dump(entry)
+                if not isinstance(dumped, dict):
+                    fallback.append(entry)
+                    continue
+                job = str(dumped.get("job") or dumped.get("role") or "").strip().lower()
+                if job in priority_jobs:
+                    ranked.append((priority_jobs[job], idx, dumped))
+                else:
+                    fallback.append(dumped)
+            ranked.sort(key=lambda item: (item[0], item[1]))
+            for _prio, _idx, entry in ranked:
+                _append_person(entry, "主创")
+                if len(crew) >= 12:
+                    break
+            if not crew:
+                for entry in fallback[:8]:
+                    _append_person(entry, "主创")
+                    if len(crew) >= 8:
+                        break
+
+        return crew, directors
+
+    def _portal_extract_person_avatar(self, item: Dict[str, Any]) -> Optional[str]:
+        """从 MoviePilot MediaPerson / TMDB / 豆瓣演职员结构中提取头像链接。"""
+        raw = item.get("profile_path") or item.get("avatar") or item.get("images")
+        if isinstance(raw, dict):
+            raw = raw.get("large") or raw.get("normal") or raw.get("medium") or raw.get("small")
+        if not raw and isinstance(item.get("images"), dict):
+            imgs = item["images"]
+            raw = imgs.get("large") or imgs.get("normal") or imgs.get("medium")
+        return self._portal_tmdb_image(raw, "w185")
+
+    def _portal_serialize_person(
+        self,
+        raw: Any,
+        *,
+        default_kind: str = "actor",
+        default_role: str = "演员",
+    ) -> Optional[Dict[str, Any]]:
+        """统一归一化 MoviePilot MediaPerson / dict / 字符串演职员条目。"""
+        if isinstance(raw, str):
+            name = raw.strip()
+            if not name:
+                return None
+            return {
+                "name": name,
+                "role": default_role,
+                "kind": default_kind,
+                "avatar": None,
+            }
+        item = self._portal_dump(raw)
+        if not isinstance(item, dict):
+            return None
+        name = str(item.get("name") or item.get("original_name") or "").strip()
+        if not name:
+            return None
+        role = str(
+            item.get("character") or item.get("job") or item.get("role") or ""
+        ).strip()
+        if not role and isinstance(item.get("roles"), list):
+            for role_item in item.get("roles") or []:
+                role_dict = self._portal_dump(role_item)
+                if isinstance(role_dict, dict):
+                    cand = str(
+                        role_dict.get("character") or role_dict.get("job") or ""
+                    ).strip()
+                    if cand:
+                        role = cand
+                        break
+        if not role and isinstance(item.get("jobs"), list):
+            for job_item in item.get("jobs") or []:
+                job_dict = self._portal_dump(job_item)
+                if isinstance(job_dict, dict):
+                    cand = str(job_dict.get("job") or "").strip()
+                    if cand:
+                        role = cand
+                        break
+        if not role:
+            role = default_role
+        kind = "director" if (default_kind == "director" or item.get("job")) else "actor"
+        avatar = self._portal_extract_person_avatar(item)
+        return {
+            "name": name,
+            "role": role,
+            "kind": kind,
+            "avatar": avatar,
+        }
+
+    def _fetch_portal_credits(
+        self,
+        tmdb_id: Optional[int],
+        mtype: Optional[MediaType],
+    ) -> List[Dict[str, Any]]:
+        """调用宿主 TmdbChain 拉取完整演员阵容（含头像与饰演角色），与 MoviePilot 详情页保持一致。"""
+        if not tmdb_id:
+            return []
+        try:
+            from app.chain.tmdb import TmdbChain
+
+            tmdb_chain = TmdbChain()
+            if mtype == MediaType.TV:
+                raw_persons = tmdb_chain.tv_credits(tmdbid=tmdb_id, page=1)
+            else:
+                raw_persons = tmdb_chain.movie_credits(tmdbid=tmdb_id, page=1)
+        except Exception as err:
+            logger.debug(f"门户通过 TmdbChain 读取演职员失败：{tmdb_id} {err}")
+            return []
+        result: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for raw_person in raw_persons or []:
+            person = self._portal_serialize_person(
+                raw_person, default_kind="actor", default_role="演员"
+            )
+            if not person or person["name"] in seen:
+                continue
+            seen.add(person["name"])
+            result.append(person)
+            if len(result) >= 20:
+                break
+        return result
+
+    def _fetch_portal_season_episodes(
+        self,
+        chain: Any,
+        tmdb_id: Optional[int],
+        season: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """尽量从宿主 TMDB 能力读取单季分集列表与剧照，失败时安全降级为空。"""
+        if not tmdb_id or not season or season <= 0:
+            return []
+        try:
+            tmdb_info_fn = getattr(chain, "tmdb_info", None)
+            if callable(tmdb_info_fn):
+                season_data = tmdb_info_fn(
+                    tmdbid=tmdb_id, mtype=MediaType.TV, season=season
+                )
+                dumped = self._portal_dump(season_data)
+                if isinstance(dumped, dict) and isinstance(dumped.get("episodes"), list):
+                    return self._portal_serialize_episodes(dumped.get("episodes"))
+        except Exception as err:
+            logger.debug(f"门户读取 TMDB 季分集失败：{tmdb_id} S{season} {err}")
+        try:
+            from app.chain.tmdb import TmdbChain
+
+            tmdb_chain = TmdbChain()
+            ep_fn = getattr(tmdb_chain, "tmdb_episodes", None)
+            if callable(ep_fn):
+                raw_eps = ep_fn(tmdbid=tmdb_id, season=season)
+                return self._portal_serialize_episodes(raw_eps)
+        except Exception as err:
+            logger.debug(f"门户通过 TmdbChain 读取分集失败：{tmdb_id} S{season} {err}")
+        return []
+
+    def _fetch_portal_media_detail(
+        self,
+        title: str,
+        year: str,
+        mtype: Optional[MediaType],
+        source: Optional[MediaSource],
+        media_id: str,
+        season: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """调用宿主 MediaChain 补全影视详情（简介、演职员、出品方、分季与分集等）。"""
+        chain = MediaChain()
+        media = None
+        meta = MetaInfo(title=title) if title else None
+        if meta is not None and year:
+            meta.year = year
+        if meta is not None and mtype is not None and mtype != MediaType.UNKNOWN:
+            meta.type = mtype
+        # MoviePilot V3 契约：MediaChain.recognize_media 接收 media_source / media_id（见 app/chain/_recognition.py）
+        kwargs: Dict[str, Any] = {}
+        if mtype is not None and mtype != MediaType.UNKNOWN:
+            kwargs["mtype"] = mtype
+        if source is not None and media_id:
+            kwargs["media_source"] = source
+            kwargs["media_id"] = media_id
+        elif meta is not None:
+            kwargs["meta"] = meta
+        try:
+            media = chain.recognize_media(**kwargs)
+            if media is None and meta is not None and "meta" not in kwargs:
+                meta_kwargs: Dict[str, Any] = {"meta": meta}
+                if mtype is not None and mtype != MediaType.UNKNOWN:
+                    meta_kwargs["mtype"] = mtype
+                media = chain.recognize_media(**meta_kwargs)
+        except TypeError:
+            # 兼容旧版宿主（V2 风格 tmdbid / doubanid 关键字参数）
+            legacy_kwargs: Dict[str, Any] = {}
+            if meta is not None:
+                legacy_kwargs["meta"] = meta
+            if mtype is not None and mtype != MediaType.UNKNOWN:
+                legacy_kwargs["mtype"] = mtype
+            if source == MediaSource.TMDB and media_id.isdigit():
+                legacy_kwargs["tmdbid"] = int(media_id)
+            elif source == MediaSource.Douban and media_id:
+                legacy_kwargs["doubanid"] = media_id
+            try:
+                media = chain.recognize_media(**legacy_kwargs)
+            except Exception as err:
+                logger.warning(f"门户读取影视详情失败：{title} {err}")
+                media = None
+        except Exception as err:
+            logger.warning(f"门户读取影视详情失败：{title} {err}")
+            media = None
+
+        if media is not None:
+            obtain_images = getattr(chain, "obtain_images", None)
+            if callable(obtain_images):
+                try:
+                    obtain_images(media)
+                except Exception as err:
+                    logger.debug(f"门户补全影视图片失败：{title} {err}")
+
+        payload = self._portal_detail_payload(
+            media,
+            fallback_title=title,
+            fallback_year=year,
+            fallback_type=mtype,
+            fallback_source=source,
+            fallback_id=media_id,
+            selected_season=season,
+        )
+        resolved_type = self._media_type(payload.get("type")) or mtype
+        is_tv = payload.get("type") == MediaType.TV.value
+        target_season = season
+        if is_tv and not target_season:
+            seasons = payload.get("seasons") or []
+            if seasons:
+                target_season = int(seasons[0]["season_number"])
+            else:
+                target_season = 1
+        if is_tv and target_season:
+            payload["selected_season"] = target_season
+            eps = self._fetch_portal_season_episodes(
+                chain, payload.get("tmdb_id"), target_season
+            )
+            if eps:
+                payload["episodes"] = eps
+
+        # 宿主识别命中缓存时 MediaInfo.clear() 会清空 directors / tmdb_info / studios 等，
+        # 且剧集主创通常位于 created_by / credits.crew，需要按需用 MediaChain.tmdb_info 补齐。
+        raw_tmdb_info = getattr(media, "tmdb_info", None)
+        if not isinstance(raw_tmdb_info, dict):
+            raw_tmdb_info = {}
+        tmdb_id = payload.get("tmdb_id")
+        need_tmdb_hydrate = bool(
+            tmdb_id
+            and (
+                not payload.get("crew")
+                or not payload.get("studios")
+                or not payload.get("genres")
+                or not payload.get("release_date")
+                or (is_tv and not payload.get("seasons"))
+            )
+        )
+        if need_tmdb_hydrate:
+            tmdb_info_fn = getattr(chain, "tmdb_info", None)
+            if callable(tmdb_info_fn):
+                try:
+                    fetched_info = tmdb_info_fn(tmdbid=tmdb_id, mtype=resolved_type)
+                    dumped_info = self._portal_dump(fetched_info)
+                    if isinstance(dumped_info, dict) and dumped_info:
+                        raw_tmdb_info = dumped_info
+                except Exception as err:
+                    logger.debug(f"门户补齐 TMDB 详情与主创失败：{tmdb_id} {err}")
+
+        if raw_tmdb_info:
+            if not payload.get("original_title"):
+                raw_orig = str(
+                    raw_tmdb_info.get("original_title")
+                    or raw_tmdb_info.get("original_name")
+                    or ""
+                ).strip()
+                if raw_orig and raw_orig != payload.get("title"):
+                    payload["original_title"] = raw_orig
+            if not payload.get("overview") and raw_tmdb_info.get("overview"):
+                payload["overview"] = str(raw_tmdb_info.get("overview") or "").strip()
+            if not payload.get("release_date"):
+                raw_date = str(
+                    raw_tmdb_info.get("release_date")
+                    or raw_tmdb_info.get("first_air_date")
+                    or ""
+                ).strip()
+                if raw_date:
+                    payload["release_date"] = raw_date
+                    if not payload.get("year") and len(raw_date) >= 4 and raw_date[:4].isdigit():
+                        payload["year"] = raw_date[:4]
+            if not payload.get("runtime"):
+                raw_rt = raw_tmdb_info.get("runtime")
+                if not raw_rt and isinstance(raw_tmdb_info.get("episode_run_time"), list):
+                    for cand_rt in raw_tmdb_info.get("episode_run_time") or []:
+                        if cand_rt:
+                            raw_rt = cand_rt
+                            break
+                try:
+                    rt_int = int(raw_rt or 0)
+                    if rt_int > 0:
+                        payload["runtime"] = rt_int
+                except (TypeError, ValueError):
+                    pass
+            if payload.get("vote") is None and raw_tmdb_info.get("vote_average") not in (None, ""):
+                try:
+                    payload["vote"] = float(raw_tmdb_info["vote_average"])
+                except (TypeError, ValueError):
+                    pass
+            if not payload.get("vote_count") and raw_tmdb_info.get("vote_count"):
+                try:
+                    vc = int(raw_tmdb_info["vote_count"])
+                    if vc > 0:
+                        payload["vote_count"] = vc
+                except (TypeError, ValueError):
+                    pass
+            if not payload.get("poster") and raw_tmdb_info.get("poster_path"):
+                payload["poster"] = self._portal_tmdb_image(raw_tmdb_info.get("poster_path"), "w500")
+            if not payload.get("backdrop") and raw_tmdb_info.get("backdrop_path"):
+                payload["backdrop"] = self._portal_tmdb_image(raw_tmdb_info.get("backdrop_path"), "w1280")
+            if not payload.get("crew"):
+                hydrated_crew, hydrated_directors = self._portal_extract_crew(
+                    {}, tmdb_info=raw_tmdb_info
+                )
+                if hydrated_crew:
+                    payload["crew"] = hydrated_crew
+                    payload["directors"] = hydrated_directors
+            if not payload.get("studios"):
+                studios: List[str] = []
+                for raw_studio in list(raw_tmdb_info.get("production_companies") or []) + list(
+                    raw_tmdb_info.get("networks") or []
+                ):
+                    name = (
+                        str(raw_studio.get("name") or "").strip()
+                        if isinstance(raw_studio, dict)
+                        else str(raw_studio or "").strip()
+                    )
+                    if name and name not in studios:
+                        studios.append(name)
+                    if len(studios) >= 4:
+                        break
+                if studios:
+                    payload["studios"] = studios
+            if not payload.get("genres"):
+                genres = [
+                    str(g.get("name") or "").strip()
+                    for g in (raw_tmdb_info.get("genres") or [])
+                    if isinstance(g, dict) and str(g.get("name") or "").strip()
+                ][:6]
+                if genres:
+                    payload["genres"] = genres
+            if not payload.get("countries"):
+                countries: List[str] = []
+                for c in (
+                    raw_tmdb_info.get("production_countries")
+                    or raw_tmdb_info.get("origin_country")
+                    or []
+                ):
+                    name = (
+                        str(c.get("name") or c.get("iso_3166_1") or "").strip()
+                        if isinstance(c, dict)
+                        else str(c or "").strip()
+                    )
+                    if name and name not in countries:
+                        countries.append(name)
+                    if len(countries) >= 4:
+                        break
+                if countries:
+                    payload["countries"] = countries
+            if not payload.get("languages"):
+                langs: List[str] = []
+                for lang in raw_tmdb_info.get("spoken_languages") or []:
+                    name = (
+                        str(
+                            lang.get("name")
+                            or lang.get("english_name")
+                            or lang.get("iso_639_1")
+                            or ""
+                        ).strip()
+                        if isinstance(lang, dict)
+                        else str(lang or "").strip()
+                    )
+                    if name and name not in langs:
+                        langs.append(name)
+                    if len(langs) >= 4:
+                        break
+                if langs:
+                    payload["languages"] = langs
+            if not payload.get("tagline") and raw_tmdb_info.get("tagline"):
+                payload["tagline"] = str(raw_tmdb_info.get("tagline") or "").strip()
+            if not payload.get("status") and raw_tmdb_info.get("status"):
+                payload["status"] = str(raw_tmdb_info.get("status") or "").strip()
+            if not payload.get("imdb_id"):
+                ext_ids = raw_tmdb_info.get("external_ids")
+                ext_imdb = (
+                    str(ext_ids.get("imdb_id") or "").strip()
+                    if isinstance(ext_ids, dict)
+                    else ""
+                )
+                imdb_val = str(raw_tmdb_info.get("imdb_id") or ext_imdb or "").strip()
+                if imdb_val:
+                    payload["imdb_id"] = imdb_val
+
+        # 补充 MoviePilot TmdbChain 演员阵容（含头像与角色名），优先保留带头像条目
+        tmdb_credits = self._fetch_portal_credits(payload.get("tmdb_id"), resolved_type)
+        raw_cast_credits: List[Dict[str, Any]] = []
+        raw_credits_block = raw_tmdb_info.get("credits") if isinstance(raw_tmdb_info, dict) else None
+        if isinstance(raw_credits_block, dict):
+            for raw_cast in (raw_credits_block.get("cast") or [])[:20]:
+                person = self._portal_serialize_person(
+                    raw_cast, default_kind="actor", default_role="演员"
+                )
+                if person:
+                    raw_cast_credits.append(person)
+        combined_credits = (
+            list(tmdb_credits)
+            + list(payload.get("credits") or [])
+            + raw_cast_credits
+        )
+        if combined_credits:
+            merged_credits: List[Dict[str, Any]] = []
+            seen_names: Set[str] = set()
+            for person in combined_credits:
+                pname = str(person.get("name") or "").strip()
+                if not pname or pname in seen_names:
+                    continue
+                seen_names.add(pname)
+                merged_credits.append(person)
+                if len(merged_credits) >= 20:
+                    break
+            payload["credits"] = merged_credits
+            payload["actors"] = [p["name"] for p in merged_credits[:16]]
+
+        # 读取 MoviePilot 入库状态与订阅状态（对应 MoviePilot 详情页「已入库」「已订阅」）
+        if media is not None:
+            media_exists_fn = getattr(chain, "media_exists", None)
+            if callable(media_exists_fn):
+                try:
+                    payload["in_library"] = bool(media_exists_fn(mediainfo=media))
+                except Exception as err:
+                    logger.debug(f"门户检测入库状态失败：{title} {err}")
+            try:
+                sub_meta = MetaInfo(title=payload.get("title") or title or "")
+                if is_tv and target_season:
+                    sub_meta.begin_season = target_season
+                sub_chain = SubscribeChain()
+                exists_fn = getattr(sub_chain, "exists", None)
+                if callable(exists_fn):
+                    payload["subscribed"] = bool(
+                        exists_fn(mediainfo=media, meta=sub_meta)
+                    )
+            except Exception as err:
+                logger.debug(f"门户检测订阅状态失败：{title} {err}")
+
+        return payload
+
+    async def api_portal_media_detail(self, request: Request) -> Response:
+        """返回门户单部影视的完整详情信息（可选按 season 读取对应分集）。"""
+        self._ensure_state()
+        _session, error = self._portal_authenticate(request)
+        if error is not None:
+            return error
+        title = str(request.query_params.get("title") or "").strip()
+        year = str(request.query_params.get("year") or "").strip()
+        media_id = str(request.query_params.get("media_id") or "").strip()
+        source = self._media_source(request.query_params.get("media_source"))
+        mtype = self._media_type(request.query_params.get("type"))
+        raw_season = str(request.query_params.get("season") or "").strip()
+        season: Optional[int] = None
+        if raw_season:
+            try:
+                parsed_season = int(raw_season)
+                if 1 <= parsed_season <= 99:
+                    season = parsed_season
+            except ValueError:
+                season = None
+        if not media_id and not title:
+            return self._portal_error("缺少影视标识或片名", 400)
+        cache_key = (
+            source.value if source is not None else "",
+            media_id or title,
+            mtype.value if mtype is not None else "",
+            season or 0,
+        )
+        now = time.time()
+        if not hasattr(self, "_portal_detail_cache") or self._portal_detail_cache is None:
+            self._portal_detail_cache = {}
+        with self._lock:
+            cached = self._portal_detail_cache.get(cache_key)
+            if cached and now - cached[0] <= self.PORTAL_DETAIL_CACHE_TTL:
+                return self._portal_ok(cached[1])
+        detail = await asyncio.to_thread(
+            self._fetch_portal_media_detail, title, year, mtype, source, media_id, season
+        )
+        if detail.get("title"):
+            with self._lock:
+                if len(self._portal_detail_cache) >= 200:
+                    self._portal_detail_cache.clear()
+                self._portal_detail_cache[cache_key] = (time.time(), detail)
+        return self._portal_ok(detail)
 
     async def api_portal_media_search(self, request: Request) -> Response:
         """搜索 MoviePilot 可订阅的媒体候选。"""
@@ -3194,6 +4253,9 @@ class WechatSubscribe(_PluginBase):
         message = self._add_subscription(candidate, season)
         added = message.startswith("已添加订阅")
         exists = message.startswith("订阅已存在")
+        if added and hasattr(self, "_portal_detail_cache") and self._portal_detail_cache:
+            with self._lock:
+                self._portal_detail_cache.clear()
         return self._portal_ok(
             {"added": added, "exists": exists, "message": message}
         )
@@ -3340,7 +4402,7 @@ class WechatSubscribe(_PluginBase):
             count = int(request.query_params.get("count") or 24)
         except (TypeError, ValueError):
             count = 24
-        count = max(1, min(count, 50))
+        count = max(1, min(count, 100))
         configs = [
             config
             for config in self._portal_emby_configs()
@@ -3357,7 +4419,13 @@ class WechatSubscribe(_PluginBase):
                 found = []
             for item in found:
                 items.append(self._portal_emby_play_payload(item, name))
-        return self._portal_ok({"items": items})
+        return self._portal_ok(
+            {
+                "items": items,
+                "count": count,
+                "has_more": len(items) >= count and count < 100,
+            }
+        )
 
     async def api_portal_emby_items(self, request: Request) -> Response:
         """分页浏览 Emby 指定媒体库条目。"""
