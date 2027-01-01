@@ -34,7 +34,7 @@ from app.sdk.logging import logger
 from app.sdk.media import MetaInfo
 from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
-from app.sdk.queries import list_subscriptions
+from app.sdk.queries import list_subscription_history, list_subscriptions
 from app.sdk.services import MediaServerHelper
 
 from .protocol import (
@@ -57,7 +57,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.6"
+    plugin_version = "1.0.7"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -844,6 +844,7 @@ class WechatSubscribe(_PluginBase):
             self._portal_api("/portal/api/logout", "POST", self.api_portal_logout, "门户退出登录"),
             self._portal_api("/portal/api/me", "GET", self.api_portal_me, "门户当前登录用户"),
             self._portal_api("/portal/api/subscriptions", "GET", self.api_portal_subscriptions, "门户订阅列表"),
+            self._portal_api("/portal/api/subscriptions/history", "GET", self.api_portal_subscription_history, "门户已入库订阅历史"),
             self._portal_api("/portal/api/media/trending", "GET", self.api_portal_media_trending, "门户热门影视"),
             self._portal_api("/portal/api/media/calendar", "GET", self.api_portal_media_calendar, "门户追剧日历"),
             self._portal_api("/portal/api/media/detail", "GET", self.api_portal_media_detail, "门户影视详情"),
@@ -2959,6 +2960,82 @@ class WechatSubscribe(_PluginBase):
             "date": str(data.get("date") or "").strip(),
             "total_episode": data.get("total_episode"),
             "lack_episode": data.get("lack_episode"),
+            "media_source": source.value if source is not None else None,
+            "media_id": str(data.get("media_id") or "").strip() or None,
+        }
+
+    async def api_portal_subscription_history(self, request: Request) -> Response:
+        """返回 MoviePilot 已完成入库的订阅历史列表（按完成时间倒序）。"""
+        self._ensure_state()
+        _session, error = self._portal_authenticate(request)
+        if error is not None:
+            return error
+        page = 1
+        count = self.PORTAL_PAGE_SIZE
+        try:
+            page = max(1, int(request.query_params.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            count = int(request.query_params.get("count") or self.PORTAL_PAGE_SIZE)
+        except (TypeError, ValueError):
+            count = self.PORTAL_PAGE_SIZE
+        count = max(1, min(count, 200))
+        try:
+            result = list_subscription_history(
+                page={
+                    "page": page,
+                    "count": count,
+                    "sort": {"field": "date", "direction": "desc"},
+                }
+            )
+        except Exception as err:
+            logger.error(f"门户读取订阅完成历史失败：{err}")
+            return self._portal_error("读取已入库订阅记录失败，请稍后重试", 500)
+        raw_items = getattr(result, "items", None)
+        if raw_items is None and isinstance(result, dict):
+            raw_items = result.get("items")
+        items = [
+            self._portal_subscription_history_payload(item)
+            for item in (raw_items or [])
+        ]
+        total = getattr(result, "total", None)
+        if total is None and isinstance(result, dict):
+            total = result.get("total")
+        return self._portal_ok(
+            {
+                "items": items,
+                "total": int(total or len(items)),
+                "page": page,
+                "count": count,
+            }
+        )
+
+    def _portal_subscription_history_payload(self, item: Any) -> Dict[str, Any]:
+        """将订阅完成历史快照转换为门户展示数据。"""
+        data = self._portal_dump(item)
+        mtype = self._media_type(data.get("type"))
+        type_label = (
+            mtype.value
+            if mtype is not None
+            else str(self._enum_value(data.get("type")) or "未知")
+        )
+        source = self._media_source(data.get("media_source"))
+        return {
+            "id": data.get("id"),
+            "name": str(data.get("name") or data.get("keyword") or "").strip(),
+            "year": str(data.get("year") or "").strip(),
+            "type": type_label,
+            "season": data.get("season"),
+            "poster": self._portal_image_url(data.get("poster")),
+            "backdrop": self._portal_image_url(data.get("backdrop")),
+            "vote": data.get("vote"),
+            "description": str(data.get("description") or "").strip(),
+            "state": "C",
+            "last_update": "",
+            "date": str(data.get("date") or "").strip(),
+            "total_episode": data.get("total_episode"),
+            "lack_episode": 0,
             "media_source": source.value if source is not None else None,
             "media_id": str(data.get("media_id") or "").strip() or None,
         }

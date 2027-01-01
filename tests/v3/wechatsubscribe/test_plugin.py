@@ -1471,6 +1471,59 @@ def test_portal_subscriptions_maps_snapshot(monkeypatch) -> None:
     )
 
 
+def test_portal_subscription_history(monkeypatch) -> None:
+    plugin = _make_portal_plugin()
+    token = _bind_portal_token(plugin)
+    snapshot = SimpleNamespace(
+        id=99,
+        name="沙丘2",
+        year="2024",
+        type=MediaType.MOVIE,
+        season=None,
+        poster="https://image.tmdb.org/t/p/w500/dune2.jpg",
+        backdrop="https://image.tmdb.org/t/p/w780/dune2-bg.jpg",
+        vote=8.4,
+        description="保罗在厄拉科斯星球的命运之战",
+        date="2026-04-12 20:30:00",
+        total_episode=None,
+        media_source=MediaSource.TMDB,
+        media_id="693134",
+    )
+    captured: Dict[str, Any] = {}
+
+    def fake_history(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(items=[snapshot], total=1)
+
+    monkeypatch.setattr(plugin_module, "list_subscription_history", fake_history)
+    response = asyncio.run(
+        plugin.api_portal_subscription_history(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {token}"},
+                query={"page": "2", "count": "20"},
+            )
+        )
+    )
+    assert response.status_code == 200
+    assert captured["page"]["page"] == 2
+    assert captured["page"]["count"] == 20
+    assert captured["page"]["sort"] == {"field": "date", "direction": "desc"}
+    data = json.loads(response.body)["data"]
+    assert data["total"] == 1
+    item = data["items"][0]
+    assert item["id"] == 99
+    assert item["name"] == "沙丘2"
+    assert item["type"] == "电影"
+    assert item["state"] == "C"
+    assert item["lack_episode"] == 0
+    assert item["date"] == "2026-04-12 20:30:00"
+    assert item["media_id"] == "693134"
+    assert item["poster"].startswith(
+        "/api/v1/plugin/WechatSubscribe/portal/image?u="
+    )
+
+
 def test_portal_media_search_and_subscribe(monkeypatch) -> None:
     """门户搜索返回候选，订阅接口调用订阅链并区分新增与已存在。"""
     import app.plugins.wechatsubscribe as plugin_module

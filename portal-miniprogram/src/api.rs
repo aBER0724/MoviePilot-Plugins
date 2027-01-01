@@ -13,6 +13,7 @@ pub const API_BASE: &str = "/api/v1/plugin/WechatSubscribe/portal";
 pub const TOKEN_KEY: &str = "emby_portal_token";
 pub const SUBS_VIEW_KEY: &str = "emby_portal_subs_view";
 pub const SEARCH_HISTORY_KEY: &str = "emby_portal_search_history";
+pub const SUBS_HISTORY_SEEN_KEY: &str = "emby_portal_subs_history_seen";
 
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -389,6 +390,21 @@ pub async fn fetch_subscriptions(
     request(
         Some(token),
         &format!("/api/subscriptions?{query}"),
+        "GET",
+        None,
+    )
+    .await
+}
+
+pub async fn fetch_subscription_history(
+    token: &str,
+    page: i64,
+    count: i64,
+) -> Result<SubscriptionsData, ApiError> {
+    let query = format!("page={}&count={}", page.max(1), count.clamp(1, 100));
+    request(
+        Some(token),
+        &format!("/api/subscriptions/history?{query}"),
         "GET",
         None,
     )

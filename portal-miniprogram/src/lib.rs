@@ -22,7 +22,7 @@ const ACCENT_DARK: u32 = 0x047857;
 const ACCENT_SOFT: u32 = 0xd1fae5;
 const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.6.0";
+const APP_VERSION: &str = "1.7.0";
 const SUBS_PAGE_SIZE: i64 = 20;
 const EMBY_LATEST_STEP: i64 = 24;
 const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
@@ -112,6 +112,16 @@ struct State {
     subs_grid: Signal<bool>,
     subs_loading: Signal<bool>,
     subs_error: Signal<String>,
+    subs_tab: Signal<String>,
+    subs_history: Signal<Vec<Subscription>>,
+    subs_history_total: Signal<i64>,
+    subs_history_page: Signal<i64>,
+    subs_history_has_more: Signal<bool>,
+    subs_history_loading: Signal<bool>,
+    subs_history_loading_more: Signal<bool>,
+    subs_history_error: Signal<String>,
+    subs_history_unsupported: Signal<bool>,
+    subs_history_unseen: Signal<i64>,
 
     emby_servers: Signal<Vec<EmbyServer>>,
     emby_libraries: Signal<Vec<Library>>,
@@ -199,6 +209,16 @@ impl State {
             ),
             subs_loading: signal(false),
             subs_error: signal(String::new()),
+            subs_tab: signal(String::from("active")),
+            subs_history: signal(Vec::<Subscription>::new()),
+            subs_history_total: signal(0_i64),
+            subs_history_page: signal(1_i64),
+            subs_history_has_more: signal(false),
+            subs_history_loading: signal(false),
+            subs_history_loading_more: signal(false),
+            subs_history_error: signal(String::new()),
+            subs_history_unsupported: signal(false),
+            subs_history_unseen: signal(0_i64),
             emby_servers: signal(Vec::<EmbyServer>::new()),
             emby_libraries: signal(Vec::<Library>::new()),
             selected_server: signal(String::new()),
@@ -373,6 +393,16 @@ fn clear_session(s: State) {
     s.subs_loading_more.set(false);
     s.subs_loading.set(false);
     s.subs_error.set(String::new());
+    s.subs_tab.set(String::from("active"));
+    s.subs_history.set(Vec::new());
+    s.subs_history_total.set(0);
+    s.subs_history_page.set(1);
+    s.subs_history_has_more.set(false);
+    s.subs_history_loading.set(false);
+    s.subs_history_loading_more.set(false);
+    s.subs_history_error.set(String::new());
+    s.subs_history_unsupported.set(false);
+    s.subs_history_unseen.set(0);
     s.emby_servers.set(Vec::new());
     s.emby_libraries.set(Vec::new());
     s.emby_items.set(Vec::new());
@@ -711,13 +741,23 @@ fn open_candidate_detail(s: State, candidate: Candidate) {
 }
 
 fn open_subscription_detail(s: State, sub: Subscription) {
+    let is_completed = sub.state.trim().eq_ignore_ascii_case("C")
+        || sub.state.trim().eq_ignore_ascii_case("COMPLETED")
+        || sub.state.trim().eq_ignore_ascii_case("DONE");
     let mut parts: Vec<String> = Vec::new();
-    if let Some((label, _, _)) = format_subscription_state(&sub.state) {
-        parts.push(format!("订阅状态：{label}"));
-    }
-    if let (Some(total), Some(lack)) = (sub.total_episode, sub.lack_episode) {
-        if total > 0 {
-            parts.push(format!("已更新 {}/{} 集", (total - lack).max(0), total));
+    if is_completed {
+        parts.push(String::from("已入库"));
+        if !sub.date.trim().is_empty() {
+            parts.push(format!("入库于 {}", short_date_text(&sub.date)));
+        }
+    } else {
+        if let Some((label, _, _)) = format_subscription_state(&sub.state) {
+            parts.push(format!("订阅状态：{label}"));
+        }
+        if let (Some(total), Some(lack)) = (sub.total_episode, sub.lack_episode) {
+            if total > 0 {
+                parts.push(format!("已入库 {}/{} 集", (total - lack).max(0), total));
+            }
         }
     }
     open_detail(
@@ -836,6 +876,151 @@ async fn load_subscriptions_inner(s: State, token: &str) {
         }
     }
     s.subs_loading.set(false);
+}
+
+fn short_date_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 {
+        trimmed.chars().take(10).collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn max_history_id(items: &[Subscription]) -> Option<i64> {
+    items.iter().filter_map(|item| item.id).max()
+}
+
+fn read_seen_history_id() -> Option<i64> {
+    Storage::get_item(SUBS_HISTORY_SEEN_KEY)
+        .and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+fn mark_subs_history_seen(s: State) {
+    if let Some(max_id) = max_history_id(&s.subs_history.get()) {
+        let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+    }
+    if s.subs_history_unseen.get() != 0 {
+        s.subs_history_unseen.set(0);
+    }
+}
+
+fn switch_subs_tab(s: State, tab: &'static str) {
+    s.subs_tab.set(String::from(tab));
+    if tab == "completed" {
+        mark_subs_history_seen(s);
+        if s.subs_history.get().is_empty()
+            && !s.subs_history_loading.get()
+            && !s.subs_history_unsupported.get()
+        {
+            load_subscription_history(s);
+        }
+    }
+}
+
+fn refresh_all_subscriptions(s: State) {
+    load_subscriptions(s);
+    load_subscription_history(s);
+}
+
+fn load_subscription_history(s: State) {
+    let token = s.token.get();
+    if token.is_empty() || s.subs_history_loading.get() {
+        return;
+    }
+    let _ = spawn(async move {
+        load_subscription_history_inner(s, &token).await;
+    });
+}
+
+async fn load_subscription_history_inner(s: State, token: &str) {
+    if token.is_empty() || s.subs_history_loading.get() {
+        return;
+    }
+    s.subs_history_loading.set(true);
+    match api::fetch_subscription_history(token, 1, SUBS_PAGE_SIZE).await {
+        Ok(data) => {
+            let loaded = data.items.len() as i64;
+            let total = data.total.max(loaded);
+            let latest_id = max_history_id(&data.items);
+            let unseen = match read_seen_history_id() {
+                None => {
+                    if let Some(max_id) = latest_id {
+                        let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+                    }
+                    0
+                }
+                Some(_) if s.tab.get() == Tab::Subscriptions && s.subs_tab.get() == "completed" => {
+                    if let Some(max_id) = latest_id {
+                        let _ = Storage::set_item(SUBS_HISTORY_SEEN_KEY, max_id.to_string());
+                    }
+                    0
+                }
+                Some(seen) => data
+                    .items
+                    .iter()
+                    .filter(|item| item.id.unwrap_or(0) > seen)
+                    .count() as i64,
+            };
+            s.subs_history.set(data.items);
+            s.subs_history_total.set(total);
+            s.subs_history_page.set(1);
+            s.subs_history_has_more.set(loaded < total && loaded > 0);
+            s.subs_history_error.set(String::new());
+            s.subs_history_unsupported.set(false);
+            s.subs_history_unseen.set(unseen);
+        }
+        Err(err) => {
+            if err.not_found {
+                s.subs_history_unsupported.set(true);
+                s.subs_history_error.set(String::new());
+            } else {
+                let message = handle_unauthorized(s, err);
+                s.subs_history_error.set(message);
+            }
+        }
+    }
+    s.subs_history_loading.set(false);
+}
+
+fn load_more_subscription_history(s: State) {
+    let token = s.token.get();
+    if token.is_empty()
+        || s.subs_history_loading.get()
+        || s.subs_history_loading_more.get()
+        || !s.subs_history_has_more.get()
+    {
+        return;
+    }
+    let next_page = s.subs_history_page.get() + 1;
+    s.subs_history_loading_more.set(true);
+    let _ = spawn(async move {
+        match api::fetch_subscription_history(&token, next_page, SUBS_PAGE_SIZE).await {
+            Ok(data) => {
+                let mut merged = s.subs_history.get();
+                let prev_len = merged.len();
+                for item in data.items {
+                    let exists = item.id.is_some() && merged.iter().any(|old| old.id == item.id);
+                    if !exists {
+                        merged.push(item);
+                    }
+                }
+                let added = merged.len() > prev_len;
+                let total = data.total.max(merged.len() as i64);
+                s.subs_history.set(merged);
+                s.subs_history_total.set(total);
+                s.subs_history_page.set(next_page);
+                s.subs_history_has_more
+                    .set(added && (s.subs_history.get().len() as i64) < total);
+                s.subs_history_error.set(String::new());
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                s.subs_history_error.set(message);
+            }
+        }
+        s.subs_history_loading_more.set(false);
+    });
 }
 
 fn load_more_subscriptions(s: State) {
@@ -2036,6 +2221,7 @@ fn main_screen(s: State) -> impl IntoElement {
     // 请求属于登录后的页面，不随登录表单卸载而取消。
     load_home_all(s, false);
     load_subscriptions(s);
+    load_subscription_history(s);
     view()
         .relative()
         .flex_1()
@@ -2128,6 +2314,7 @@ fn bottom_nav(s: State) -> impl IntoElement {
             "asset:/icons/home-active.png",
             "asset:/icons/home-line.png",
             move || active_main_tab(s) == Tab::Home,
+            || false,
             move || {
                 switch_main_tab(s, Tab::Home);
                 if !s.home_loaded.get() {
@@ -2141,7 +2328,13 @@ fn bottom_nav(s: State) -> impl IntoElement {
             "asset:/icons/bookmark-active.png",
             "asset:/icons/bookmark-line.png",
             move || active_main_tab(s) == Tab::Subscriptions,
-            move || switch_main_tab(s, Tab::Subscriptions),
+            move || s.subs_history_unseen.get() > 0,
+            move || {
+                switch_main_tab(s, Tab::Subscriptions);
+                if s.subs_tab.get() == "completed" {
+                    mark_subs_history_seen(s);
+                }
+            },
         ))
         .child(nav_item(
             s,
@@ -2149,6 +2342,7 @@ fn bottom_nav(s: State) -> impl IntoElement {
             "asset:/icons/film-active.png",
             "asset:/icons/film-line.png",
             move || active_main_tab(s) == Tab::Emby,
+            || false,
             move || {
                 switch_main_tab(s, Tab::Emby);
                 if !s.emby_loaded.get() {
@@ -2162,6 +2356,7 @@ fn bottom_nav(s: State) -> impl IntoElement {
             "asset:/icons/user-active.png",
             "asset:/icons/user-line.png",
             move || active_main_tab(s) == Tab::Profile,
+            || false,
             move || switch_main_tab(s, Tab::Profile),
         ))
 }
@@ -2172,6 +2367,7 @@ fn nav_item(
     active_icon: &'static str,
     inactive_icon: &'static str,
     active: impl Fn() -> bool + Clone + 'static,
+    show_dot: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let active_bg = active.clone();
@@ -2217,7 +2413,20 @@ fn nav_item(
                         .justify_center()
                         .style_when(move || active_off(), |st| st.invisible())
                         .child(icon_img(inactive_icon, 20.0)),
-                ),
+                )
+                .child(when(
+                    show_dot,
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(-2.0))
+                            .right(px(-3.0))
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(0xef4444))
+                    },
+                )),
         )
         .child(
             text(label)
@@ -5017,7 +5226,7 @@ fn format_subscription_state(raw: &str) -> Option<(String, u32, u32)> {
         "N" | "NEW" => ("未开始", 0xeff6ff, 0x2563eb),
         "P" | "PENDING" => ("待定", 0xfffbeb, 0xb45309),
         "S" | "STOPPED" | "PAUSED" | "SUSPENDED" => ("已暂停", 0xf3f4f6, 0x4b5563),
-        "C" | "COMPLETED" | "DONE" => ("已完成", ACCENT_SOFT, ACCENT_DARK),
+        "C" | "COMPLETED" | "DONE" => ("已入库", ACCENT_SOFT, ACCENT_DARK),
         _ => return Some((trimmed.to_owned(), ACCENT_SOFT, ACCENT_DARK)),
     };
     Some((String::from(mapped.0), mapped.1, mapped.2))
@@ -5051,6 +5260,88 @@ fn subscription_key(item: &Subscription) -> String {
     )
 }
 
+fn is_completed_subscription(sub: &Subscription) -> bool {
+    let st = sub.state.trim();
+    st.eq_ignore_ascii_case("C")
+        || st.eq_ignore_ascii_case("COMPLETED")
+        || st.eq_ignore_ascii_case("DONE")
+}
+
+fn subscriptions_subtitle(s: State) -> String {
+    let active = s.subs_total.get().max(s.subs.get().len() as i64);
+    let done = s
+        .subs_history_total
+        .get()
+        .max(s.subs_history.get().len() as i64);
+    if !s.subs_history_unsupported.get() && (done > 0 || !s.subs_history_loading.get()) {
+        format!("追更中 {active} · 已入库 {done}")
+    } else {
+        format!("共 {active} 部订阅")
+    }
+}
+
+fn subs_segment_button(
+    s: State,
+    tab_value: &'static str,
+    label: impl Fn() -> String + 'static,
+    badge_count: impl Fn() -> i64 + Clone + 'static,
+) -> impl IntoElement {
+    let badge_show = badge_count.clone();
+    view()
+        .flex_1()
+        .h(px(34.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(999.0))
+        .bg(move || {
+            if s.subs_tab.get() == tab_value {
+                rgb(CARD)
+            } else {
+                rgba(0x00000000)
+            }
+        })
+        .style_when(move || s.subs_tab.get() == tab_value, |st| st.shadow_xs())
+        .on_press(move || switch_subs_tab(s, tab_value))
+        .child(
+            text(label)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if s.subs_tab.get() == tab_value {
+                        rgb(TEXT)
+                    } else {
+                        rgb(MUTED)
+                    }
+                }),
+        )
+        .child(when(
+            move || badge_show() > 0,
+            move || {
+                let badge_text = badge_count.clone();
+                view()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(rgb(0xef4444))
+                    .child(
+                        text(move || {
+                            let n = badge_text();
+                            if n > 99 {
+                                String::from("99+")
+                            } else {
+                                format!("+{n}")
+                            }
+                        })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff)),
+                    )
+            },
+        ))
+}
+
 fn subscriptions_screen(s: State) -> impl IntoElement {
     view()
         .flex_1()
@@ -5074,13 +5365,10 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                 .text_color(rgb(TEXT)),
                         )
                         .child(
-                            text(move || {
-                                let total = s.subs_total.get().max(s.subs.get().len() as i64);
-                                format!("共 {total} 部订阅")
-                            })
-                            .number_of_lines(1u32)
-                            .text_size(px(12.0))
-                            .text_color(rgb(MUTED)),
+                            text(move || subscriptions_subtitle(s))
+                                .number_of_lines(1u32)
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED)),
                         ),
                 )
                 .child(
@@ -5097,163 +5385,367 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                     .gap(px(5.0))
                                     .px(px(12.0)),
                             )
-                            .active(|style| style.opacity(0.72))
                             .on_press(move || toggle_subs_view(s))
-                                .child(when(
-                                    move || s.subs_grid.get(),
-                                    move || icon_img("asset:/icons/layout-list.png", 13.0),
-                                ))
-                                .child(when(
-                                    move || !s.subs_grid.get(),
-                                    move || icon_img("asset:/icons/layout-grid.png", 13.0),
-                                ))
-                                .child(
-                                    text(move || {
-                                        if s.subs_grid.get() {
-                                            "列表视图"
-                                        } else {
-                                            "网格视图"
-                                        }
-                                    })
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT)),
-                                ),
+                            .child(when(
+                                move || s.subs_grid.get(),
+                                move || icon_img("asset:/icons/layout-list.png", 13.0),
+                            ))
+                            .child(when(
+                                move || !s.subs_grid.get(),
+                                move || icon_img("asset:/icons/layout-grid.png", 13.0),
+                            ))
+                            .child(
+                                text(move || {
+                                    if s.subs_grid.get() {
+                                        "列表视图"
+                                    } else {
+                                        "网格视图"
+                                    }
+                                })
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT)),
+                            ),
                         )
-                        .child(refresh_icon_button(move || load_subscriptions(s)))
+                        .child(refresh_icon_button(move || refresh_all_subscriptions(s)))
                         .child(search_icon_button(move || open_search(s))),
                 ),
         )
-        .child(error_banner(s.subs_error, move || load_subscriptions(s)))
+        // Segmented switch: 追更中 | 已入库
+        .child(
+            view()
+                .px(px(18.0))
+                .pb(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .p(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(0xe8edf3))
+                        .child(subs_segment_button(
+                            s,
+                            "active",
+                            move || {
+                                let n = s.subs_total.get().max(s.subs.get().len() as i64);
+                                format!("追更中 {n}")
+                            },
+                            || 0,
+                        ))
+                        .child(subs_segment_button(
+                            s,
+                            "completed",
+                            move || {
+                                let n = s
+                                    .subs_history_total
+                                    .get()
+                                    .max(s.subs_history.get().len() as i64);
+                                if s.subs_history_unsupported.get() {
+                                    String::from("已入库")
+                                } else {
+                                    format!("已入库 {n}")
+                                }
+                            },
+                            move || s.subs_history_unseen.get(),
+                        )),
+                ),
+        )
         .child(when(
-            move || s.subs_loading.get() && s.subs.get().is_empty(),
+            move || s.subs_tab.get() == "active",
+            move || error_banner(s.subs_error, move || load_subscriptions(s)),
+        ))
+        .child(when(
+            move || s.subs_tab.get() == "completed",
+            move || error_banner(s.subs_history_error, move || load_subscription_history(s)),
+        ))
+        .child(when(
+            move || {
+                (s.subs_tab.get() == "active" && s.subs_loading.get() && s.subs.get().is_empty())
+                    || (s.subs_tab.get() == "completed"
+                        && s.subs_history_loading.get()
+                        && s.subs_history.get().is_empty())
+            },
             move || loading_hint("正在读取订阅…"),
         ))
         .child(
             scroll().flex_1().child(
                 view()
                     .px(px(18.0))
-                    .pb(px(102.0))
+                    .pb(px(116.0))
                     .gap(px(10.0))
+                    // Actionable new-arrivals banner on active tab when completed items arrived
                     .child(when(
                         move || {
-                            !s.subs_loading.get()
-                                && s.subs.get().is_empty()
-                                && s.subs_error.get().trim().is_empty()
+                            s.subs_tab.get() == "active" && s.subs_history_unseen.get() > 0
                         },
                         move || {
                             view()
+                                .flex_row()
                                 .items_center()
-                                .child(empty_state(
-                                    "🍿",
-                                    "还没有订阅",
-                                    "去首页热门影视或搜索挑一部想看的电影和剧集吧。",
-                                ))
+                                .justify_between()
+                                .gap(px(10.0))
+                                .rounded(px(16.0))
+                                .border_1()
+                                .border_color(rgba(0x10b98138))
+                                .bg(rgba(0x10b98114))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .on_press(move || switch_subs_tab(s, "completed"))
                                 .child(
-                                    glass_primary_pill(
-                                        view()
-                                            .h(px(42.0))
-                                            .px(px(24.0))
-                                            .items_center()
-                                            .justify_center(),
-                                    )
-                                    .active(|style| style.opacity(0.8))
-                                    .on_press(move || open_search(s))
-                                    .child(
-                                        text("去搜索")
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xffffff)),
-                                    ),
+                                    text(move || {
+                                        format!(
+                                            "最近有 {} 部订阅已完成入库",
+                                            s.subs_history_unseen.get()
+                                        )
+                                    })
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT_DARK)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(999.0))
+                                        .bg(rgb(0x059669))
+                                        .child(
+                                            text("查看已入库")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff)),
+                                        ),
                                 )
                         },
                     ))
+                    // Active subscriptions tab body
                     .child(when(
-                        move || s.subs_grid.get(),
+                        move || s.subs_tab.get() == "active",
                         move || {
-                            view().gap(px(16.0)).child(each(
-                                move || three_col_rows(s.subs.get()),
-                                |row| three_col_key(row, subscription_key),
-                                move |row, _| {
-                                    let (first, second, third) = row.get();
-                                    view()
-                                        .flex_row()
-                                        .gap(px(10.0))
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .child(subscription_grid_card(s, first)),
+                            view()
+                                .gap(px(10.0))
+                                .child(when(
+                                    move || {
+                                        !s.subs_loading.get()
+                                            && s.subs.get().is_empty()
+                                            && s.subs_error.get().trim().is_empty()
+                                    },
+                                    move || {
+                                        view()
+                                            .items_center()
+                                            .child(empty_state(
+                                                "🍿",
+                                                "当前没有追更中的订阅",
+                                                "已入库的影片可切换到上方「已入库」查看，或去搜索添加新订阅。",
+                                            ))
+                                            .child(
+                                                glass_primary_pill(
+                                                    view()
+                                                        .h(px(42.0))
+                                                        .px(px(24.0))
+                                                        .items_center()
+                                                        .justify_center(),
+                                                )
+                                                .on_press(move || open_search(s))
+                                                .child(
+                                                    text("去搜索")
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xffffff)),
+                                                ),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || s.subs_grid.get(),
+                                    move || {
+                                        view().gap(px(16.0)).child(each(
+                                            move || three_col_rows(s.subs.get()),
+                                            |row| three_col_key(row, subscription_key),
+                                            move |row, _| {
+                                                let (first, second, third) = row.get();
+                                                view()
+                                                    .flex_row()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(subscription_grid_card(s, first)),
+                                                    )
+                                                    .child(match second {
+                                                        Some(item) => view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(subscription_grid_card(s, item)),
+                                                        None => view().flex_1().min_w(px(0.0)),
+                                                    })
+                                                    .child(match third {
+                                                        Some(item) => view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(subscription_grid_card(s, item)),
+                                                        None => view().flex_1().min_w(px(0.0)),
+                                                    })
+                                            },
+                                        ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || !s.subs_grid.get(),
+                                    move || {
+                                        view().gap(px(10.0)).child(each(
+                                            move || s.subs.get(),
+                                            subscription_key,
+                                            move |item, _| subscription_card(s, item.get()),
+                                        ))
+                                    },
+                                ))
+                                .child(load_more_footer(
+                                    s.subs_has_more,
+                                    s.subs_loading_more,
+                                    move || s.subs.get().len(),
+                                    move || load_more_subscriptions(s),
+                                ))
+                        },
+                    ))
+                    // Completed (已入库) subscriptions tab body
+                    .child(when(
+                        move || s.subs_tab.get() == "completed",
+                        move || {
+                            view()
+                                .gap(px(10.0))
+                                .child(when(
+                                    move || s.subs_history_unsupported.get(),
+                                    move || {
+                                        empty_state(
+                                            "⬆️",
+                                            "请更新后端插件",
+                                            "当前 MoviePilot 后端插件暂不支持已入库历史，请升级 WechatSubscribe 插件至 v1.0.7 及以上版本。",
                                         )
-                                        .child(match second {
-                                            Some(item) => view()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .child(subscription_grid_card(s, item)),
-                                            None => view().flex_1().min_w(px(0.0)),
-                                        })
-                                        .child(match third {
-                                            Some(item) => view()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .child(subscription_grid_card(s, item)),
-                                            None => view().flex_1().min_w(px(0.0)),
-                                        })
-                                },
-                            ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !s.subs_history_unsupported.get()
+                                            && !s.subs_history_loading.get()
+                                            && s.subs_history.get().is_empty()
+                                            && s.subs_history_error.get().trim().is_empty()
+                                    },
+                                    move || {
+                                        empty_state(
+                                            "✅",
+                                            "暂无已入库记录",
+                                            "订阅的电影或剧集完成整理入库后会自动展示在这里。",
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !s.subs_history_unsupported.get() && s.subs_grid.get()
+                                    },
+                                    move || {
+                                        view().gap(px(16.0)).child(each(
+                                            move || three_col_rows(s.subs_history.get()),
+                                            |row| three_col_key(row, subscription_key),
+                                            move |row, _| {
+                                                let (first, second, third) = row.get();
+                                                view()
+                                                    .flex_row()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(subscription_grid_card(s, first)),
+                                                    )
+                                                    .child(match second {
+                                                        Some(item) => view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(subscription_grid_card(s, item)),
+                                                        None => view().flex_1().min_w(px(0.0)),
+                                                    })
+                                                    .child(match third {
+                                                        Some(item) => view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(subscription_grid_card(s, item)),
+                                                        None => view().flex_1().min_w(px(0.0)),
+                                                    })
+                                            },
+                                        ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !s.subs_history_unsupported.get() && !s.subs_grid.get()
+                                    },
+                                    move || {
+                                        view().gap(px(10.0)).child(each(
+                                            move || s.subs_history.get(),
+                                            subscription_key,
+                                            move |item, _| subscription_card(s, item.get()),
+                                        ))
+                                    },
+                                ))
+                                .child(load_more_footer(
+                                    s.subs_history_has_more,
+                                    s.subs_history_loading_more,
+                                    move || s.subs_history.get().len(),
+                                    move || load_more_subscription_history(s),
+                                ))
                         },
-                    ))
-                    .child(when(
-                        move || !s.subs_grid.get(),
-                        move || {
-                            view().gap(px(10.0)).child(each(
-                                move || s.subs.get(),
-                                subscription_key,
-                                move |item, _| subscription_card(s, item.get()),
-                            ))
-                        },
-                    ))
-                    .child(load_more_footer(
-                        s.subs_has_more,
-                        s.subs_loading_more,
-                        move || s.subs.get().len(),
-                        move || load_more_subscriptions(s),
                     )),
             ),
         )
 }
 
 fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
+    let completed = is_completed_subscription(&sub);
     let title = if sub.name.trim().is_empty() {
         String::from("未命名订阅")
     } else {
         sub.name.clone()
     };
-    let progress = match (sub.total_episode, sub.lack_episode) {
-        (Some(total), Some(lack)) if total > 0 => {
-            format!("已更新 {}/{} 集", (total - lack).max(0), total)
+    let subtitle = if completed {
+        let date_short = short_date_text(&sub.date);
+        if !date_short.is_empty() {
+            format!("入库 {date_short}")
+        } else if let Some(total) = sub.total_episode.filter(|v| *v > 0) {
+            format!("全 {total} 集")
+        } else {
+            sub.year.clone()
         }
-        (Some(total), _) if total > 0 => format!("目标 {total} 集"),
-        (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
-        _ => String::new(),
-    };
-    let subtitle = if !progress.is_empty() {
-        progress
     } else {
-        let mut parts: Vec<String> = Vec::new();
-        if !sub.year.trim().is_empty() {
-            parts.push(sub.year.clone());
-        }
-        if sub.media_type == "电视剧" {
-            if let Some(season) = sub.season {
-                parts.push(format!("第 {season} 季"));
-            } else {
+        let progress = match (sub.total_episode, sub.lack_episode) {
+            (Some(total), Some(lack)) if total > 0 => {
+                format!("已入库 {}/{} 集", (total - lack).max(0), total)
+            }
+            (Some(total), _) if total > 0 => format!("目标 {total} 集"),
+            (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
+            _ => String::new(),
+        };
+        if !progress.is_empty() {
+            progress
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if !sub.year.trim().is_empty() {
+                parts.push(sub.year.clone());
+            }
+            if sub.media_type == "电视剧" {
+                if let Some(season) = sub.season {
+                    parts.push(format!("第 {season} 季"));
+                } else {
+                    parts.push(sub.media_type.clone());
+                }
+            } else if !sub.media_type.trim().is_empty() {
                 parts.push(sub.media_type.clone());
             }
-        } else if !sub.media_type.trim().is_empty() {
-            parts.push(sub.media_type.clone());
+            parts.join(" · ")
         }
-        parts.join(" · ")
     };
 
     let score = vote_short(sub.vote);
@@ -5296,20 +5788,20 @@ fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
                 .number_of_lines(1u32)
                 .text_size(px(11.0))
                 .line_height(px(15.0))
-                .text_color(rgb(MUTED)),
+                .text_color(if completed { rgb(ACCENT_DARK) } else { rgb(MUTED) }),
         );
     }
 
     let sub_for_press = sub.clone();
     view()
         .gap(px(6.0))
-        .active(|style| style.opacity(0.8))
         .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
         .child(poster_wrap)
         .child(info)
 }
 
 fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
+    let completed = is_completed_subscription(&sub);
     let mut meta_parts: Vec<String> = Vec::new();
     if !sub.year.trim().is_empty() {
         meta_parts.push(sub.year.clone());
@@ -5326,13 +5818,32 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
     }
     let meta = meta_parts.join(" · ");
     let vote = vote_text(sub.vote);
-    let progress = match (sub.total_episode, sub.lack_episode) {
-        (Some(total), Some(lack)) if total > 0 => {
-            format!("已更新 {}/{} 集", (total - lack).max(0), total)
+
+    let progress_ratio = if completed {
+        None
+    } else {
+        match (sub.total_episode, sub.lack_episode) {
+            (Some(total), Some(lack)) if total > 0 => {
+                let have = (total - lack).clamp(0, total);
+                Some((have, total))
+            }
+            _ => None,
         }
-        (Some(total), _) if total > 0 => format!("目标 {total} 集"),
-        (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
-        _ => String::new(),
+    };
+    let progress = if completed {
+        sub.total_episode
+            .filter(|v| *v > 0)
+            .map(|total| format!("全 {total} 集已入库"))
+            .unwrap_or_default()
+    } else {
+        match (sub.total_episode, sub.lack_episode) {
+            (Some(total), Some(lack)) if total > 0 => {
+                format!("已入库 {}/{} 集", (total - lack).max(0), total)
+            }
+            (Some(total), _) if total > 0 => format!("目标 {total} 集"),
+            (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
+            _ => String::new(),
+        }
     };
 
     let mut header_row = view().flex_row().items_start().gap(px(8.0)).child(
@@ -5377,6 +5888,20 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
                 .text_color(rgb(ACCENT_DARK)),
         );
     }
+    if let Some((have, total)) = progress_ratio {
+        let remain = (total - have).max(0);
+        info = info.child(
+            view()
+                .w_full()
+                .h(px(4.0))
+                .flex_row()
+                .rounded(px(999.0))
+                .overflow_hidden()
+                .bg(rgb(0xe2e8f0))
+                .child(view().h_full().bg(rgb(0x059669)).flex_grow(have as f32))
+                .child(view().h_full().flex_grow(remain as f32)),
+        );
+    }
     if !sub.description.trim().is_empty() {
         info = info.child(
             text(sub.description.clone())
@@ -5386,14 +5911,17 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
                 .text_color(rgb(MUTED)),
         );
     }
-    let updated = if !sub.last_update.is_empty() {
+    let updated = if completed {
+        sub.date.clone()
+    } else if !sub.last_update.is_empty() {
         sub.last_update.clone()
     } else {
         sub.date.clone()
     };
     if !updated.is_empty() {
+        let prefix = if completed { "入库于" } else { "更新于" };
         info = info.child(
-            text(format!("更新于 {updated}"))
+            text(format!("{prefix} {updated}"))
                 .text_size(px(11.0))
                 .text_color(rgb(SUBTLE)),
         );
@@ -5407,10 +5935,9 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
             .rounded(px(20.0))
             .p(px(12.0)),
     )
-    .active(|style| style.opacity(0.82))
     .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
-        .child(poster_box(sub.poster.as_deref(), 72.0, 108.0))
-        .child(info)
+    .child(poster_box(sub.poster.as_deref(), 72.0, 108.0))
+    .child(info)
 }
 
 // ---------- Emby screen ----------

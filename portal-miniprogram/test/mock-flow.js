@@ -12,6 +12,30 @@ let errors = []
 let logs = []
 
 const user = { username: 'aBER', server: '家里 Emby' }
+// Pre-seed seen history watermark = 500 so newer history items (501, 502) trigger unseen new-arrival badge/banner
+storage.__nsh_app_storage__ = JSON.stringify({ emby_portal_subs_history_seen: '500' })
+const allHistorySubs = [
+  { id: 502, name: '星际穿越', year: '2014', type: '电影', season: null, poster: 'https://example.com/interstellar.jpg', backdrop: null, vote: 9.4, description: '穿越虫洞寻找新家园', state: 'C', last_update: '', date: '2026-12-31 18:20', total_episode: null, lack_episode: 0, media_source: 'tmdb', media_id: '157336' },
+  { id: 501, name: '漫长的季节', year: '2023', type: '电视剧', season: 1, poster: 'https://example.com/season.jpg', backdrop: null, vote: 9.4, description: '桦林往事', state: 'C', last_update: '', date: '2026-12-30 10:00', total_episode: 12, lack_episode: 0, media_source: 'tmdb', media_id: '224739' },
+  ...Array.from({ length: 20 }, (_, i) => ({
+    id: 499 - i,
+    name: `已入库旧片 ${i + 1}`,
+    year: '2025',
+    type: '电影',
+    season: null,
+    poster: null,
+    backdrop: null,
+    vote: 7.9,
+    description: '',
+    state: 'C',
+    last_update: '',
+    date: '2026-12-01 08:00',
+    total_episode: null,
+    lack_episode: 0,
+    media_source: 'tmdb',
+    media_id: String(7000 + i),
+  })),
+]
 const allSubs = [
   { id: 1, name: '三体', year: '2023', type: '电视剧', season: 2, poster: null, backdrop: null, vote: 8.7, description: '科幻剧集', state: 'R', last_update: '2026-12-30 12:00', date: '2026-01-01', total_episode: 30, lack_episode: 5, media_source: 'tmdb', media_id: '1' },
   { id: 2, name: '沙丘2', year: '2024', type: '电影', season: null, poster: 'https://example.com/p.jpg', backdrop: null, vote: 8.1, description: '', state: 'N', last_update: '', date: '2026-02-02', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '2' },
@@ -160,6 +184,13 @@ global.wx = {
       return respond(opts, 200, { success: true, data: { unlinked: true } })
     }
     if (p === '/api/me') return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: 'ok' })
+    if (p === '/api/subscriptions/history') {
+      const pageNum = Number(url.searchParams.get('page') || '1')
+      const countNum = Number(url.searchParams.get('count') || '20')
+      const start = (pageNum - 1) * countNum
+      const slice = allHistorySubs.slice(start, start + countNum)
+      return respond(opts, 200, { success: true, data: { items: slice, total: allHistorySubs.length, page: pageNum, count: countNum }, message: 'ok' })
+    }
     if (p === '/api/subscriptions') {
       const pageNum = Number(url.searchParams.get('page') || '1')
       const countNum = Number(url.searchParams.get('count') || '20')
@@ -504,8 +535,8 @@ const app = { event: null, text: null }
 
   // 3. Subscriptions tab: pagination ("加载更多"), grid/list toggle, click to Detail
   await press('订阅')
-  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('共 22 部订阅') && pageText().includes('加载更多'), '订阅第1页及加载更多按钮')
-  assert(pageText().includes('订阅中') && pageText().includes('未开始') && pageText().includes('已更新 25/30 集'), '订阅状态与进度')
+  await waitFor(() => pageText().includes('我的订阅') && pageText().includes('追更中 22 · 已入库 22') && pageText().includes('加载更多'), '订阅第1页及加载更多按钮')
+  assert(pageText().includes('订阅中') && pageText().includes('未开始') && pageText().includes('已入库 25/30 集'), '订阅状态与进度')
   findSearchIconButton()
   assertSaneFrames('subscriptions-grid-p1', { expectPoster: true })
   await press('加载更多')
@@ -516,12 +547,27 @@ const app = { event: null, text: null }
   await waitFor(() => pageText().includes('详细信息') && pageText().includes('沙丘2') && pageText().includes('订阅状态：未开始'), '订阅卡片进入详情页')
   app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('我的订阅') && pageText().includes('追更剧集 22'), '详情返回订阅页保留已加载列表')
+  // Verify unseen new-arrival banner & badge on active tab
+  await waitFor(() => pageText().includes('最近有 2 部订阅已完成入库') && pageText().includes('+2') && pageText().includes('已入库 25/30 集'), '新入库提醒条、未读徽标与剧集进度')
   await press('列表视图')
-  await waitFor(() => pageText().includes('网格视图'), '切换到列表视图')
+  await waitFor(() => pageText().includes('网格视图') && pageText().includes('已入库 25/30 集'), '切换到列表视图与剧集进度')
   assert(String(storage.__nsh_app_storage__ || '').includes('emby_portal_subs_view') && String(storage.__nsh_app_storage__ || '').includes('list'), '视图偏好未持久化')
+  // Switch to 已入库 via banner -> marks seen & shows completed list + load more
+  await pressContaining('查看已入库')
+  await waitFor(() => pageText().includes('星际穿越') && pageText().includes('漫长的季节') && pageText().includes('全 12 集已入库') && !pageText().includes('+2'), '切换到已入库并清除未读提醒')
+  assert(String(storage.__nsh_app_storage__ || '').includes('"502"'), '已读水位未更新到最新历史 ID 502')
+  await press('加载更多')
+  await waitFor(() => pageText().includes('已入库旧片 20'), '已入库分页加载第 2 页')
+  // Tap completed item -> Detail shows 已入库 context badge
+  await pressContaining('星际穿越')
+  await waitFor(() => pageText().includes('详细信息') && pageText().includes('星际穿越') && pageText().includes('入库于 2026-12-31'), '已入库卡片进入详情页')
+  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  await waitFor(() => pageText().includes('已入库旧片 20'), '详情返回已入库保留列表')
   await press('网格视图')
   await waitFor(() => pageText().includes('列表视图'), '切回网格视图')
-  console.log('SUCCESS subscriptions pagination, detail & view toggle')
+  await press('追更中 22')
+  await waitFor(() => pageText().includes('三体') && !pageText().includes('最近有 2 部订阅已完成入库'), '切回追更中且已读提醒不再重复出现')
+  console.log('SUCCESS subscriptions pagination, history, unseen badge, detail & view toggle')
 
   // 4. Emby tab: latest load-more, library load-more, click to Detail, Emby search
   await press('媒体库')
