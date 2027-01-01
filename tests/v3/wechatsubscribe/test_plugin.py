@@ -1,6 +1,7 @@
 """公众号订阅插件的消息分发、候选订阅与推送测试。"""
 
 import asyncio
+import base64
 import hashlib
 import json
 import re
@@ -1935,6 +1936,9 @@ def test_portal_image_proxy_verifies_signature(monkeypatch) -> None:
     fetched: List[str] = []
 
     class _Http:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
         def get_res(self, url: str) -> _Response:
             fetched.append(url)
             return _Response()
@@ -2312,3 +2316,91 @@ def test_portal_media_calendar_and_detail(monkeypatch) -> None:
     assert cached_detail["credits"][0]["name"] == "张鲁一"
     assert cached_detail["studios"] == ["企鹅影视"]
     assert cached_detail["imdb_id"] == "tt20242042"
+
+
+def test_portal_image_proxy_douban_referer_and_fallback(monkeypatch) -> None:
+    """豆瓣图片代理携带防盗链 Referer 与 UA，并在主源失败时自动回退备用格式/镜像。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    signed = plugin._portal_image_url(
+        "https://img1.doubanio.com/view/photo/s_ratio_poster/public/p2912345678.webp"
+    )
+    assert signed is not None
+    query = {k: v[0] for k, v in parse_qs(urlparse(signed).query).items()}
+
+    attempts: List[tuple[str, Dict[str, str]]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, content: bytes = b"", ctype: str = "image/jpeg") -> None:
+            self.status_code = status_code
+            self.content = content
+            self.headers = {"Content-Type": ctype}
+
+    class _DoubanHttp:
+        def __init__(self, headers: Dict[str, str] | None = None, **kwargs: Any) -> None:
+            self._headers = headers or {}
+
+        def get_res(self, url: str) -> _Resp:
+            attempts.append((url, dict(self._headers)))
+            # 前两次 .webp 请求模拟豆瓣 403，回退到 .jpg 后成功
+            if url.endswith(".webp"):
+                return _Resp(403)
+            return _Resp(200, b"douban-jpg-bytes", "image/jpeg")
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _DoubanHttp)
+
+    class _Req:
+        def __init__(self, params: Dict[str, str]) -> None:
+            self.query_params = params
+
+    resp = plugin.api_portal_image(_Req(query))
+    assert resp.status_code == 200
+    assert resp.body == b"douban-jpg-bytes"
+    assert attempts[0][1].get("Referer") == "https://movie.douban.com/"
+    assert "Mozilla/5.0" in attempts[0][1].get("User-Agent", "")
+    assert attempts[1][1].get("Referer") == "https://m.douban.com/"
+    assert attempts[2][0].endswith(".jpg")
+
+
+def test_portal_trending_showing_douban_poster_variants(monkeypatch) -> None:
+    """正在热映接口兼容豆瓣 pic/cover_url/协议相对路径 与 TMDB 相对路径海报。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _store = _portal_plugin(monkeypatch)
+    token = _portal_token(plugin)
+    headers = {"authorization": f"Bearer {token}"}
+
+    class _Recommend:
+        def douban_movie_showing(self, page: int = 1) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "title": "片甲",
+                    "douban_id": "1001",
+                    "pic": {"normal": "//img3.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg"},
+                },
+                {
+                    "title": "片乙",
+                    "tmdb_id": "2002",
+                    "poster_path": "/tmdb_rel.jpg",
+                },
+            ]
+
+    monkeypatch.setattr(plugin_module, "RecommendChain", lambda: _Recommend())
+    resp = asyncio.run(
+        plugin.api_portal_media_trending(
+            _PortalRequest("GET", headers=headers, query={"category": "showing"})
+        )
+    )
+    assert resp.status_code == 200
+    items = json.loads(resp.body)["data"]["items"]
+    assert len(items) == 2
+    for item in items:
+        assert item["poster"] and item["poster"].startswith("/api/v1/plugin/WechatSubscribe/portal/image?u=")
+    # 验证协议相对路径已补齐 https:，TMDB 相对路径已补齐完整域名前缀
+    decoded = []
+    for item in items:
+        u = parse_qs(urlparse(item["poster"]).query)["u"][0]
+        decoded.append(base64.urlsafe_b64decode((u + "=" * (-len(u) % 4)).encode("ascii")).decode("utf-8"))
+    assert decoded[0] == "https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg"
+    assert decoded[1] == "https://image.tmdb.org/t/p/w500/tmdb_rel.jpg"

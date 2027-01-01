@@ -22,7 +22,7 @@ const ACCENT_DARK: u32 = 0x047857;
 const ACCENT_SOFT: u32 = 0xd1fae5;
 const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.8.0";
+const APP_VERSION: &str = "1.9.0";
 const SUBS_PAGE_SIZE: i64 = 20;
 const EMBY_LATEST_STEP: i64 = 24;
 const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
@@ -1865,9 +1865,15 @@ fn page_header(
         )
 }
 
+/// Isolates a dynamic `when(...)` slot inside its own container so mounting or
+/// unmounting it never forces sibling `scroll()` / `each()` subtrees to re-serialize.
+fn isolated(child: impl IntoElement) -> impl IntoElement {
+    view().child(child)
+}
+
 fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl IntoElement {
     let on_retry: Rc<dyn Fn()> = Rc::new(on_retry);
-    when(
+    view().child(when(
         move || !message.get().trim().is_empty(),
         move || {
             let retry = on_retry.clone();
@@ -1907,7 +1913,7 @@ fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl 
                     ),
                 )
         },
-    )
+    ))
 }
 
 fn loading_hint(message: &'static str) -> impl IntoElement {
@@ -2753,10 +2759,11 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
 }
 
 fn home_calendar_section(s: State) -> impl IntoElement {
-    when(
+    view().child(when(
         move || !s.calendar_days.get().is_empty(),
         move || {
             view()
+                .pb(px(18.0))
                 .gap(px(10.0))
                 .child(
                     view()
@@ -2937,7 +2944,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                     },
                 ))
         },
-    )
+    ))
 }
 
 fn home_category_rail(
@@ -2946,10 +2953,11 @@ fn home_category_rail(
     title: &'static str,
     items: Signal<Vec<Candidate>>,
 ) -> impl IntoElement {
-    when(
+    view().child(when(
         move || !items.get().is_empty(),
         move || {
             view()
+                .pb(px(18.0))
                 .gap(px(10.0))
                 .child(
                     view()
@@ -2986,7 +2994,7 @@ fn home_category_rail(
                         ),
                 )
         },
-    )
+    ))
 }
 
 fn home_screen(s: State) -> impl IntoElement {
@@ -3005,21 +3013,20 @@ fn home_screen(s: State) -> impl IntoElement {
             move || load_home_all(s, true),
         ))
         .child(error_banner(s.home_error, move || load_home_all(s, true)))
-        .child(when(
+        .child(isolated(when(
             move || {
                 s.home_loading.get()
                     && s.home_all.get().is_empty()
                     && s.calendar_days.get().is_empty()
             },
             move || loading_hint("正在获取热门影视…"),
-        ))
+        )))
         .child(
             scroll().flex_1().child(
                 view()
                     .pt(px(4.0))
                     .pb(px(102.0))
-                    .gap(px(18.0))
-                    .child(when(
+                    .child(isolated(when(
                         move || s.home_unsupported.get(),
                         move || {
                             glass_surface(
@@ -3083,8 +3090,8 @@ fn home_screen(s: State) -> impl IntoElement {
                                     ),
                             )
                         },
-                    ))
-                    .child(when(
+                    )))
+                    .child(isolated(when(
                         move || {
                             s.home_loaded.get()
                                 && !s.home_loading.get()
@@ -3103,7 +3110,7 @@ fn home_screen(s: State) -> impl IntoElement {
                                 "可点击右上角刷新重试，或直接搜索片名订阅。",
                             )
                         },
-                    ))
+                    )))
                     .child(home_calendar_section(s))
                     .child(home_category_rail(s, "all", "流行趋势", s.home_all))
                     .child(home_category_rail(s, "movie", "热门电影", s.home_movie))
@@ -3153,10 +3160,10 @@ fn category_more_screen(s: State) -> impl IntoElement {
         .child(error_banner(s.more_error, move || {
             load_category_more_page(s, s.more_category.get(), 1, false, true);
         }))
-        .child(when(
+        .child(isolated(when(
             move || s.more_loading.get() && s.more_items.get().is_empty(),
             move || loading_hint("正在加载分类内容…"),
-        ))
+        )))
         .child(
             scroll()
                 .flex_1()
@@ -3174,15 +3181,15 @@ fn category_more_screen(s: State) -> impl IntoElement {
                     .px(px(16.0))
                     .pb(px(102.0))
                     .gap(px(16.0))
-                    .child(when(
+                    .child(isolated(when(
                         move || {
                             !s.more_loading.get()
                                 && s.more_items.get().is_empty()
                                 && s.more_error.get().trim().is_empty()
                         },
                         move || empty_state("🎬", "暂无内容", "点击右上角刷新重试。"),
-                    ))
-                    .child(each(
+                    )))
+                    .child(view().gap(px(16.0)).child(each(
                         move || three_col_rows(s.more_items.get()),
                         |row| three_col_key(row, candidate_key),
                         move |row, _| {
@@ -3211,7 +3218,7 @@ fn category_more_screen(s: State) -> impl IntoElement {
                                     None => view().flex_1().min_w(px(0.0)),
                                 })
                         },
-                    ))
+                    )))
                     .child(load_more_footer(
                         s.more_has_more,
                         s.more_loading,
@@ -5732,15 +5739,15 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         .child(subs_scope_button(s, "all", "全部")),
                 ),
         )
-        .child(when(
+        .child(isolated(when(
             move || s.subs_tab.get() == "active",
             move || error_banner(s.subs_error, move || load_subscriptions(s)),
-        ))
-        .child(when(
+        )))
+        .child(isolated(when(
             move || s.subs_tab.get() == "completed",
             move || error_banner(s.subs_history_error, move || load_subscription_history(s)),
-        ))
-        .child(when(
+        )))
+        .child(isolated(when(
             move || {
                 (s.subs_tab.get() == "active" && s.subs_loading.get() && s.subs.get().is_empty())
                     || (s.subs_tab.get() == "completed"
@@ -5748,7 +5755,7 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         && s.subs_history.get().is_empty())
             },
             move || loading_hint("正在读取订阅…"),
-        ))
+        )))
         .child(
             scroll()
                 .flex_1()
@@ -6392,7 +6399,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                 ),
         )
         .child(error_banner(s.emby_error, move || refresh_emby(s)))
-        .child(when(
+        .child(isolated(when(
             move || !s.selected_server.get().is_empty(),
             move || {
                 view()
@@ -6476,8 +6483,8 @@ fn emby_screen(s: State) -> impl IntoElement {
                             ),
                     )
             },
-        ))
-        .child(when(
+        )))
+        .child(isolated(when(
             move || s.emby_search_open.get() || s.emby_search_mode.get(),
             move || {
                 view()
@@ -6539,8 +6546,8 @@ fn emby_screen(s: State) -> impl IntoElement {
                         ),
                 )
             },
-        ))
-        .child(when(
+        )))
+        .child(isolated(when(
             move || s.emby_search_mode.get(),
             move || {
                 view()
@@ -6558,8 +6565,8 @@ fn emby_screen(s: State) -> impl IntoElement {
                     )
                     .child(text_link("返回媒体库", move || clear_emby_search(s)))
             },
-        ))
-        .child(when(
+        )))
+        .child(isolated(when(
             move || {
                 s.emby_loading.get()
                     && s.emby_items.get().is_empty()
@@ -6572,7 +6579,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                     "正在读取 Emby 媒体库…"
                 })
             },
-        ))
+        )))
         .child(
             scroll()
                 .flex_1()
@@ -6648,7 +6655,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                                 )
                         },
                     ))
-                    .child(each(
+                    .child(view().gap(px(16.0)).child(each(
                         move || three_col_rows(s.emby_items.get()),
                         |row| three_col_key(row, emby_item_key),
                         move |row, _| {
@@ -6677,7 +6684,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                                     None => view().flex_1().min_w(px(0.0)),
                                 })
                         },
-                    ))
+                    )))
                     .child(load_more_footer(
                         s.emby_has_more,
                         s.emby_loading_more,
@@ -7000,10 +7007,10 @@ fn search_screen(s: State) -> impl IntoElement {
                     ),
                 ),
         )
-        .child(when(
+        .child(isolated(when(
             move || s.search_searched.get() && !s.search_results.get().is_empty(),
             move || search_filter_bar(s),
-        ))
+        )))
         .child(error_banner(s.search_error, move || {
             let keyword = s.search_query.get();
             let keyword = if keyword.trim().is_empty() {
@@ -7015,10 +7022,10 @@ fn search_screen(s: State) -> impl IntoElement {
                 run_search(s, keyword);
             }
         }))
-        .child(when(
+        .child(isolated(when(
             move || s.search_loading.get() && s.search_results.get().is_empty(),
             move || loading_hint("正在搜索影视信息…"),
-        ))
+        )))
         .child(
             scroll().flex_1().child(
                 view()
@@ -7059,7 +7066,7 @@ fn search_screen(s: State) -> impl IntoElement {
                             )
                         },
                     ))
-                    .child(each(
+                    .child(view().gap(px(12.0)).child(each(
                         move || filtered_search_results(s),
                         |item| {
                             format!(
@@ -7072,7 +7079,7 @@ fn search_screen(s: State) -> impl IntoElement {
                             )
                         },
                         move |item, _| search_result_card(s, item.get()),
-                    )),
+                    ))),
             ),
         )
 }

@@ -44,6 +44,22 @@ Component({
     onTap() {
       this.send({ kind: 'onPress', id: this.data.node.id })
     },
+    onDockHover() {
+      try {
+        if (typeof wx !== 'undefined' && typeof wx.vibrateShort === 'function') {
+          wx.vibrateShort({ type: 'light' })
+        }
+      } catch (_) {}
+    },
+    onDockSelect(e) {
+      const idx = e && typeof e.index === 'number' ? e.index : -1
+      const dk = this.data.node && this.data.node.dk
+      if (!dk || !Array.isArray(dk.ids) || idx < 0 || idx >= dk.ids.length) return
+      const id = dk.ids[idx]
+      if (id != null) {
+        this.send({ kind: 'onPress', id })
+      }
+    },
     onLongPress() {
       this.send({ kind: 'onLongPress', id: this.data.node.id })
     },

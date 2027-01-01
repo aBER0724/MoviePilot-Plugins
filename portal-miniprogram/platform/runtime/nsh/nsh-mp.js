@@ -172,6 +172,7 @@ function wxHost() {
         return canvas
       }
     })(),
+    asyncSetData: true,
     error: (message) => console.error(message),
     log: (level, message) => (level <= 2 ? console.warn(message) : console.log(message)),
   }
@@ -245,10 +246,50 @@ function start(page, host = wxHost(), path = WASM_PATH) {
   const dismissed = new Set()
   let navigating = Promise.resolve()
   const top = () => pages.get(opened.length ? opened[opened.length - 1] : ROOT_ID)
+  // Coalesce overlapping WeChat `setData` calls while one bridge commit is
+  // in flight so rapid list responses never freeze the WebView touch thread.
+  let setDataInFlight = 0
+  let setDataFallback = null
+  const useAsyncSetData = !!host.asyncSetData
+  const releaseSetData = () => {
+    if (setDataInFlight > 0) setDataInFlight--
+    if (setDataInFlight === 0) {
+      if (setDataFallback != null) {
+        host.clearTimeout(setDataFallback)
+        setDataFallback = null
+      }
+      if (!stopped && tree.changes) queueFlush()
+    }
+  }
+  const commitSetData = (target, data) => {
+    if (!useAsyncSetData) {
+      target.setData(data)
+      return
+    }
+    setDataInFlight++
+    let done = false
+    const onDone = () => {
+      if (done) return
+      done = true
+      releaseSetData()
+    }
+    if (setDataFallback != null) host.clearTimeout(setDataFallback)
+    setDataFallback = host.setTimeout(() => {
+      setDataFallback = null
+      setDataInFlight = 0
+      if (!stopped && tree.changes) queueFlush()
+    }, 180)
+    target.setData(data, onDone)
+  }
   // The root's page draws the root's views itself: only modals are over
   // it; a pushed screen's page draws every overlay.
   const showOverlays = (target) => {
-    if (target) target.setData({ ov: target === page ? tree.modals : tree.overlays() })
+    if (!target) return
+    const ov = target === page ? tree.modals : tree.overlays()
+    const key = ov.length ? ov.map((n) => n.id).join(',') : ''
+    if (!key && !target.__nshOvKey) return
+    target.__nshOvKey = key
+    commitSetData(target, { ov })
   }
   // Pages follow the app's stacks: screens pushed are navigated to, the
   // ones it popped are gone back from (in order, one navigation at a time).
@@ -273,11 +314,12 @@ function start(page, host = wxHost(), path = WASM_PATH) {
   const flush = () => {
     flushQueued = false
     if (stopped) return
+    if (setDataInFlight > 0) return
     const { pages: changes, overlays, titles } = tree.take()
     for (const [id, data] of changes) {
       const target = pages.get(id)
       if (target && Object.keys(data).length > 0) {
-        target.setData(data)
+        commitSetData(target, data)
       }
     }
     if (overlays) showOverlays(top())
@@ -569,6 +611,7 @@ function start(page, host = wxHost(), path = WASM_PATH) {
         for (const off of unlisten) if (typeof off === 'function') off()
         if (pumpTimer != null) host.clearTimeout(pumpTimer)
         if (frameTimer != null) host.clearTimeout(frameTimer)
+        if (setDataFallback != null) host.clearTimeout(setDataFallback)
         if (current === app) current = null
       },
     }

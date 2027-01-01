@@ -53,6 +53,10 @@ const RUNTIME: &[(&str, &str)] = &[
         "components/nsh-node/index.wxss",
         include_str!("../../runtime/components/nsh-node/index.wxss"),
     ),
+    (
+        "components/nsh-node/dock.wxs",
+        include_str!("../../runtime/components/nsh-node/dock.wxs"),
+    ),
 ];
 
 /// The tourist AppID WeChat DevTools previews projects without an AppID of

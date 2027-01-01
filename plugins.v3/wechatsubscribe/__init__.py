@@ -57,7 +57,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.8"
+    plugin_version = "1.0.9"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -2682,25 +2682,40 @@ class WechatSubscribe(_PluginBase):
                     0, self._portal_image_cache_bytes - len(cached_bytes)
                 )
         fetch_target = self._portal_append_image_api_key(target)
-        try:
-            res = RequestUtils().get_res(fetch_target)
-        except Exception as err:
-            logger.debug(f"门户图片代理请求失败：{parsed.netloc} {err}")
-            return Response(status_code=404)
-        if res is None or int(getattr(res, "status_code", 0) or 0) != 200:
-            return Response(status_code=404)
-        content = getattr(res, "content", b"")
-        if isinstance(content, str):
-            content = content.encode("utf-8")
+        content = b""
+        content_type = "image/jpeg"
+        for candidate_url, req_headers in self._portal_image_fetch_candidates(fetch_target):
+            try:
+                res = RequestUtils(headers=req_headers, timeout=12).get_res(candidate_url)
+            except Exception as err:
+                logger.debug(f"门户图片代理请求失败：{parsed.netloc} {err}")
+                continue
+            if res is None or int(getattr(res, "status_code", 0) or 0) != 200:
+                continue
+            body = getattr(res, "content", b"")
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            if not body:
+                continue
+            resp_headers = getattr(res, "headers", None) or {}
+            raw_type = ""
+            if hasattr(resp_headers, "get"):
+                raw_type = (
+                    resp_headers.get("Content-Type")
+                    or resp_headers.get("content-type")
+                    or ""
+                )
+            parsed_type = str(raw_type).split(";")[0].strip().lower()
+            if parsed_type.startswith("text/") or parsed_type in {
+                "application/json",
+                "application/xml",
+            }:
+                continue
+            content = body
+            content_type = parsed_type if parsed_type.startswith("image/") else "image/jpeg"
+            break
         if not content:
             return Response(status_code=404)
-        headers = getattr(res, "headers", None) or {}
-        raw_type = ""
-        if hasattr(headers, "get"):
-            raw_type = headers.get("Content-Type") or headers.get("content-type") or ""
-        content_type = str(raw_type).split(";")[0].strip().lower()
-        if not content_type.startswith("image/"):
-            content_type = "image/jpeg"
         if len(content) <= 2 * 1024 * 1024:
             with self._lock:
                 old = self._portal_image_cache.pop(target, None)
@@ -2723,6 +2738,47 @@ class WechatSubscribe(_PluginBase):
             media_type=content_type,
             headers={"Cache-Control": "public, max-age=604800, immutable"},
         )
+
+    @staticmethod
+    def _portal_image_fetch_candidates(target: str) -> List[Tuple[str, Dict[str, str]]]:
+        """按图片域名生成带防盗链 Referer 与浏览器 UA 的请求候选列表。"""
+        parsed = urlparse(target)
+        host = (parsed.hostname or "").lower()
+        base_headers: Dict[str, str] = {
+            "User-Agent": (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 "
+                "Mobile/15E148 Safari/604.1"
+            ),
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        if host == "doubanio.com" or host.endswith(".doubanio.com") or host == "douban.com" or host.endswith(".douban.com"):
+            candidates: List[Tuple[str, Dict[str, str]]] = [
+                (target, {**base_headers, "Referer": "https://movie.douban.com/"}),
+                (target, {**base_headers, "Referer": "https://m.douban.com/"}),
+            ]
+            # 豆瓣部分镜像节点对 .webp 或特定子域返回 403/418，依次尝试 .jpg 与备用镜像节点
+            alt_urls: List[str] = []
+            if target.lower().endswith(".webp"):
+                alt_urls.append(target[:-5] + ".jpg")
+            if host.startswith("img") and host.endswith(".doubanio.com"):
+                for mirror in ("img2.doubanio.com", "img9.doubanio.com", "img1.doubanio.com"):
+                    if mirror != host:
+                        mirrored = parsed._replace(netloc=mirror).geturl()
+                        alt_urls.append(mirrored)
+                        if mirrored.lower().endswith(".webp"):
+                            alt_urls.append(mirrored[:-5] + ".jpg")
+                        break
+            for alt_url in alt_urls:
+                candidates.append(
+                    (alt_url, {**base_headers, "Referer": "https://movie.douban.com/"})
+                )
+            return candidates
+        if host.endswith(".hdslb.com") or host == "hdslb.com":
+            return [(target, {**base_headers, "Referer": "https://www.bilibili.com/"})]
+        if host.endswith(".bgm.tv") or host == "bgm.tv" or host.endswith(".bangumi.tv"):
+            return [(target, {**base_headers, "Referer": "https://bgm.tv/"})]
+        return [(target, base_headers)]
 
     def _portal_media_server_configs_raw(self) -> Dict[str, Any]:
         """带短 TTL 缓存读取媒体服务器配置，避免海量海报代理重复查询宿主配置。"""
@@ -3603,19 +3659,28 @@ class WechatSubscribe(_PluginBase):
             ).strip()
             if len(date_text) >= 4 and date_text[:4].isdigit():
                 year = date_text[:4]
-        poster = str(
+        poster_raw: Any = (
             data.get("poster_path")
             or data.get("poster")
             or data.get("thumb_path")
+            or data.get("cover_url")
+            or data.get("cover")
             or ""
-        ).strip()
-        if poster and "/original/" in poster:
-            poster = poster.replace("/original/", "/w500/")
+        )
+        if not poster_raw:
+            pic = data.get("pic")
+            if isinstance(pic, dict):
+                poster_raw = pic.get("normal") or pic.get("large") or pic.get("url") or ""
+            elif isinstance(pic, str):
+                poster_raw = pic
+        if not poster_raw:
+            images = data.get("images")
+            if isinstance(images, dict):
+                poster_raw = images.get("large") or images.get("medium") or images.get("small") or ""
+        poster = str(poster_raw or "").strip()
         backdrop = str(
             data.get("backdrop_path") or data.get("backdrop") or ""
         ).strip()
-        if backdrop and "/original/" in backdrop:
-            backdrop = backdrop.replace("/original/", "/w1280/")
         number_of_seasons = data.get("number_of_seasons")
         try:
             number_of_seasons = int(number_of_seasons) if number_of_seasons else None
@@ -3638,8 +3703,8 @@ class WechatSubscribe(_PluginBase):
             "media_source": source.value if source is not None else "",
             "media_id": media_id,
             "number_of_seasons": number_of_seasons,
-            "poster": self._portal_image_url(poster) if poster else None,
-            "backdrop": self._portal_image_url(backdrop) if backdrop else None,
+            "poster": self._portal_tmdb_image(poster, "w500") if poster else None,
+            "backdrop": self._portal_tmdb_image(backdrop, "w1280") if backdrop else None,
             "overview": str(data.get("overview") or "").strip(),
             "vote": vote,
             "release_date": release_date,
@@ -3891,9 +3956,11 @@ class WechatSubscribe(_PluginBase):
         text = str(raw).strip()
         if not text:
             return None
-        if text.startswith("/") and not text.startswith("/api/"):
+        if text.startswith("//"):
+            text = f"https:{text}"
+        elif text.startswith("/") and not text.startswith("/api/"):
             text = f"https://image.tmdb.org/t/p/{size}{text}"
-        elif "/original/" in text and size:
+        if "/original/" in text and size:
             text = text.replace("/original/", f"/{size}/")
         return self._portal_image_url(text)
 

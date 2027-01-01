@@ -3,11 +3,9 @@
 // date after each batch of operations (`crates/nsh-miniprogram/
 // src/encode.rs` lists them).
 //
-// A node is `{ id, k, f, s, p, io, t, h, cs, im, c }`: its kind, frame
-// `[x, y, width, height]`, inline CSS, whether it takes presses (`p`) and
-// press in / out (`io`), its text, a scroll view's axis and content size,
-// an image, its drawing as a picture (`cv`, a PNG data URL), and its children in drawing order (the last on top). The page's
-// data is `{ root }`, the node of NSH's root view.
+// A node is `{ id, k, f, s, c, ... }`: default falsy/null fields are omitted
+// so `setData` JSON stays compact, unchanged fields are skipped, and tail
+// appends emit element paths instead of replacing the entire `.c` array.
 
 'use strict'
 
@@ -28,7 +26,52 @@ const STATE_PRESSED = 1
 const STATE_FOCUSED = 4
 
 function node(id, kind) {
-  return { id, k: kind, f: [0, 0, 0, 0], s: '', bo: null, p: false, io: false, lp: false, sc: false, t: null, h: false, cs: null, im: null, cv: null, c: [] }
+  return { id, k: kind, f: [0, 0, 0, 0], s: '', c: [] }
+}
+
+function sameValue(a, b) {
+  if (a === b) return true
+  if (a == null || b == null) return false
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+    return true
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    if ('src' in a && 'src' in b) return a.src === b.src && a.mode === b.mode
+    if ('runs' in a && 'runs' in b) {
+      if (a.x !== b.x || a.y !== b.y) return false
+      if (a.runs.length !== b.runs.length || a.styles.length !== b.styles.length) return false
+      return JSON.stringify(a) === JSON.stringify(b)
+    }
+    if ('active' in a && 'active' in b && 'ids' in a && 'ids' in b) {
+      return (
+        a.active === b.active &&
+        a.dark === b.dark &&
+        a.left === b.left &&
+        a.w === b.w &&
+        a.h === b.h &&
+        a.ids.length === b.ids.length &&
+        a.ids.every((v, i) => v === b.ids[i])
+      )
+    }
+  }
+  return false
+}
+
+function isDockTrack(n) {
+  if (!n || n.k !== 'view' || !n.c || n.c.length !== 5) return false
+  const pill = n.c[0]
+  if (!pill || pill.p || typeof pill.s !== 'string' || pill.s.indexOf('transition-property:transform') < 0) return false
+  return !!(n.c[1].p && n.c[2].p && n.c[3].p && n.c[4].p)
+}
+
+function parseDockActive(css, slotW) {
+  const m = /translateX\((-?\d+(?:\.\d+)?)(%|px)\)/.exec(css || '')
+  if (!m) return 0
+  const v = Number(m[1])
+  const idx = m[2] === '%' ? Math.round(v / 100) : (slotW > 0 ? Math.round(v / slotW) : 0)
+  return idx < 0 ? 0 : idx > 3 ? 3 : idx
 }
 
 class Tree {
@@ -59,6 +102,8 @@ class Tree {
     // the top page, as the native platforms show them in a window of
     // their own, never inside the view that holds them.
     this.modals = []
+    // Cached floating Liquid Glass Dock track id (if mounted).
+    this.dockId = null
   }
 
   /** Whether `id` is a screen pushed over its stack's first: a page root. */
@@ -101,16 +146,20 @@ class Tree {
     return this.take().pages.get(ROOT_ID) || {}
   }
 
+  ensureChanges() {
+    if (!this.changes) {
+      this.changes = { structure: new Set(), appends: new Map(), fields: new Map() }
+    }
+    return this.changes
+  }
+
   /**
    * Applies one batch's operations, keeping what changed for `take`: the
    * batches of a turn go to the render layer together, with paths
    * computed once the tree is as the last one left it.
    */
   add(ops) {
-    // Nodes whose children changed, and nodes whose own fields changed
-    // (field names by id).
-    if (!this.changes) this.changes = { structure: new Set(), fields: new Map() }
-    const { structure, fields } = this.changes
+    const { structure, appends, fields } = this.ensureChanges()
     const touch = (id, field) => {
       if (!fields.has(id)) fields.set(id, new Set())
       fields.get(id).add(field)
@@ -125,7 +174,7 @@ class Tree {
           const parent = this.nodes.get(id)
           const child = this.nodes.get(op[2])
           if (!parent || !child) break
-          this.detach(child, structure)
+          this.detach(child, structure, appends)
           if (child.k === 'modal') {
             this.modals.push(child)
             this.parents.set(child.id, parent.id)
@@ -134,21 +183,36 @@ class Tree {
           }
           const list = parent.k === 'stack' ? this.stackScreens(parent.id) : parent.c
           const before = op[3] == null ? -1 : list.findIndex((n) => n.id === op[3])
-          if (before < 0) list.push(child)
-          else list.splice(before, 0, child)
+          if (before < 0) {
+            if (parent.k !== 'stack' && !structure.has(parent.id)) {
+              if (!appends.has(parent.id)) appends.set(parent.id, list.length)
+            } else {
+              appends.delete(parent.id)
+              structure.add(parent.id)
+            }
+            list.push(child)
+          } else {
+            list.splice(before, 0, child)
+            appends.delete(parent.id)
+            structure.add(parent.id)
+          }
           this.parents.set(child.id, parent.id)
-          if (parent.k === 'stack') parent.c = list.slice(0, 1)
-          structure.add(parent.id)
+          if (parent.k === 'stack') {
+            parent.c = list.slice(0, 1)
+            appends.delete(parent.id)
+            structure.add(parent.id)
+          }
           break
         }
         case 'r': {
           const child = this.nodes.get(id)
-          if (child) this.detach(child, structure)
+          if (child) this.detach(child, structure, appends)
           break
         }
         case 'd': {
           const child = this.nodes.get(id)
-          if (child) this.detach(child, structure)
+          if (child) this.detach(child, structure, appends)
+          if (this.dockId === id) this.dockId = null
           this.nodes.delete(id)
           this.drawings.delete(id)
           this.offsets.delete(id)
@@ -157,6 +221,7 @@ class Tree {
           this.states.delete(id)
           this.typed.delete(id)
           fields.delete(id)
+          appends.delete(id)
           break
         }
         case 'f':
@@ -166,11 +231,7 @@ class Tree {
         case 's': {
           this.set(id, 's', op[2], touch)
           const bo = op[3] || null
-          const cur = this.nodes.get(id)
-          const prev = (cur && cur.bo) || null
-          if (bo !== prev && !(bo && prev && bo[0] === prev[0] && bo[1] === prev[1])) {
-            this.set(id, 'bo', bo, touch)
-          }
+          this.set(id, 'bo', bo, touch)
           break
         }
         case 't':
@@ -242,9 +303,10 @@ class Tree {
           // drawn in the screen, over its content.
           const header = config.header != null ? this.nodes.get(config.header) : null
           if (header && this.parents.get(header.id) !== id) {
-            this.detach(header, structure)
+            this.detach(header, structure, appends)
             screen.c.push(header)
             this.parents.set(header.id, id)
+            appends.delete(id)
             structure.add(id)
           }
           break
@@ -297,24 +359,79 @@ class Tree {
   /** Sets `field` of node `id` to `value` outside a batch (a canvas's
    * picture), for the next `take`. */
   update(id, field, value) {
-    if (!this.changes) this.changes = { structure: new Set(), fields: new Map() }
-    const { fields } = this.changes
+    const { fields } = this.ensureChanges()
     this.set(id, field, value, (i, f) => {
       if (!fields.has(i)) fields.set(i, new Set())
       fields.get(i).add(f)
     })
   }
 
+  /** Screen-relative X coordinate of node `id` by summing parent frames. */
+  absX(id) {
+    let x = 0
+    let cur = id
+    while (cur != null && cur !== ROOT_ID && !this.isPage(cur)) {
+      const n = this.nodes.get(cur)
+      if (!n) break
+      x += (n.f && n.f[0]) || 0
+      cur = this.parents.get(cur)
+    }
+    return Math.round(x * 100) / 100
+  }
+
+  /** Detects the floating Dock track and keeps its `dk` metadata synced. */
+  syncDock(structure, fields, appends) {
+    const touch = (id, field) => {
+      if (!fields.has(id)) fields.set(id, new Set())
+      fields.get(id).add(field)
+    }
+    const check = (id) => {
+      const n = this.nodes.get(id)
+      if (!isDockTrack(n)) return false
+      this.dockId = id
+      const pill = n.c[0]
+      const w = n.f[2] || 0
+      const dk = {
+        active: parseDockActive(pill.s, w / 4),
+        dark: pill.s.indexOf('255,255,255') >= 0,
+        left: this.absX(id),
+        w,
+        h: n.f[3] || 0,
+        ids: [n.c[1].id, n.c[2].id, n.c[3].id, n.c[4].id],
+      }
+      this.set(id, 'dk', dk, touch)
+      return true
+    }
+    if (this.dockId != null && check(this.dockId)) return
+    this.dockId = null
+    for (const id of structure) {
+      if (id !== MODALS && check(id)) return
+    }
+    for (const id of appends.keys()) {
+      if (check(id)) return
+    }
+    for (const id of fields.keys()) {
+      const pid = this.parents.get(id)
+      if (pid != null && check(pid)) return
+    }
+  }
+
   /** What changed since the last `take` (`paths`). */
   take() {
     const changes = this.changes
     this.changes = null
-    return changes ? this.paths(changes.structure, changes.fields) : { pages: new Map(), overlays: false, titles: new Map() }
+    if (!changes) return { pages: new Map(), overlays: false, titles: new Map() }
+    this.syncDock(changes.structure, changes.fields, changes.appends)
+    return this.paths(changes.structure, changes.fields, changes.appends)
   }
 
   set(id, field, value, touch) {
     const n = this.nodes.get(id)
     if (!n) return
+    const prev = n[field]
+    // Omit default falsy/null fields that were never set on the node.
+    if (prev === undefined && (value === false || value === null || value === '')) return
+    if (sameValue(prev, value)) return
     n[field] = value
     touch(id, field)
   }
@@ -324,7 +441,7 @@ class Tree {
     return this.screens.get(id)
   }
 
-  detach(child, structure) {
+  detach(child, structure, appends) {
     const parentId = this.parents.get(child.id)
     if (parentId == null) return
     if (child.k === 'modal') {
@@ -340,6 +457,7 @@ class Tree {
       const i = list.indexOf(child)
       if (i >= 0) list.splice(i, 1)
       if (parent.k === 'stack') parent.c = list.slice(0, 1)
+      if (appends) appends.delete(parent.id)
       structure.add(parent.id)
     }
     this.parents.delete(child.id)
@@ -372,18 +490,27 @@ class Tree {
     return { page: current, path: 'root' + steps.reverse().map((i) => `.c[${i}]`).join('') }
   }
 
-  /** Whether an ancestor of `id` (or `id` itself, `self`) sends its children whole. */
-  covered(id, structure, self) {
+  /** Whether an ancestor of `id` (or `id` itself, `self`) sends it whole. */
+  covered(id, structure, appends, self) {
     const own = this.nodes.get(id)
     if (!self && own && own.k === 'modal') return false
     if (!self && this.isPage(id)) return false
-    let current = self ? id : this.parents.get(id)
+    if (self && structure.has(id)) return true
+    let childId = id
+    let current = this.parents.get(id)
     while (current != null) {
       if (structure.has(current)) return true
+      if (appends && appends.has(current)) {
+        const p = this.nodes.get(current)
+        const start = appends.get(current)
+        const idx = p ? p.c.findIndex((x) => x.id === childId) : -1
+        if (idx >= start) return true
+      }
       // A page's root or a modal: what is above it is drawn elsewhere.
       if (this.isPage(current)) return false
       const n = this.nodes.get(current)
       if (n && n.k === 'modal') return false
+      childId = current
       current = this.parents.get(current)
     }
     return false
@@ -395,7 +522,7 @@ class Tree {
    * (`overlays`, which the top page shows), and the titles of screens
    * that changed (`titles`).
    */
-  paths(structure, fields) {
+  paths(structure, fields, appends) {
     const pages = new Map()
     let overlays = false
     const titles = new Map()
@@ -415,15 +542,33 @@ class Tree {
     for (const id of structure) {
       if (id === ROOT_ID || id === MODALS) overlays = true
       if (id === MODALS) continue
-      if (this.covered(id, structure, false)) continue
+      if (this.covered(id, structure, appends, false)) continue
       const place = this.place(id)
       if (place != null) put(place, '.c', this.nodes.get(id).c)
+    }
+    if (appends) {
+      for (const [id, start] of appends) {
+        if (structure.has(id)) continue
+        if (id === ROOT_ID) overlays = true
+        if (this.covered(id, structure, appends, false)) continue
+        const p = this.nodes.get(id)
+        if (!p || start >= p.c.length) continue
+        const place = this.place(id)
+        if (place == null) continue
+        if (start === 0) {
+          put(place, '.c', p.c)
+        } else {
+          for (let i = start; i < p.c.length; i++) {
+            put(place, `.c[${i}]`, p.c[i])
+          }
+        }
+      }
     }
     for (const [id, names] of fields) {
       if (names.has('title')) titles.set(id, this.nodes.get(id).title)
       // Sent with a parent's children (`covered`): the node object is the
       // same one, already up to date.
-      if (this.covered(id, structure, false)) continue
+      if (this.covered(id, structure, appends, false)) continue
       const place = this.place(id)
       if (place == null) continue
       const n = this.nodes.get(id)
