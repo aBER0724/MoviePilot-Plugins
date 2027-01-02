@@ -418,6 +418,10 @@ pub async fn me(token: &str) -> Result<User, ApiError> {
     request(Some(token), "/api/me", "GET", None).await
 }
 
+pub async fn me_refresh(token: &str) -> Result<User, ApiError> {
+    request(Some(token), "/api/me?refresh=1", "GET", None).await
+}
+
 pub async fn bind_emby(
     token: &str,
     username: &str,

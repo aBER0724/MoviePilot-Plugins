@@ -2431,7 +2431,7 @@ fn refresh_profile(s: State) {
     s.profile_loading.set(true);
     s.profile_error.set(String::new());
     spawn_app(async move {
-        match api::me(&token).await {
+        match api::me_refresh(&token).await {
             Ok(user) => {
                 s.user.set(Some(user));
                 s.profile_error.set(String::new());

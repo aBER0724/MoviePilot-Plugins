@@ -253,7 +253,12 @@ global.wx = {
       linked = false
       return respond(opts, 200, { success: true, data: { unlinked: true } })
     }
-    if (p === '/api/me') return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: 'ok' })
+    if (p === '/api/me') {
+      if (url.searchParams.get('refresh') === '1' && user.emby_bound) {
+        user = { ...user, avatar: 'https://example.com/emby-avatar-v2.jpg' }
+      }
+      return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: 'ok' })
+    }
     if (p === '/api/me/emby/bind') {
       if (payload && payload.username === 'aber_new' && payload.password === 'goodpass') {
         user = {
@@ -1028,6 +1033,12 @@ async function scrollNearBottom(stage) {
     flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === 'https://example.com/emby-avatar.jpg'),
     '绑定成功后「我的」页头像应渲染真实 Emby 头像图片',
   )
+  app.event(findIconButton('/assets/icons/kb-rotate-cw-line-light.png').id, 'onPress')
+  await waitFor(
+    () => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === 'https://example.com/emby-avatar-v2.jpg'),
+    '点击「我的」页刷新按钮应触发 /api/me?refresh=1 并同步最新 Emby 头像',
+  )
+  assert(requests.some(r => r.path === '/api/me' && r.url.includes('refresh=1')), '刷新「我的」页应携带 refresh=1')
   assertSaneFrames('profile-emby-bound')
 
   // Switch Appearance -> Dark Mode

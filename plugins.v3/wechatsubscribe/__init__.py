@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.14"
+    plugin_version = "1.0.15"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -90,6 +90,7 @@ class WechatSubscribe(_PluginBase):
     PORTAL_IMAGE_CACHE_MAX_ITEMS = 256
     PORTAL_IMAGE_CACHE_MAX_BYTES = 24 * 1024 * 1024
     PORTAL_EMBY_CONFIG_CACHE_TTL = 60.0
+    PORTAL_EMBY_AVATAR_CACHE_TTL = 300.0
     USER_SUBSCRIPTIONS_MAX_PER_USER = 500
     PORTAL_API_PREFIX = "/api/v1/plugin/WechatSubscribe"
     USERNAME = "公众号订阅"
@@ -151,6 +152,7 @@ class WechatSubscribe(_PluginBase):
         )
         self._portal_image_cache_bytes: int = 0
         self._portal_emby_config_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._portal_emby_avatar_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}
         self._access_token: Optional[str] = None
         self._access_token_expire_at: float = 0.0
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -223,6 +225,8 @@ class WechatSubscribe(_PluginBase):
                 self._portal_image_cache.clear()
                 self._portal_image_cache_bytes = 0
             self._portal_emby_config_cache = None
+            if hasattr(self, "_portal_emby_avatar_cache") and self._portal_emby_avatar_cache:
+                self._portal_emby_avatar_cache.clear()
         self._portal_secret_cache = None
         with self._token_lock:
             self._access_token = None
@@ -2718,13 +2722,22 @@ class WechatSubscribe(_PluginBase):
                 self._portal_image_cache_bytes = max(
                     0, self._portal_image_cache_bytes - len(cached_bytes)
                 )
+        emby_apikey = self._portal_match_emby_apikey(target)
         fetch_target = self._portal_append_image_api_key(target)
         content = b""
         content_type = "image/jpeg"
         last_status = 0
-        for candidate_url, req_headers, req_proxies in self._portal_image_fetch_candidates(
-            fetch_target
-        ):
+        candidates = self._portal_image_fetch_candidates(fetch_target)
+        if emby_apikey:
+            emby_headers = {
+                **candidates[0][1],
+                "X-Emby-Token": emby_apikey,
+            }
+            candidates = [
+                (fetch_target, emby_headers, {"http": "", "https": ""}),
+                (fetch_target, emby_headers, None),
+            ]
+        for candidate_url, req_headers, req_proxies in candidates:
             req_kwargs: Dict[str, Any] = {
                 "headers": req_headers,
                 "ua": req_headers.get("User-Agent"),
@@ -2816,7 +2829,7 @@ class WechatSubscribe(_PluginBase):
                 "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 "
                 "Mobile/15E148 Safari/604.1"
             ),
-            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Accept": "image/jpeg,image/png,image/webp,*/*;q=0.8",
         }
         # 显式空代理绕过容器环境变量 HTTPS_PROXY，避免豆瓣拦截海外代理节点返回 403/418
         direct_proxies: Dict[str, str] = {"http": "", "https": ""}
@@ -2904,14 +2917,12 @@ class WechatSubscribe(_PluginBase):
                 self._portal_emby_config_cache = (time.time(), configs)
         return configs
 
-    def _portal_append_image_api_key(self, target: str) -> str:
-        """为匹配 Emby/Jellyfin 配置的图片地址补充 API Key，不向外暴露密钥。"""
+    def _portal_match_emby_apikey(self, target: str) -> str:
+        """匹配目标图片 URL 所属的 Emby/Jellyfin 服务器并返回其 API Key。"""
         parsed = urlparse(target)
-        if "api_key=" in parsed.query:
-            return target
         configs = self._portal_media_server_configs_raw()
         if not isinstance(configs, dict):
-            return target
+            return ""
         target_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
         for conf in configs.values():
             cfg = getattr(conf, "config", None)
@@ -2928,11 +2939,20 @@ class WechatSubscribe(_PluginBase):
                     text = f"http://{text}"
                 base_parsed = urlparse(text)
                 base_origin = f"{base_parsed.scheme}://{base_parsed.netloc}".lower()
-                if base_origin != target_origin:
-                    continue
-                separator = "&" if parsed.query else "?"
-                return f"{target}{separator}api_key={quote(apikey, safe='')}"
-        return target
+                if base_origin == target_origin:
+                    return apikey
+        return ""
+
+    def _portal_append_image_api_key(self, target: str) -> str:
+        """为匹配 Emby/Jellyfin 配置的图片地址补充 API Key，不向外暴露密钥。"""
+        parsed = urlparse(target)
+        if "api_key=" in parsed.query:
+            return target
+        apikey = self._portal_match_emby_apikey(target)
+        if not apikey:
+            return target
+        separator = "&" if parsed.query else "?"
+        return f"{target}{separator}api_key={quote(apikey, safe='')}"
 
     def _portal_session_token(self, request: Request) -> str:
         """从 Authorization 或 X-Portal-Token 请求头读取门户会话 Token。"""
@@ -3127,11 +3147,265 @@ class WechatSubscribe(_PluginBase):
                 jellyfin_targets.append(item)
         return emby_targets + jellyfin_targets
 
+    @staticmethod
+    def _portal_build_emby_avatar_url(
+        host: str, prefix: str, emby_user_id: str, avatar_tag: str = ""
+    ) -> str:
+        """拼接 Emby/Jellyfin 用户头像原始地址。"""
+        base = f"{host}{prefix}/Users/{quote(emby_user_id, safe='')}/Images/Primary"
+        if avatar_tag:
+            return f"{base}?tag={quote(avatar_tag, safe='')}&maxHeight=200&quality=90"
+        return f"{base}?maxHeight=200&quality=90"
+
+    @staticmethod
+    def _portal_probe_emby_avatar(
+        host: str, prefix: str, emby_user_id: str, token: str = ""
+    ) -> bool:
+        """当 Emby 用户对象未返回 PrimaryImageTag 时，轻量探测头像端点是否存在有效图片。"""
+        if not host or not emby_user_id:
+            return False
+        url = (
+            f"{host}{prefix}/Users/{quote(emby_user_id, safe='')}/Images/Primary"
+            "?maxHeight=200&quality=90"
+        )
+        headers: Dict[str, str] = {
+            "Accept": "image/jpeg,image/png,image/webp,*/*;q=0.8",
+        }
+        if token:
+            headers["X-Emby-Token"] = token
+            url = f"{url}&api_key={quote(token, safe='')}"
+        for proxies in ({"http": "", "https": ""}, None):
+            req_kwargs: Dict[str, Any] = {"headers": headers, "timeout": 5}
+            if proxies is not None:
+                req_kwargs["proxies"] = proxies
+            try:
+                res = RequestUtils(**req_kwargs).get_res(url)
+            except Exception:
+                continue
+            if res is None:
+                continue
+            status = int(getattr(res, "status_code", 0) or 0)
+            if status != 200:
+                return False
+            body = getattr(res, "content", b"")
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            if not body:
+                return False
+            resp_headers = getattr(res, "headers", None) or {}
+            ctype = ""
+            if hasattr(resp_headers, "get"):
+                ctype = str(
+                    resp_headers.get("Content-Type")
+                    or resp_headers.get("content-type")
+                    or ""
+                ).split(";")[0].strip().lower()
+            if ctype.startswith("text/") or ctype in {"application/json", "application/xml"}:
+                return False
+            return True
+        return False
+
+    def _portal_fetch_emby_user_info(
+        self,
+        target: Dict[str, str],
+        username: str,
+        emby_user_id: str = "",
+        temp_token: str = "",
+    ) -> Optional[Dict[str, str]]:
+        """向 Emby/Jellyfin 查询用户 ID 与最新头像信息（不持久化临时令牌）。"""
+        host = target["host"]
+        stype = target["type"]
+        token = str(target.get("apikey") or temp_token or "").strip()
+        if not host or not token:
+            return None
+        prefixes = (
+            ["/emby", ""]
+            if stype == "emby" and not host.lower().endswith("/emby")
+            else [""]
+        )
+        headers = {
+            "Accept": "application/json",
+            "X-Emby-Token": token,
+        }
+
+        def _get_json(url: str) -> Tuple[int, Any]:
+            sep = "&" if "?" in url else "?"
+            full_url = f"{url}{sep}api_key={quote(token, safe='')}"
+            for proxies in ({"http": "", "https": ""}, None):
+                req_kwargs: Dict[str, Any] = {"headers": headers, "timeout": 8}
+                if proxies is not None:
+                    req_kwargs["proxies"] = proxies
+                try:
+                    res = RequestUtils(**req_kwargs).get_res(full_url)
+                except Exception:
+                    continue
+                if res is None:
+                    continue
+                status = int(getattr(res, "status_code", 0) or 0)
+                if status != 200:
+                    return status, None
+                try:
+                    return 200, res.json()
+                except Exception:
+                    return 200, None
+            return 0, None
+
+        matched_user: Optional[Dict[str, Any]] = None
+        used_prefix = prefixes[0]
+
+        if emby_user_id:
+            for prefix in prefixes:
+                status, data = _get_json(
+                    f"{host}{prefix}/Users/{quote(emby_user_id, safe='')}"
+                )
+                if status == 404:
+                    continue
+                if status == 200 and isinstance(data, dict) and data.get("Id"):
+                    matched_user = data
+                    used_prefix = prefix
+                    break
+                if status != 0:
+                    break
+
+        if matched_user is None and username:
+            target_lower = username.lower()
+            for prefix in prefixes:
+                status, data = _get_json(f"{host}{prefix}/Users")
+                if status == 404:
+                    continue
+                if status == 200 and isinstance(data, list):
+                    used_prefix = prefix
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        if str(item.get("Name") or "").strip() == username:
+                            matched_user = item
+                            break
+                    if matched_user is None:
+                        for item in data:
+                            if not isinstance(item, dict):
+                                continue
+                            if str(item.get("Name") or "").strip().lower() == target_lower:
+                                matched_user = item
+                                break
+                    break
+                if status != 0:
+                    break
+
+        if not isinstance(matched_user, dict):
+            return None
+
+        uid = str(matched_user.get("Id") or emby_user_id or "").strip()
+        tag = str(matched_user.get("PrimaryImageTag") or "").strip()
+        avatar_url = ""
+        if uid and tag:
+            avatar_url = self._portal_build_emby_avatar_url(host, used_prefix, uid, tag)
+        elif uid and self._portal_probe_emby_avatar(host, used_prefix, uid, token):
+            avatar_url = self._portal_build_emby_avatar_url(host, used_prefix, uid, "")
+        return {
+            "emby_user_id": uid,
+            "avatar_tag": tag,
+            "avatar_url": avatar_url,
+            "server": target["name"],
+        }
+
+    def _portal_sync_emby_avatar(
+        self, identity: Dict[str, Any], force: bool = False
+    ) -> Dict[str, Any]:
+        """为已绑定 Emby 的用户补全或刷新真实头像，并回写到关联记录中。"""
+        if not isinstance(identity, dict):
+            return identity
+        username = str(identity.get("username") or "").strip()
+        is_whitelist_only = bool(identity.get("whitelist"))
+        if not username or username == "已授权用户" or is_whitelist_only:
+            return identity
+        server_name = str(identity.get("server") or "").strip()
+        emby_user_id = str(identity.get("emby_user_id") or "").strip()
+        cache_key = f"{server_name.lower()}|{username.lower()}|{emby_user_id}"
+        now = time.time()
+        if not hasattr(self, "_portal_emby_avatar_cache") or self._portal_emby_avatar_cache is None:
+            self._portal_emby_avatar_cache = {}
+        if not force:
+            with self._lock:
+                cached = self._portal_emby_avatar_cache.get(cache_key)
+                if cached and now - cached[0] <= self.PORTAL_EMBY_AVATAR_CACHE_TTL:
+                    info = cached[1]
+                    if info:
+                        return {**identity, **info}
+                    return identity
+
+        targets = self._portal_emby_auth_targets()
+        if not targets:
+            return identity
+        ordered: List[Dict[str, str]] = []
+        if server_name:
+            for item in targets:
+                if item["name"] == server_name or item["name"].lower() == server_name.lower():
+                    ordered.append(item)
+            for item in targets:
+                if item not in ordered:
+                    ordered.append(item)
+        else:
+            ordered = targets
+
+        fetched: Optional[Dict[str, str]] = None
+        for target in ordered:
+            fetched = self._portal_fetch_emby_user_info(
+                target,
+                username=username,
+                emby_user_id=emby_user_id,
+            )
+            if fetched is not None:
+                break
+
+        with self._lock:
+            self._portal_emby_avatar_cache[cache_key] = (
+                time.time(),
+                {
+                    "emby_user_id": fetched["emby_user_id"],
+                    "avatar_tag": fetched["avatar_tag"],
+                    "avatar_url": fetched["avatar_url"],
+                }
+                if fetched is not None
+                else {},
+            )
+
+        if fetched is None:
+            return identity
+
+        merged = dict(identity)
+        merged["emby_user_id"] = fetched["emby_user_id"]
+        merged["avatar_tag"] = fetched["avatar_tag"]
+        merged["avatar_url"] = fetched["avatar_url"]
+        if not server_name and fetched.get("server"):
+            merged["server"] = fetched["server"]
+
+        openid = str(identity.get("openid") or "").strip()
+        if openid:
+            with self._lock:
+                try:
+                    stored = self.get_data("emby_identities")
+                except Exception:
+                    stored = None
+                if isinstance(stored, dict) and isinstance(stored.get(openid), dict):
+                    current = stored[openid]
+                    if str(current.get("username") or "").strip().lower() == username.lower():
+                        updated_entry = dict(current)
+                        updated_entry["emby_user_id"] = fetched["emby_user_id"]
+                        updated_entry["avatar_tag"] = fetched["avatar_tag"]
+                        updated_entry["avatar_url"] = fetched["avatar_url"]
+                        if updated_entry != current:
+                            identities = dict(stored)
+                            identities[openid] = updated_entry
+                            self.save_data("emby_identities", identities)
+        return merged
+
     def _portal_emby_avatar_url(self, identity: Dict[str, Any]) -> Optional[str]:
         """根据 Emby 用户 ID 与 PrimaryImageTag 构造经门户签名的头像代理地址。"""
         emby_user_id = str(identity.get("emby_user_id") or "").strip()
         avatar_tag = str(identity.get("avatar_tag") or "").strip()
         server_name = str(identity.get("server") or "").strip()
+        stored_url = str(identity.get("avatar_url") or "").strip()
         raw_url = ""
         if emby_user_id and avatar_tag:
             targets = self._portal_emby_auth_targets()
@@ -3150,17 +3424,19 @@ class WechatSubscribe(_PluginBase):
                 matched = targets[0]
             if matched is not None:
                 host = matched["host"]
-                prefix = (
-                    "/emby"
-                    if matched["type"] == "emby" and not host.lower().endswith("/emby")
-                    else ""
-                )
-                raw_url = (
-                    f"{host}{prefix}/Users/{quote(emby_user_id, safe='')}/Images/Primary"
-                    f"?tag={quote(avatar_tag, safe='')}&maxHeight=200&quality=90"
-                )
+                if stored_url.startswith(host) and f"tag={quote(avatar_tag, safe='')}" in stored_url:
+                    raw_url = stored_url
+                else:
+                    prefix = (
+                        "/emby"
+                        if matched["type"] == "emby" and not host.lower().endswith("/emby")
+                        else ""
+                    )
+                    raw_url = self._portal_build_emby_avatar_url(
+                        host, prefix, emby_user_id, avatar_tag
+                    )
         if not raw_url:
-            raw_url = str(identity.get("avatar_url") or "").strip()
+            raw_url = stored_url
         if not raw_url:
             return None
         return self._portal_image_url(raw_url)
@@ -3242,17 +3518,23 @@ class WechatSubscribe(_PluginBase):
                 real_username = str(user_obj.get("Name") or username).strip()
                 emby_user_id = str(user_obj.get("Id") or "").strip()
                 avatar_tag = str(user_obj.get("PrimaryImageTag") or "").strip()
-                prefix = (
-                    "/emby"
-                    if stype == "emby" and not host.lower().endswith("/emby")
-                    else ""
-                )
+                prefix = "/emby" if "/emby/Users/" in url else ""
                 avatar_url = (
-                    f"{host}{prefix}/Users/{quote(emby_user_id, safe='')}/Images/Primary"
-                    f"?tag={quote(avatar_tag, safe='')}&maxHeight=200&quality=90"
+                    self._portal_build_emby_avatar_url(host, prefix, emby_user_id, avatar_tag)
                     if emby_user_id and avatar_tag
                     else ""
                 )
+                if emby_user_id and not avatar_url:
+                    temp_token = str(data.get("AccessToken") or "").strip()
+                    extra = self._portal_fetch_emby_user_info(
+                        target,
+                        username=real_username,
+                        emby_user_id=emby_user_id,
+                        temp_token=temp_token,
+                    )
+                    if extra:
+                        avatar_tag = extra.get("avatar_tag") or avatar_tag
+                        avatar_url = extra.get("avatar_url") or avatar_url
                 return {
                     "username": real_username,
                     "server": target["name"],
@@ -3521,7 +3803,14 @@ class WechatSubscribe(_PluginBase):
                     return self._portal_error("微信关联保存失败，请重新获取绑定码", 503)
             self._portal_clear_login_failures(subject)
             self._portal_clear_login_failures(client)
-            return self._portal_login_response(openid, identity, links[openid]["id"])
+            link_id = links[openid]["id"]
+            login_identity = {**identity, "openid": openid}
+        if not login_identity.get("avatar_tag") and not login_identity.get("avatar_url"):
+            login_identity = await asyncio.to_thread(
+                self._portal_sync_emby_avatar, login_identity, False
+            )
+        with self._lock:
+            return self._portal_login_response(openid, login_identity, link_id)
 
     async def api_portal_wechat_unlink(self, request: Request) -> Response:
         """仅允许本次微信登录的用户解除自己的关联。"""
@@ -3564,8 +3853,13 @@ class WechatSubscribe(_PluginBase):
                 403,
             )
         self._portal_clear_login_failures(client_key)
+        login_identity = {**identity, "openid": openid}
+        if not login_identity.get("avatar_tag") and not login_identity.get("avatar_url"):
+            login_identity = await asyncio.to_thread(
+                self._portal_sync_emby_avatar, login_identity, False
+            )
         with self._lock:
-            return self._portal_login_response(openid, identity)
+            return self._portal_login_response(openid, login_identity)
 
     async def api_portal_logout(self, request: Request) -> Response:
         """退出当前门户会话。"""
@@ -3582,12 +3876,18 @@ class WechatSubscribe(_PluginBase):
         return self._portal_ok({"logged_out": True})
 
     async def api_portal_me(self, request: Request) -> Response:
-        """返回当前门户登录用户。"""
+        """返回当前门户登录用户（自动补全/刷新 Emby 头像）。"""
         self._ensure_state()
         session, error = self._portal_authenticate(request)
         if error is not None:
             return error
         assert session is not None
+        force_refresh = str(
+            request.query_params.get("refresh") or ""
+        ).strip().lower() in {"1", "true", "yes"}
+        session = await asyncio.to_thread(
+            self._portal_sync_emby_avatar, session, force_refresh
+        )
         return self._portal_ok(self._portal_user_payload(session))
 
     async def api_portal_emby_bind(self, request: Request) -> Response:
@@ -3655,7 +3955,7 @@ class WechatSubscribe(_PluginBase):
                 sessions[token_hash] = updated_sess
                 self._portal_save_sessions(sessions)
             logger.info(
-                f"门户用户 {openid} 已验证并绑定 Emby 账号 {entry['username']}（{entry['server']}）"
+                f"门户用户 {openid} 已验证并绑定 Emby 账号 {entry['username']}（{entry['server']}，avatar={'yes' if entry.get('avatar_url') else 'no'}）"
             )
             payload = self._portal_user_payload(
                 {**entry, "mini_link_id": fresh_session.get("mini_link_id")}

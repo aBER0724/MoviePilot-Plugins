@@ -3076,3 +3076,150 @@ def test_portal_emby_bind_unbind_and_wizarr_protection(monkeypatch) -> None:
     )
     assert rebind.status_code == 200
     assert json.loads(rebind.body)["data"]["username"] == "AberReal"
+
+
+def test_portal_emby_avatar_sync_and_image_proxy(monkeypatch) -> None:
+    """Wizarr 关联用户与手动绑定用户均能自动同步/刷新 Emby 头像，且图片代理兼容内网直连与非 AVIF。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, store = _portal_plugin(
+        monkeypatch,
+        identities={
+            "openid-wiz": {
+                "openid": "openid-wiz",
+                "username": "WizUser",
+                "server": "WizarrServerAlias",
+                "source": "wizarr",
+            }
+        },
+    )
+    plugin._openids = {"openid-wiz"}
+    plugin._emby_auto_authorize = True
+
+    class _FakeConf:
+        def __init__(self, name: str, stype: str, host: str, apikey: str) -> None:
+            self.name = name
+            self.type = stype
+            self.enabled = True
+            self.config = {"host": host, "apikey": apikey}
+
+    class _FakeHelper:
+        def get_configs(self):
+            return {
+                "HomeEmby": _FakeConf("HomeEmby", "emby", "http://192.168.1.10:8096", "emby-secret"),
+            }
+
+    monkeypatch.setattr(plugin_module, "MediaServerHelper", lambda: _FakeHelper())
+
+    current_tag = {"value": "tag-v1"}
+    get_calls: List[Tuple[str, Dict[str, Any], Any]] = []
+
+    class _FakeResp:
+        def __init__(
+            self,
+            status_code: int,
+            body: Any = None,
+            content: bytes = b"",
+            headers: Optional[Dict[str, str]] = None,
+        ) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.content = content
+            self.headers = headers or {}
+
+        def json(self):
+            return self._body
+
+    class _FakeRequestUtils:
+        def __init__(self, headers=None, proxies=None, **_kwargs) -> None:
+            self.headers = dict(headers or {})
+            self.proxies = proxies
+
+        def get_res(self, url: str):
+            get_calls.append((url, dict(self.headers), self.proxies))
+            if "/emby/Users/u-wiz/Images/Primary" in url or "/emby/Users/u-notags/Images/Primary" in url:
+                return _FakeResp(
+                    200,
+                    content=b"\x89PNG\r\n\x1a\nfake-avatar",
+                    headers={"Content-Type": "image/png"},
+                )
+            if "/emby/Users/u-wiz" in url:
+                return _FakeResp(
+                    200,
+                    body={"Id": "u-wiz", "Name": "WizUser", "PrimaryImageTag": current_tag["value"]},
+                )
+            if "/emby/Users/u-notags" in url:
+                return _FakeResp(
+                    200,
+                    body={"Id": "u-notags", "Name": "NoTagUser", "PrimaryImageTag": ""},
+                )
+            if "/emby/Users" in url:
+                return _FakeResp(
+                    200,
+                    body=[
+                        {"Id": "u-wiz", "Name": "WizUser", "PrimaryImageTag": current_tag["value"]},
+                    ],
+                )
+            return _FakeResp(404)
+
+        def post_res(self, url: str, json=None, allow_redirects=False):
+            if (json or {}).get("Username") == "notags":
+                return _FakeResp(
+                    200,
+                    body={
+                        "User": {"Id": "u-notags", "Name": "NoTagUser"},
+                        "AccessToken": "ephemeral-token",
+                    },
+                )
+            return _FakeResp(401)
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _FakeRequestUtils)
+
+    # 1) 已有 Wizarr 关联账号（无 emby_user_id/avatar_tag 且服务器别名不同）请求 /api/me 自动同步头像
+    token = _portal_token(plugin, openid="openid-wiz")
+    headers = {"authorization": f"Bearer {token}"}
+    me1 = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=headers)))
+    assert me1.status_code == 200
+    data1 = json.loads(me1.body)["data"]
+    assert data1["avatar"].startswith("/api/v1/plugin/WechatSubscribe/portal/image?u=")
+    assert store["emby_identities"]["openid-wiz"]["emby_user_id"] == "u-wiz"
+    assert store["emby_identities"]["openid-wiz"]["avatar_tag"] == "tag-v1"
+
+    # 2) 图片代理拉取该头像：注入 X-Emby-Token + api_key、直连绕过环境代理、且不请求 AVIF
+    qs = parse_qs(urlparse(data1["avatar"]).query)
+    img_res = plugin.api_portal_image(
+        _PortalRequest("GET", query={"u": qs["u"][0], "s": qs["s"][0]})
+    )
+    assert img_res.status_code == 200
+    assert img_res.media_type == "image/png"
+    img_call = [c for c in get_calls if "/Images/Primary" in c[0]][-1]
+    assert "api_key=emby-secret" in img_call[0]
+    assert img_call[1].get("X-Emby-Token") == "emby-secret"
+    assert "image/avif" not in img_call[1].get("Accept", "")
+    assert img_call[2] == {"http": "", "https": ""}
+
+    # 3) Emby 更换头像后，/api/me?refresh=1 强制刷新并同步最新 tag
+    current_tag["value"] = "tag-v2"
+    me2 = asyncio.run(
+        plugin.api_portal_me(_PortalRequest("GET", headers=headers, query={"refresh": "1"}))
+    )
+    assert me2.status_code == 200
+    data2 = json.loads(me2.body)["data"]
+    assert data2["avatar"] != data1["avatar"]
+    assert store["emby_identities"]["openid-wiz"]["avatar_tag"] == "tag-v2"
+
+    # 4) AuthenticateByName 未返回 PrimaryImageTag 但头像端点存在图片时，探测并同步头像
+    bind_res = asyncio.run(
+        plugin.api_portal_emby_bind(
+            _PortalRequest(
+                "POST",
+                headers=headers,
+                body={"username": "notags", "password": "pw", "server": "HomeEmby"},
+            )
+        )
+    )
+    assert bind_res.status_code == 200
+    bind_data = json.loads(bind_res.body)["data"]
+    assert bind_data["username"] == "NoTagUser"
+    assert bind_data["avatar"].startswith("/api/v1/plugin/WechatSubscribe/portal/image?u=")
+    assert "ephemeral-token" not in json.dumps(store, ensure_ascii=False)
