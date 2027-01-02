@@ -7,7 +7,7 @@ import json
 import re
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from app.plugins.wechatsubscribe import WechatSubscribe
@@ -1560,6 +1560,146 @@ def test_portal_media_calendar_monthly_and_episodes(monkeypatch) -> None:
     }
     assert "假面骑士" not in all_titles
     assert "无限挑战" not in all_titles
+
+
+def test_portal_media_calendar_v3_tmdb_chain_movies_and_paginated_bangumi(monkeypatch) -> None:
+    """兼容 V3 MediaChain(无 tmdb_episodes) + TmdbChain、同日多集合并、已订电影上映日与 Bangumi 全周分页。"""
+    import sys
+    import types
+    from datetime import date as _date
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _ = _portal_plugin(monkeypatch)
+    today = _date.today()
+    ym = f"{today.year:04d}-{today.month:02d}"
+
+    sub_tv = SimpleNamespace(
+        id=101,
+        name="士兵荣耀",
+        year=str(today.year),
+        type="电视剧",
+        season=1,
+        tmdbid=900101,
+        poster="",
+        backdrop="",
+        vote=8.6,
+        description="双集连播测试",
+        state="R",
+    )
+    sub_movie = SimpleNamespace(
+        id=102,
+        name="偷偷藏不住",
+        year=str(today.year),
+        type="电影",
+        tmdbid=900102,
+        poster="",
+        backdrop="",
+        vote=8.1,
+        description="已订阅电影",
+        state="R",
+    )
+
+    # 模拟 MoviePilot V3 真实 MediaChain：没有 tmdb_episodes，但支持 tmdb_info
+    class _V3MediaChain:
+        def tmdb_info(self, tmdbid=None, mtype=None, season=None):
+            if tmdbid == 900102:
+                return {"id": 900102, "release_date": f"{ym}-03"}
+            return {}
+
+    class _FakeTmdbChain:
+        def tmdb_episodes(self, tmdbid=None, season=None):
+            if tmdbid == 900101 and season == 1:
+                return [
+                    SimpleNamespace(episode_number=11, air_date=f"{ym}-02"),
+                    SimpleNamespace(episode_number=12, air_date=f"{ym}-02"),
+                ]
+            return []
+
+    fake_tmdb_mod = types.ModuleType("app.chain.tmdb")
+    fake_tmdb_mod.TmdbChain = _FakeTmdbChain
+    monkeypatch.setitem(sys.modules, "app.chain.tmdb", fake_tmdb_mod)
+
+    bangumi_pages_called: List[Tuple[int, int]] = []
+
+    class _PaginatedRecommendChain:
+        def bangumi_calendar(self, page=1, count=30):
+            bangumi_pages_called.append((page, count))
+            if page == 1:
+                # 填满第 1 页（50 条，全部周一~周三），触发继续拉取第 2 页
+                return [
+                    {
+                        "title": f"周{(i % 3) + 1}番{i}",
+                        "year": str(today.year),
+                        "type": "电视剧",
+                        "media_source": "bangumi",
+                        "media_id": str(5000 + i),
+                        "air_weekday": (i % 3) + 1,
+                    }
+                    for i in range(count)
+                ]
+            if page == 2:
+                # 第 2 页包含周四~周日番剧，且数量 < count 表示末页
+                return [
+                    {
+                        "title": f"周{wd}新番",
+                        "year": str(today.year),
+                        "type": "电视剧",
+                        "media_source": "bangumi",
+                        "media_id": str(6000 + wd),
+                        "air_weekday": wd,
+                    }
+                    for wd in (4, 5, 6, 7)
+                ]
+            return []
+
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscriptions",
+        lambda **kwargs: SimpleNamespace(items=[sub_tv, sub_movie], total=2),
+    )
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscription_history",
+        lambda **kwargs: SimpleNamespace(items=[], total=0),
+    )
+    monkeypatch.setattr(plugin_module, "MediaChain", _V3MediaChain)
+    monkeypatch.setattr(plugin_module, "RecommendChain", _PaginatedRecommendChain)
+
+    token = _portal_token(plugin)
+    response = asyncio.run(
+        plugin.api_portal_media_calendar(
+            _PortalRequest(
+                "GET",
+                query={"month": ym},
+                headers={"authorization": f"Bearer {token}"},
+            )
+        )
+    )
+    assert response.status_code == 200
+    data = json.loads(response.body)["data"]
+
+    # 1) TmdbChain 分集生效且同日两集合并为 S1E11-E12
+    day2 = next(d for d in data["month_days"] if d["date"] == f"{ym}-02")
+    soldiers = next((it for it in day2["items"] if it["title"] == "士兵荣耀"), None)
+    assert soldiers is not None
+    assert soldiers["episode_label"] == "S1E11-E12"
+    assert soldiers["subscribed"] is True
+
+    # 2) 已订阅电影上映日精确落格
+    day3 = next(d for d in data["month_days"] if d["date"] == f"{ym}-03")
+    movie_it = next((it for it in day3["items"] if it["title"] == "偷偷藏不住"), None)
+    assert movie_it is not None
+    assert movie_it["type"] == "电影"
+    assert movie_it["subscribed"] is True
+
+    # 3) Bangumi 每日放送分页拉取第 1 页与第 2 页，周四~周日均不再为空
+    assert len(bangumi_pages_called) == 2
+    weekdays_with_bangumi = {
+        d["weekday"]
+        for d in data["month_days"]
+        if any(it.get("media_source") == "bangumi" for it in d["items"])
+    }
+    assert weekdays_with_bangumi == {1, 2, 3, 4, 5, 6, 7}
 
 
 def test_portal_trending_localizes_foreign_titles_to_chinese(monkeypatch) -> None:

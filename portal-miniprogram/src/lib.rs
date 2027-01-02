@@ -717,24 +717,23 @@ fn filter_recent_calendar_items(items: Vec<Candidate>, target_year: i64) -> Vec<
     items
         .into_iter()
         .filter(|item| {
-            if item.my_subscribed || !item.episode_label.trim().is_empty() {
+            if item.subscribed || item.my_subscribed || !item.episode_label.trim().is_empty() {
                 return true;
             }
-            let year_ok = item
-                .year
-                .trim()
-                .get(0..4)
-                .and_then(|s| s.parse::<i64>().ok())
-                .map(|y| y >= min_year)
-                .unwrap_or(true);
-            let rel_ok = item
+            let rel_year = item
                 .release_date
                 .trim()
                 .get(0..4)
+                .and_then(|s| s.parse::<i64>().ok());
+            if let Some(ry) = rel_year {
+                return ry >= min_year;
+            }
+            item.year
+                .trim()
+                .get(0..4)
                 .and_then(|s| s.parse::<i64>().ok())
                 .map(|y| y >= min_year)
-                .unwrap_or(true);
-            year_ok && rel_ok
+                .unwrap_or(true)
         })
         .collect()
 }
@@ -1144,8 +1143,18 @@ fn load_timeline_next_month(s: State) {
 }
 
 fn ensure_timeline_adjacent_months(s: State) {
-    load_timeline_prev_month(s);
-    load_timeline_next_month(s);
+    let anchor = s.calendar_month.get();
+    let cache = s.calendar_month_cache.get();
+    if let Some(prev_ym) = shift_month_str(&anchor, -1) {
+        if !cache.iter().any(|(m, days)| m == &prev_ym && !days.is_empty()) {
+            load_timeline_prev_month(s);
+        }
+    }
+    if let Some(next_ym) = shift_month_str(&anchor, 1) {
+        if !cache.iter().any(|(m, days)| m == &next_ym && !days.is_empty()) {
+            load_timeline_next_month(s);
+        }
+    }
 }
 
 fn set_calendar_mode(s: State, mode: &'static str) {
@@ -1262,6 +1271,16 @@ fn load_home_calendar_month_with_date(
                     s.calendar_timeline_user_scrolled.set(false);
                     timeline_scroll_to_anchor(s, false);
                     ensure_timeline_adjacent_months(s);
+                } else {
+                    // Prefetch adjacent months visible in the leading/trailing cells of the monthly grid
+                    let total_days = s.calendar_month_days.get().len();
+                    let lead = (first_wd.clamp(1, 7) - 1) as usize;
+                    if lead > 0 {
+                        load_timeline_prev_month(s);
+                    }
+                    if total_days > 0 && (lead + total_days) % 7 != 0 {
+                        load_timeline_next_month(s);
+                    }
                 }
             }
             Err(err) => {
@@ -3792,13 +3811,26 @@ enum CalendarGridCell {
         month: String,
         date: String,
         day_num: i64,
+        day: Option<CalendarDay>,
     },
+}
+
+fn lookup_cached_calendar_day(
+    month_cache: &[(String, Vec<CalendarDay>)],
+    month_ym: &str,
+    date_str: &str,
+) -> Option<CalendarDay> {
+    month_cache
+        .iter()
+        .find(|(m, _)| m == month_ym)
+        .and_then(|(_, days)| days.iter().find(|d| d.date == date_str).cloned())
 }
 
 fn build_month_weeks_with_adjacent(
     monthly: Vec<CalendarDay>,
     first_weekday: i64,
     month_ym: &str,
+    month_cache: &[(String, Vec<CalendarDay>)],
 ) -> Vec<Vec<CalendarGridCell>> {
     if monthly.is_empty() {
         return Vec::new();
@@ -3836,10 +3868,13 @@ fn build_month_weeks_with_adjacent(
         if let Some((prev_ym, py, pm, prev_total)) = prev_info {
             let start = prev_total - (lead as i64) + 1;
             for d in start..=prev_total {
+                let date_str = format!("{py:04}-{pm:02}-{d:02}");
+                let cached_day = lookup_cached_calendar_day(month_cache, &prev_ym, &date_str);
                 cells.push(CalendarGridCell::Adjacent {
                     month: prev_ym.clone(),
-                    date: format!("{py:04}-{pm:02}-{d:02}"),
+                    date: date_str,
                     day_num: d,
+                    day: cached_day,
                 });
             }
         }
@@ -3850,16 +3885,20 @@ fn build_month_weeks_with_adjacent(
     let mut next_d = 1_i64;
     while cells.len() % 7 != 0 {
         if let Some((ref next_ym, ny, nm)) = next_info {
+            let date_str = format!("{ny:04}-{nm:02}-{next_d:02}");
+            let cached_day = lookup_cached_calendar_day(month_cache, next_ym, &date_str);
             cells.push(CalendarGridCell::Adjacent {
                 month: next_ym.clone(),
-                date: format!("{ny:04}-{nm:02}-{next_d:02}"),
+                date: date_str,
                 day_num: next_d,
+                day: cached_day,
             });
         } else {
             cells.push(CalendarGridCell::Adjacent {
                 month: String::new(),
                 date: String::new(),
                 day_num: next_d,
+                day: None,
             });
         }
         next_d += 1;
@@ -3876,7 +3915,13 @@ fn calendar_month_weeks(s: State) -> Vec<Vec<CalendarGridCell>> {
         }
         return vec![weekly.into_iter().map(CalendarGridCell::Current).collect()];
     }
-    build_month_weeks_with_adjacent(monthly, s.calendar_first_weekday.get(), &s.calendar_month.get())
+    let cache = s.calendar_month_cache.get();
+    build_month_weeks_with_adjacent(
+        monthly,
+        s.calendar_first_weekday.get(),
+        &s.calendar_month.get(),
+        &cache,
+    )
 }
 
 fn build_timeline_columns(
@@ -3962,20 +4007,26 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
             month,
             date,
             day_num,
+            day: adj_day,
         } => {
             let target_month = month.clone();
             let target_date = date.clone();
-            return view()
+            let adj_items = adj_day.as_ref().map(|d| d.items.as_slice()).unwrap_or(&[]);
+            let adj_total = adj_items.len();
+            let adj_first = adj_items.first().cloned();
+            let adj_overflow = adj_total.saturating_sub(1);
+            let mut adj_cell = view()
                 .flex_1()
                 .min_w(px(0.0))
                 .h(px(64.0))
                 .p(px(SP_1))
+                .gap(px(2.0))
                 .rounded(px(cell_r))
                 .border_1()
                 .border_color(rgba(p.border_subtle))
                 .bg(rgba(p.surface_subtle))
-                .opacity(0.55)
-                .active(|style| style.opacity(0.75))
+                .opacity(0.58)
+                .active(|style| style.opacity(0.80))
                 .on_press(move || {
                     if !target_month.is_empty() {
                         load_home_calendar_month_with_date(
@@ -3997,6 +4048,41 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.text_muted)),
                 );
+            let mini_r = if pill_r > RAD_XS { RAD_XS } else { pill_r };
+            if let Some(item) = adj_first {
+                adj_cell = adj_cell.child(
+                    view()
+                        .w_full()
+                        .px(px(SP_1))
+                        .py(px(1.5))
+                        .rounded(px(mini_r))
+                        .bg(rgba(p.surface_muted))
+                        .child(
+                            text(item.title)
+                                .number_of_lines(1u32)
+                                .text_size(px(9.0))
+                                .line_height(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text_secondary)),
+                        ),
+                );
+                if adj_overflow > 0 {
+                    let more_label = if l == Locale::En {
+                        format!("+{adj_overflow}")
+                    } else {
+                        format!("+{adj_overflow}部")
+                    };
+                    adj_cell = adj_cell.child(
+                        text(more_label)
+                            .number_of_lines(1u32)
+                            .text_size(px(9.0))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text_muted)),
+                    );
+                }
+            }
+            return adj_cell;
         }
     };
     let day_date = day.date.clone();
@@ -11150,8 +11236,24 @@ mod calendar_tests {
         let titles: Vec<&str> = day2.items.iter().map(|i| i.title.as_str()).collect();
         assert_eq!(titles, vec!["跨年新剧"]);
 
-        // Jan 1, 2027 is Friday -> leading 4 cells must show Dec 28, 29, 30, 31 (no empty blanks)
-        let weeks = build_month_weeks_with_adjacent(month_days, first_wd, &month);
+        // Jan 1, 2027 is Friday -> leading 4 cells must show Dec 28, 29, 30, 31 (with cached adjacent items when present)
+        let dec28_day = CalendarDay {
+            weekday: 1,
+            label: String::from("周一"),
+            short_label: String::from("一"),
+            date: String::from("2026-12-28"),
+            short_date: String::from("12-28"),
+            day_num: 28,
+            is_today: false,
+            items: vec![Candidate {
+                title: String::from("信号"),
+                year: String::from("2026"),
+                media_type: String::from("电视剧"),
+                ..Candidate::default()
+            }],
+        };
+        let cache = vec![(String::from("2026-12"), vec![dec28_day.clone()])];
+        let weeks = build_month_weeks_with_adjacent(month_days, first_wd, &month, &cache);
         assert_eq!(weeks.len(), 5);
         assert_eq!(weeks[0].len(), 7);
         assert_eq!(
@@ -11160,6 +11262,7 @@ mod calendar_tests {
                 month: String::from("2026-12"),
                 date: String::from("2026-12-28"),
                 day_num: 28,
+                day: Some(dec28_day),
             }
         );
         assert_eq!(
@@ -11168,9 +11271,38 @@ mod calendar_tests {
                 month: String::from("2026-12"),
                 date: String::from("2026-12-31"),
                 day_num: 31,
+                day: None,
             }
         );
         assert!(matches!(weeks[0][4], CalendarGridCell::Current(ref d) if d.day_num == 1));
+    }
+
+    #[test]
+    fn recent_calendar_filter_keeps_long_running_subscribed_and_current_airing_shows() {
+        let items = vec![
+            Candidate {
+                title: String::from("Running Man"),
+                year: String::from("2010"),
+                release_date: String::from("2027-01-03"),
+                subscribed: true,
+                ..Candidate::default()
+            },
+            Candidate {
+                title: String::from("凡人修仙传"),
+                year: String::from("2020"),
+                release_date: String::from("2027-01-02"),
+                ..Candidate::default()
+            },
+            Candidate {
+                title: String::from("假面骑士"),
+                year: String::from("1971"),
+                release_date: String::from("1971-04-03"),
+                ..Candidate::default()
+            },
+        ];
+        let filtered = filter_recent_calendar_items(items, 2027);
+        let titles: Vec<&str> = filtered.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["Running Man", "凡人修仙传"]);
     }
 
     #[test]

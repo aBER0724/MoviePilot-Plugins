@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.11"
+    plugin_version = "1.0.12"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -140,7 +140,9 @@ class WechatSubscribe(_PluginBase):
         self._portal_trending_cache: Dict[
             Tuple[str, int], Tuple[float, List[Dict[str, Any]]]
         ] = {}
-        self._portal_calendar_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._portal_calendar_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._portal_calendar_ep_cache: Dict[Tuple[int, int], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._portal_calendar_movie_cache: Dict[int, Tuple[float, str]] = {}
         self._portal_detail_cache: Dict[
             Tuple[str, str, str, int], Tuple[float, Dict[str, Any]]
         ] = {}
@@ -4175,10 +4177,155 @@ class WechatSubscribe(_PluginBase):
         result["month_days"] = _clone_days(payload.get("month_days") or [])
         return result
 
+    @staticmethod
+    def _extract_sub_tmdb_id(
+        raw_data: Dict[str, Any], sub_payload: Dict[str, Any]
+    ) -> Optional[int]:
+        """从订阅原始快照或规整字段中提取数字 TMDB ID。"""
+        for key in ("tmdb_id", "tmdbid"):
+            val = raw_data.get(key)
+            if val not in (None, ""):
+                s = str(val).strip()
+                if s.isdigit() and int(s) > 0:
+                    return int(s)
+        sub_mid = str(sub_payload.get("media_id") or "").strip()
+        sub_src = str(sub_payload.get("media_source") or "").strip().lower()
+        if sub_mid.isdigit() and int(sub_mid) > 0 and sub_src in ("", "tmdb"):
+            return int(sub_mid)
+        return None
+
+    @staticmethod
+    def _format_episode_range(season: int, ep_nums: List[int]) -> str:
+        """将同一剧集同一天播出的多集格式化为 SxExx 或 SxExx-Exx。"""
+        cleaned = sorted({int(n) for n in ep_nums if isinstance(n, int) and n > 0})
+        if not cleaned:
+            return ""
+        if len(cleaned) == 1:
+            return f"S{season}E{cleaned[0]:02d}"
+        if cleaned[-1] - cleaned[0] == len(cleaned) - 1:
+            return f"S{season}E{cleaned[0]:02d}-E{cleaned[-1]:02d}"
+        return f"S{season}" + "/".join(f"E{n:02d}" for n in cleaned[:3])
+
+    def _fetch_calendar_sub_episodes(
+        self,
+        media_chain: Any,
+        tmdb_chain: Any,
+        tmdb_id: int,
+        season: int,
+        force: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """兼容 MediaChain 与 TmdbChain 拉取订阅单季分集播出日期，并带内存缓存。"""
+        if not hasattr(self, "_portal_calendar_ep_cache") or not isinstance(
+            self._portal_calendar_ep_cache, dict
+        ):
+            self._portal_calendar_ep_cache = {}
+        cache_key = (int(tmdb_id), int(season))
+        now = time.time()
+        if not force:
+            with self._lock:
+                cached = self._portal_calendar_ep_cache.get(cache_key)
+                if cached and now - cached[0] <= 1800.0:
+                    return cached[1]
+        raw_eps: Any = None
+        # 1) 优先兼容直接挂载 tmdb_episodes 的 MediaChain / 测试桩
+        mc_ep_fn = getattr(media_chain, "tmdb_episodes", None)
+        if callable(mc_ep_fn):
+            try:
+                raw_eps = mc_ep_fn(tmdbid=tmdb_id, season=season)
+            except Exception as err:
+                logger.debug(f"放送日历 MediaChain.tmdb_episodes 失败：{tmdb_id} S{season} {err}")
+        # 2) MoviePilot V3 正式宿主通过 TmdbChain.tmdb_episodes 提供单季分集
+        if not raw_eps and tmdb_chain is not None:
+            tc_ep_fn = getattr(tmdb_chain, "tmdb_episodes", None)
+            if callable(tc_ep_fn):
+                try:
+                    raw_eps = tc_ep_fn(tmdbid=tmdb_id, season=season)
+                except Exception as err:
+                    logger.debug(f"放送日历 TmdbChain.tmdb_episodes 失败：{tmdb_id} S{season} {err}")
+        # 3) 回退 MediaChain.tmdb_info(season=...) 读取 episodes 字段
+        if not raw_eps:
+            mc_info_fn = getattr(media_chain, "tmdb_info", None)
+            if callable(mc_info_fn):
+                try:
+                    season_data = mc_info_fn(
+                        tmdbid=tmdb_id, mtype=MediaType.TV, season=season
+                    )
+                    dumped = self._portal_dump(season_data)
+                    if isinstance(dumped, dict) and isinstance(dumped.get("episodes"), list):
+                        raw_eps = dumped.get("episodes")
+                except Exception as err:
+                    logger.debug(f"放送日历 MediaChain.tmdb_info(season) 失败：{tmdb_id} S{season} {err}")
+        normalized: List[Dict[str, Any]] = []
+        for raw_ep in raw_eps or []:
+            ep = self._portal_dump(raw_ep)
+            if not isinstance(ep, dict):
+                continue
+            air_str = str(ep.get("air_date") or "").strip()[:10]
+            if len(air_str) == 10 and air_str[4] == "-" and air_str[7] == "-":
+                normalized.append(
+                    {
+                        "air_date": air_str,
+                        "episode_number": ep.get("episode_number"),
+                    }
+                )
+        with self._lock:
+            self._portal_calendar_ep_cache[cache_key] = (now, normalized)
+            if len(self._portal_calendar_ep_cache) > 512:
+                self._portal_calendar_ep_cache.pop(
+                    next(iter(self._portal_calendar_ep_cache))
+                )
+        return normalized
+
+    def _fetch_calendar_movie_release_date(
+        self,
+        media_chain: Any,
+        tmdb_chain: Any,
+        tmdb_id: int,
+        force: bool = False,
+    ) -> str:
+        """拉取已订阅电影的精确上映日期（YYYY-MM-DD），带内存缓存。"""
+        if not hasattr(self, "_portal_calendar_movie_cache") or not isinstance(
+            self._portal_calendar_movie_cache, dict
+        ):
+            self._portal_calendar_movie_cache = {}
+        now = time.time()
+        if not force:
+            with self._lock:
+                cached = self._portal_calendar_movie_cache.get(int(tmdb_id))
+                if cached and now - cached[0] <= 1800.0:
+                    return cached[1]
+        release_str = ""
+        for chain_obj in (media_chain, tmdb_chain):
+            if chain_obj is None:
+                continue
+            info_fn = getattr(chain_obj, "tmdb_info", None)
+            if not callable(info_fn):
+                continue
+            try:
+                info = info_fn(tmdbid=tmdb_id, mtype=MediaType.MOVIE)
+                dumped = self._portal_dump(info)
+                if isinstance(dumped, dict):
+                    cand = str(dumped.get("release_date") or "").strip()[:10]
+                    if len(cand) == 10 and cand[4] == "-" and cand[7] == "-":
+                        release_str = cand
+                        break
+            except Exception as err:
+                logger.debug(f"放送日历读取电影上映日失败：{tmdb_id} {err}")
+        with self._lock:
+            self._portal_calendar_movie_cache[int(tmdb_id)] = (now, release_str)
+            if len(self._portal_calendar_movie_cache) > 512:
+                self._portal_calendar_movie_cache.pop(
+                    next(iter(self._portal_calendar_movie_cache))
+                )
+        return release_str
+
     def _fetch_portal_calendar(
-        self, year: Optional[int] = None, month: Optional[int] = None
+        self,
+        year: Optional[int] = None,
+        month: Optional[int] = None,
+        force: bool = False,
     ) -> Dict[str, Any]:
-        """聚合追更订阅分集精准播出日、每日放送与当月热门影视，生成整月与本周放送日历。"""
+        """聚合追更订阅分集精准播出日、已订电影上映日、全周每日放送与当月热门影视，生成整月与本周放送日历。"""
         today = date.today()
         target_year = year or today.year
         target_month = month or today.month
@@ -4207,7 +4354,7 @@ class WechatSubscribe(_PluginBase):
                 return (str(item.get("media_source") or ""), str(item.get("media_id")))
             return (str(item.get("title") or ""), str(item.get("year") or ""))
 
-        def _push_month_day(day_num: int, item: Dict[str, Any], limit: int = 12) -> bool:
+        def _push_month_day(day_num: int, item: Dict[str, Any], limit: int = 30) -> bool:
             if day_num < 1 or day_num > days_in_month:
                 return False
             if len(month_buckets[day_num]) >= limit:
@@ -4219,7 +4366,7 @@ class WechatSubscribe(_PluginBase):
             month_buckets[day_num].append(dict(item))
             return True
 
-        def _push_week_day(wd: int, item: Dict[str, Any], limit: int = 10) -> bool:
+        def _push_week_day(wd: int, item: Dict[str, Any], limit: int = 20) -> bool:
             if wd < 1 or wd > 7:
                 return False
             if len(week_buckets[wd]) >= limit:
@@ -4231,84 +4378,199 @@ class WechatSubscribe(_PluginBase):
             week_buckets[wd].append(dict(item))
             return True
 
-        # 1) 优先从 MoviePilot 活跃订阅拉取分集精准播出日期（精确到 SxExx）
+        # 1) 优先从 MoviePilot 活跃订阅与近期完成订阅并发拉取分集精准播出日与电影上映日
         mp_sub_keys: Set[Tuple[str, str]] = set()
         mp_sub_titles: Set[str] = set()
+        raw_subs_all: List[Any] = []
         try:
-            active_subs = self._fetch_mp_subscriptions_all(max_items=60)
+            raw_subs_all.extend(self._fetch_mp_subscriptions_all(max_items=200) or [])
         except Exception as err:
-            logger.debug(f"放送日历读取订阅跳过：{err}")
-            active_subs = []
+            logger.debug(f"放送日历读取活跃订阅跳过：{err}")
+        try:
+            raw_subs_all.extend(
+                self._fetch_mp_subscription_history_all(max_items=60) or []
+            )
+        except Exception as err:
+            logger.debug(f"放送日历读取订阅历史跳过：{err}")
+
         media_chain = MediaChain()
-        ep_fetch_count = 0
-        for raw_sub in active_subs:
+        tmdb_chain: Any = None
+        try:
+            from app.chain.tmdb import TmdbChain
+
+            tmdb_chain = TmdbChain()
+        except Exception as err:
+            logger.debug(f"放送日历初始化 TmdbChain 跳过：{err}")
+
+        tv_tasks: List[Tuple[Dict[str, Any], int, int]] = []
+        movie_tasks: List[Tuple[Dict[str, Any], Optional[int], str]] = []
+        seen_sub_tasks: Set[Tuple[str, str, int]] = set()
+        for raw_sub in raw_subs_all:
+            raw_data = self._portal_dump(raw_sub)
+            if not isinstance(raw_data, dict):
+                raw_data = {}
             sub = self._portal_subscription_payload(raw_sub)
             sub_mid = str(sub.get("media_id") or "").strip()
             sub_src = str(sub.get("media_source") or "").strip()
             sub_title = str(sub.get("name") or "").strip()
+            sub_type = str(sub.get("type") or "").strip()
             if sub_mid:
                 mp_sub_keys.add((sub_src, sub_mid))
             if sub_title:
                 mp_sub_titles.add(sub_title.lower())
-            if (
-                sub.get("type") == "电视剧"
-                and sub_mid.isdigit()
-                and ep_fetch_count < 16
-                and hasattr(media_chain, "tmdb_episodes")
-            ):
+            tmdb_id = self._extract_sub_tmdb_id(raw_data, sub)
+            if sub_type == "电视剧" and tmdb_id is not None and len(tv_tasks) < 120:
                 season_num = 1
                 try:
                     if sub.get("season") not in (None, ""):
                         season_num = max(1, int(sub["season"]))
                 except (TypeError, ValueError):
                     season_num = 1
-                ep_fetch_count += 1
-                try:
-                    episodes = (
-                        media_chain.tmdb_episodes(
-                            tmdbid=int(sub_mid), season=season_num
-                        )
-                        or []
+                dedup_key = ("tv", str(tmdb_id), season_num)
+                if dedup_key not in seen_sub_tasks:
+                    seen_sub_tasks.add(dedup_key)
+                    tv_tasks.append((sub, tmdb_id, season_num))
+            elif sub_type == "电影" and len(movie_tasks) < 60:
+                dedup_id = str(tmdb_id) if tmdb_id is not None else (sub_mid or sub_title)
+                dedup_key = ("movie", dedup_id, 0)
+                if dedup_key not in seen_sub_tasks:
+                    seen_sub_tasks.add(dedup_key)
+                    raw_rel = str(raw_data.get("release_date") or "").strip()[:10]
+                    movie_tasks.append((sub, tmdb_id, raw_rel))
+
+        tv_results: List[Tuple[Dict[str, Any], int, int, List[Dict[str, Any]]]] = []
+        movie_results: List[Tuple[Dict[str, Any], Optional[int], str]] = []
+        if tv_tasks or movie_tasks:
+            worker_count = min(8, max(1, len(tv_tasks) + len(movie_tasks)))
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                tv_futs = [
+                    (
+                        sub,
+                        tmdb_id,
+                        season_num,
+                        pool.submit(
+                            self._fetch_calendar_sub_episodes,
+                            media_chain,
+                            tmdb_chain,
+                            tmdb_id,
+                            season_num,
+                            force,
+                        ),
                     )
-                except Exception as err:
-                    logger.debug(f"放送日历拉取分集跳过：{sub_title} {err}")
-                    episodes = []
-                for raw_ep in episodes:
-                    ep = self._portal_dump(raw_ep)
-                    air_str = str(ep.get("air_date") or "").strip()[:10]
-                    if not air_str.startswith(month_prefix):
-                        continue
+                    for sub, tmdb_id, season_num in tv_tasks
+                ]
+                movie_futs = []
+                for sub, tmdb_id, raw_rel in movie_tasks:
+                    if len(raw_rel) == 10 and raw_rel[4] == "-" and raw_rel[7] == "-":
+                        movie_results.append((sub, tmdb_id, raw_rel))
+                    elif tmdb_id is not None:
+                        movie_futs.append(
+                            (
+                                sub,
+                                tmdb_id,
+                                pool.submit(
+                                    self._fetch_calendar_movie_release_date,
+                                    media_chain,
+                                    tmdb_chain,
+                                    tmdb_id,
+                                    force,
+                                ),
+                            )
+                        )
+                for sub, tmdb_id, season_num, fut in tv_futs:
                     try:
-                        air_dt = datetime.strptime(air_str, "%Y-%m-%d").date()
-                    except ValueError:
-                        continue
-                    ep_num_raw = ep.get("episode_number")
-                    ep_label = ""
+                        episodes = fut.result() or []
+                    except Exception as err:
+                        logger.debug(
+                            f"放送日历拉取分集跳过：{sub.get('name')} {err}"
+                        )
+                        episodes = []
+                    tv_results.append((sub, tmdb_id, season_num, episodes))
+                for sub, tmdb_id, fut in movie_futs:
                     try:
-                        if ep_num_raw not in (None, ""):
-                            ep_label = f"S{season_num}E{int(ep_num_raw):02d}"
-                    except (TypeError, ValueError):
-                        ep_label = ""
-                    sub_item = {
-                        "title": sub_title,
-                        "year": sub.get("year") or "",
-                        "type": "电视剧",
-                        "media_source": sub_src or "tmdb",
-                        "media_id": sub_mid,
-                        "number_of_seasons": season_num,
-                        "season": season_num,
-                        "poster": sub.get("poster"),
-                        "backdrop": sub.get("backdrop"),
-                        "overview": sub.get("description") or "",
-                        "vote": sub.get("vote"),
-                        "release_date": air_str,
-                        "episode_label": ep_label,
-                        "subscribed": True,
-                        "my_subscribed": False,
-                    }
-                    _push_month_day(air_dt.day, sub_item, limit=12)
-                    if monday <= air_dt <= monday + timedelta(days=6):
-                        _push_week_day(air_dt.isoweekday(), sub_item, limit=10)
+                        rel_str = fut.result() or ""
+                    except Exception as err:
+                        logger.debug(
+                            f"放送日历拉取电影上映日跳过：{sub.get('name')} {err}"
+                        )
+                        rel_str = ""
+                    if rel_str:
+                        movie_results.append((sub, tmdb_id, rel_str))
+
+        week_end = monday + timedelta(days=6)
+        for sub, tmdb_id, season_num, episodes in tv_results:
+            sub_mid = str(sub.get("media_id") or tmdb_id).strip()
+            sub_src = str(sub.get("media_source") or "tmdb").strip() or "tmdb"
+            sub_title = str(sub.get("name") or "").strip()
+            day_eps: Dict[str, List[int]] = {}
+            day_dates: Dict[str, date] = {}
+            for ep in episodes:
+                air_str = str(ep.get("air_date") or "").strip()[:10]
+                if not air_str.startswith(month_prefix):
+                    continue
+                try:
+                    air_dt = datetime.strptime(air_str, "%Y-%m-%d").date()
+                except ValueError:
+                    continue
+                day_dates[air_str] = air_dt
+                bucket = day_eps.setdefault(air_str, [])
+                ep_num_raw = ep.get("episode_number")
+                try:
+                    if ep_num_raw not in (None, ""):
+                        bucket.append(int(ep_num_raw))
+                except (TypeError, ValueError):
+                    pass
+            for air_str, ep_nums in day_eps.items():
+                air_dt = day_dates[air_str]
+                ep_label = self._format_episode_range(season_num, ep_nums)
+                sub_item = {
+                    "title": sub_title,
+                    "year": sub.get("year") or "",
+                    "type": "电视剧",
+                    "media_source": sub_src,
+                    "media_id": sub_mid,
+                    "number_of_seasons": season_num,
+                    "season": season_num,
+                    "poster": sub.get("poster"),
+                    "backdrop": sub.get("backdrop"),
+                    "overview": sub.get("description") or "",
+                    "vote": sub.get("vote"),
+                    "release_date": air_str,
+                    "episode_label": ep_label,
+                    "subscribed": True,
+                    "my_subscribed": False,
+                }
+                _push_month_day(air_dt.day, sub_item, limit=30)
+                if monday <= air_dt <= week_end:
+                    _push_week_day(air_dt.isoweekday(), sub_item, limit=20)
+
+        for sub, tmdb_id, rel_str in movie_results:
+            if not rel_str.startswith(month_prefix):
+                continue
+            try:
+                rel_dt = datetime.strptime(rel_str, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            sub_mid = str(sub.get("media_id") or (tmdb_id or "")).strip()
+            sub_src = str(sub.get("media_source") or "tmdb").strip() or "tmdb"
+            movie_item = {
+                "title": str(sub.get("name") or "").strip(),
+                "year": sub.get("year") or rel_str[:4],
+                "type": "电影",
+                "media_source": sub_src,
+                "media_id": sub_mid,
+                "poster": sub.get("poster"),
+                "backdrop": sub.get("backdrop"),
+                "overview": sub.get("description") or "",
+                "vote": sub.get("vote"),
+                "release_date": rel_str,
+                "episode_label": "",
+                "subscribed": True,
+                "my_subscribed": False,
+            }
+            _push_month_day(rel_dt.day, movie_item, limit=30)
+            if monday <= rel_dt <= week_end:
+                _push_week_day(rel_dt.isoweekday(), movie_item, limit=20)
 
         def _is_mp_subscribed(cand: Dict[str, Any]) -> bool:
             key = (str(cand.get("media_source") or ""), str(cand.get("media_id") or ""))
@@ -4325,86 +4587,128 @@ class WechatSubscribe(_PluginBase):
                 return int(y_str)
             return None
 
-        # 2) 拉取每日放送（Bangumi 当季番表）与当月/当季热门影视（严格过滤历年老片老剧）
+        # 2) 拉取全周每日放送（分页拉满 Bangumi 周一~周日）与当月/当季热门影视（严格过滤历年老片老剧）
         chain = RecommendChain()
         weekly_shows: List[Tuple[int, Dict[str, Any], Optional[date], bool]] = []
         seen_global: Set[Tuple[str, str]] = set()
         min_recent_year = target_year - 1
-        week_end = monday + timedelta(days=6)
         is_current_or_near_month = (
             abs((target_year - today.year) * 12 + (target_month - today.month)) <= 1
         )
 
+        # (method_name, default_type, trust_wd, max_pages, page_size)
         source_plan = (
-            ("bangumi_calendar", MediaType.TV, True, False),
-            ("tmdb_tvs", MediaType.TV, False, True),
-            ("tmdb_movies", MediaType.MOVIE, False, True),
-            ("douban_movie_showing", MediaType.MOVIE, False, True),
-            ("douban_tv_hot", MediaType.TV, False, True),
-            ("douban_tvs", MediaType.TV, False, True),
+            ("bangumi_calendar", MediaType.TV, True, 6, 50),
+            ("tmdb_tvs", MediaType.TV, False, 2, 0),
+            ("tmdb_movies", MediaType.MOVIE, False, 2, 0),
+            ("douban_movie_showing", MediaType.MOVIE, False, 1, 0),
+            ("douban_tv_hot", MediaType.TV, False, 1, 0),
+            ("douban_tvs", MediaType.TV, False, 1, 0),
         )
-        for method_name, default_type, trust_wd, use_page in source_plan:
+        for method_name, default_type, trust_wd, max_pages, page_size in source_plan:
             func = getattr(chain, method_name, None)
             if not callable(func):
                 continue
-            try:
-                raw_list = func(page=1) if use_page else func()
-            except TypeError:
+            prev_page_sig: Optional[Tuple[str, ...]] = None
+            for page_num in range(1, max_pages + 1):
+                used_paging = True
                 try:
-                    raw_list = func()
+                    if page_size > 0:
+                        raw_list = func(page=page_num, count=page_size)
+                    else:
+                        raw_list = func(page=page_num)
+                except TypeError:
+                    try:
+                        raw_list = func(page=page_num)
+                    except TypeError:
+                        if page_num > 1:
+                            break
+                        used_paging = False
+                        try:
+                            raw_list = func()
+                        except Exception as err:
+                            logger.warning(f"门户拉取放送日历失败：{method_name} {err}")
+                            raw_list = []
+                    except Exception as err:
+                        logger.warning(f"门户拉取放送日历失败：{method_name} {err}")
+                        raw_list = []
                 except Exception as err:
                     logger.warning(f"门户拉取放送日历失败：{method_name} {err}")
                     raw_list = []
-            except Exception as err:
-                logger.warning(f"门户拉取放送日历失败：{method_name} {err}")
-                raw_list = []
-            for raw in raw_list or []:
-                data = self._portal_dump(raw)
-                candidate = self._portal_trending_candidate(raw, default_type)
-                if candidate is None:
-                    continue
-                candidate["episode_label"] = ""
-                is_sub = _is_mp_subscribed(candidate)
-                candidate["subscribed"] = is_sub
-                candidate["my_subscribed"] = False
-                gkey = _item_key(candidate)
-                if gkey in seen_global:
-                    continue
-                seen_global.add(gkey)
-                exact_dt = self._parse_air_date(data) if isinstance(data, dict) else None
-                wd = self._parse_air_weekday(data) if isinstance(data, dict) else None
-                cand_year = _candidate_year(candidate, exact_dt)
+                if not raw_list:
+                    break
+                cur_sig = tuple(
+                    str(
+                        self._portal_dump(it).get("title")
+                        or self._portal_dump(it).get("name")
+                        or ""
+                    )
+                    for it in raw_list[:5]
+                )
+                if prev_page_sig is not None and cur_sig == prev_page_sig:
+                    break
+                prev_page_sig = cur_sig
+                for raw in raw_list:
+                    data = self._portal_dump(raw)
+                    candidate = self._portal_trending_candidate(raw, default_type)
+                    if candidate is None:
+                        continue
+                    candidate["episode_label"] = ""
+                    is_sub = _is_mp_subscribed(candidate)
+                    candidate["subscribed"] = is_sub
+                    candidate["my_subscribed"] = False
+                    gkey = _item_key(candidate)
+                    if gkey in seen_global:
+                        continue
+                    seen_global.add(gkey)
+                    exact_dt = (
+                        self._parse_air_date(data) if isinstance(data, dict) else None
+                    )
+                    wd = (
+                        self._parse_air_weekday(data)
+                        if isinstance(data, dict)
+                        else None
+                    )
+                    cand_year = _candidate_year(candidate, exact_dt)
 
-                # 过滤早于目标年前一年的老作品（如 1971 假面骑士、1993 忍者乱太郎、2005 无限挑战）
-                if not is_sub and cand_year is not None and cand_year < min_recent_year:
-                    continue
+                    # 过滤早于目标年前一年的老作品（如 1971 假面骑士、1993 忍者乱太郎、2005 无限挑战）
+                    if (
+                        not is_sub
+                        and cand_year is not None
+                        and cand_year < min_recent_year
+                    ):
+                        continue
 
-                # 精确落在目标月份内的电影/首播剧集直接放到对应日期格
-                if exact_dt is not None and month_start <= exact_dt <= month_end:
-                    _push_month_day(exact_dt.day, candidate, limit=10)
-                    if monday <= exact_dt <= week_end:
-                        _push_week_day(exact_dt.isoweekday(), candidate, limit=10)
+                    # 精确落在目标月份内的电影/首播剧集直接放到对应日期格
+                    if exact_dt is not None and month_start <= exact_dt <= month_end:
+                        _push_month_day(exact_dt.day, candidate, limit=28)
+                        if monday <= exact_dt <= week_end:
+                            _push_week_day(exact_dt.isoweekday(), candidate, limit=20)
 
-                # 仅将当季 Bangumi 番表或近 90 天内开播的新剧按星期映射到当月放送日
-                if trust_wd:
-                    if wd is not None:
-                        weekly_shows.append((wd, candidate, exact_dt, True))
-                elif (
-                    wd is not None
-                    and candidate.get("type") == "电视剧"
-                    and exact_dt is not None
-                    and 0 <= (month_end - exact_dt).days <= 90
-                ):
-                    weekly_shows.append((wd, candidate, exact_dt, False))
+                    # 仅将当季 Bangumi 番表或近 90 天内开播的新剧按星期映射到当月放送日
+                    if trust_wd:
+                        if wd is not None:
+                            weekly_shows.append((wd, candidate, exact_dt, True))
+                    elif (
+                        wd is not None
+                        and candidate.get("type") == "电视剧"
+                        and exact_dt is not None
+                        and 0 <= (month_end - exact_dt).days <= 90
+                    ):
+                        weekly_shows.append((wd, candidate, exact_dt, False))
+                if not used_paging:
+                    break
+                if page_size > 0 and len(raw_list) < page_size:
+                    break
 
         # 将当季周更番剧/新剧按星期映射到目标月份对应日期（尊重开播日且不跨远期月份）
         for wd, cand, exact_dt, trust_wd in weekly_shows:
             week_day_dt = monday + timedelta(days=wd - 1)
             if trust_wd:
                 if exact_dt is None or week_day_dt >= exact_dt:
-                    _push_week_day(wd, cand, limit=10)
+                    _push_week_day(wd, cand, limit=20)
             elif exact_dt is not None and 0 <= (week_day_dt - exact_dt).days <= 90:
-                _push_week_day(wd, cand, limit=8)
+                _push_week_day(wd, cand, limit=16)
 
             if not is_current_or_near_month:
                 continue
@@ -4416,7 +4720,7 @@ class WechatSubscribe(_PluginBase):
                     continue
                 if not trust_wd and exact_dt is not None and (day_dt - exact_dt).days > 90:
                     continue
-                _push_month_day(day_num, cand, limit=8 if trust_wd else 6)
+                _push_month_day(day_num, cand, limit=24 if trust_wd else 16)
 
         all_cal_items: List[Dict[str, Any]] = []
         for bucket in week_buckets.values():
@@ -4500,7 +4804,9 @@ class WechatSubscribe(_PluginBase):
                     return self._portal_ok(
                         self._annotate_calendar_user_subs(cached[1], openid)
                     )
-        payload = await asyncio.to_thread(self._fetch_portal_calendar, year, month)
+        payload = await asyncio.to_thread(
+            self._fetch_portal_calendar, year, month, force
+        )
         if any(day.get("items") for day in payload.get("month_days", [])) or any(
             day.get("items") for day in payload.get("days", [])
         ):
