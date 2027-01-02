@@ -640,7 +640,7 @@ pub fn error_banner_card(
 
 // ---------- Skeleton Loaders (Tip 017 + Tip 028: Match Real Geometry, Zero Layout Shift) ----------
 
-fn skeleton_box(is_dark: bool, w: Option<f32>, h: f32, radius: f32) -> View {
+pub fn skeleton_box(is_dark: bool, w: Option<f32>, h: f32, radius: f32) -> View {
     let p = palette(is_dark);
     let mut el = view().h(px(h)).rounded(px(radius)).bg(rgba(p.skeleton_bg)).animate_pulse();
     if let Some(width) = w {

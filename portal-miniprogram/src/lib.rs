@@ -1100,14 +1100,26 @@ fn timeline_scroll_to_x(s: State, x: f32, animated: bool) {
     });
 }
 
-fn timeline_x_for_date(cols: &[CalendarDay], target_date: &str, lead_one_day: bool) -> Option<f32> {
+fn timeline_has_leading_skeleton(s: State) -> bool {
+    s.calendar_timeline_loading_prev.get() || s.calendar_loading.get()
+}
+
+fn timeline_x_for_date_with_lead(
+    cols: &[CalendarDay],
+    target_date: &str,
+    lead_one_day: bool,
+    lead_skeleton: bool,
+) -> Option<f32> {
     let idx = cols.iter().position(|d| d.date == target_date)?;
     let aligned = if lead_one_day {
         idx.saturating_sub(1)
     } else {
         idx
     };
-    Some((aligned as f32) * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP))
+    // When aligned == 0 (first day of range) and the prev month is loading, keep scroll at 0
+    // so the left skeleton card is directly visible as the loading placeholder.
+    let extra = if lead_skeleton && aligned > 0 { 1 } else { 0 };
+    Some(((aligned + extra) as f32) * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP))
 }
 
 fn timeline_default_anchor_date(s: State) -> String {
@@ -1129,7 +1141,8 @@ fn timeline_default_anchor_date(s: State) -> String {
 
 fn timeline_scroll_to_date(s: State, target_date: &str, lead_one_day: bool, animated: bool) -> bool {
     let cols = calendar_timeline_columns(s);
-    if let Some(x) = timeline_x_for_date(&cols, target_date, lead_one_day) {
+    let lead_skeleton = timeline_has_leading_skeleton(s);
+    if let Some(x) = timeline_x_for_date_with_lead(&cols, target_date, lead_one_day, lead_skeleton) {
         let ym: String = target_date.chars().take(7).collect();
         if ym.len() == 7 {
             s.calendar_timeline_visible_month.set(ym);
@@ -1169,8 +1182,17 @@ fn load_timeline_prev_month(s: State) {
     }
     attempted.push(target_ym.clone());
     s.calendar_timeline_attempted.set(attempted);
+    let prev_x = s.calendar_timeline_scroll_x.get();
     s.calendar_timeline_loading_prev.set(true);
+    if s.calendar_mode.get() == "timeline"
+        && s.calendar_timeline_user_scrolled.get()
+        && prev_x > 1.0
+    {
+        let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+        timeline_scroll_to_x(s, prev_x + step, false);
+    }
     spawn_app(async move {
+        let mut added_cols = 0usize;
         if let Ok(data) = api::fetch_calendar(&token, Some(target_ym.as_str()), false).await {
             let (days, month_days, month, _label, _today_date, _first_wd) =
                 normalize_calendar_payload(data);
@@ -1185,28 +1207,32 @@ fn load_timeline_prev_month(s: State) {
                     .first()
                     .map(|d| d.date.clone());
                 upsert_calendar_month_cache(s, &month, effective);
-                if s.calendar_mode.get() == "timeline" {
-                    let after_cols = calendar_timeline_columns(s);
-                    let added_cols = before_first
-                        .as_deref()
-                        .and_then(|first_date| {
-                            after_cols.iter().position(|d| d.date == first_date)
-                        })
-                        .unwrap_or(0);
-                    if !s.calendar_timeline_user_scrolled.get() {
-                        timeline_scroll_to_anchor(s, false);
-                    } else if added_cols > 0 {
-                        let shift = (added_cols as f32)
-                            * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP);
-                        let compensated = s.calendar_timeline_scroll_x.get() + shift;
-                        timeline_scroll_to_x(s, compensated, false);
-                    }
-                    // Wait one frame before unlocking so stale pre-compensation scroll events cannot re-trigger.
-                    let _ = nsh_core::element::next_frame().await;
-                }
+                let after_cols = calendar_timeline_columns(s);
+                added_cols = before_first
+                    .as_deref()
+                    .and_then(|first_date| {
+                        after_cols.iter().position(|d| d.date == first_date)
+                    })
+                    .unwrap_or(0);
             }
         }
+        let had_skeleton = s.calendar_timeline_loading_prev.get();
         s.calendar_timeline_loading_prev.set(false);
+        if s.calendar_mode.get() == "timeline" {
+            if !s.calendar_timeline_user_scrolled.get() {
+                timeline_scroll_to_anchor(s, false);
+            } else {
+                let net_cols = (added_cols as isize) - if had_skeleton { 1 } else { 0 };
+                if net_cols != 0 {
+                    let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+                    let compensated =
+                        (s.calendar_timeline_scroll_x.get() + (net_cols as f32) * step).max(0.0);
+                    timeline_scroll_to_x(s, compensated, false);
+                }
+            }
+            // Wait one frame before allowing follow-up edge scroll triggers.
+            let _ = nsh_core::element::next_frame().await;
+        }
     });
 }
 
@@ -1275,8 +1301,8 @@ fn set_calendar_mode(s: State, mode: &'static str) {
         let anchor = timeline_default_anchor_date(s);
         s.calendar_timeline_anchor_date.set(anchor);
         s.calendar_timeline_user_scrolled.set(false);
-        timeline_scroll_to_anchor(s, false);
         ensure_timeline_adjacent_months(s);
+        timeline_scroll_to_anchor(s, false);
     }
 }
 
@@ -1370,12 +1396,15 @@ fn load_home_calendar_month_with_date(
                 s.calendar_selected_date.set(target_date);
                 s.calendar_weekday.set(target_wd);
                 s.calendar_loaded.set(true);
+                if s.calendar_req_seq.get() == req_seq {
+                    s.calendar_loading.set(false);
+                }
                 if s.calendar_mode.get() == "timeline" {
                     let anchor = timeline_default_anchor_date(s);
                     s.calendar_timeline_anchor_date.set(anchor);
                     s.calendar_timeline_user_scrolled.set(false);
-                    timeline_scroll_to_anchor(s, false);
                     ensure_timeline_adjacent_months(s);
+                    timeline_scroll_to_anchor(s, false);
                 } else {
                     // Prefetch adjacent months visible in the leading/trailing cells of the monthly grid
                     let total_days = s.calendar_month_days.get().len();
@@ -4694,6 +4723,74 @@ const TIMELINE_COLUMN_WIDTH: f32 = 168.0;
 const TIMELINE_COLUMN_GAP: f32 = 12.0;
 const TIMELINE_COLUMN_HEIGHT: f32 = 384.0;
 
+fn calendar_timeline_skeleton_column(dk: bool) -> impl IntoElement {
+    let p = palette(dk);
+    let inner_r = inner_radius(RAD_LG, SP_2);
+    let thumb_r = inner_radius(inner_r, SP_1);
+
+    let mut col = enter_fade(
+        view()
+            .w(px(TIMELINE_COLUMN_WIDTH))
+            .h(px(TIMELINE_COLUMN_HEIGHT))
+            .flex_shrink_0()
+            .p(px(SP_2))
+            .gap(px(SP_2))
+            .rounded(px(RAD_LG))
+            .border_1()
+            .border_color(rgba(p.border))
+            .bg(rgba(p.surface_glass)),
+        DUR_TAB,
+    )
+    .child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .pb(px(SP_1))
+            .border_b_1()
+            .border_color(rgba(p.divider))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_1))
+                    .child(skeleton_box(dk, Some(64.0), 16.0, RAD_SM))
+                    .child(skeleton_box(dk, Some(28.0), 14.0, RAD_SM)),
+            )
+            .child(skeleton_box(dk, Some(26.0), 14.0, RAD_SM)),
+    );
+
+    let mut list = view().flex_1().gap(px(SP_2));
+    for _ in 0..4 {
+        list = list.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(SP_2))
+                .p(px(SP_2))
+                .rounded(px(inner_r))
+                .bg(rgba(p.surface))
+                .border_1()
+                .border_color(rgba(p.border_subtle))
+                .child(skeleton_box(dk, Some(40.0), 56.0, thumb_r))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(SP_2))
+                        .child(skeleton_box(dk, None, 13.0, RAD_SM))
+                        .child(skeleton_box(dk, Some(66.0), 11.0, RAD_SM)),
+                ),
+        );
+    }
+
+    col = col
+        .child(list)
+        .child(skeleton_box(dk, None, 32.0, inner_r));
+    col
+}
+
 fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
     let dk = is_dark(s);
     let p = palette(dk);
@@ -5013,16 +5110,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         } else {
                                             s.calendar_month_label.get()
                                         };
-                                        let syncing = s.calendar_loading.get()
-                                            || (s.calendar_mode.get() == "timeline"
-                                                && (s.calendar_timeline_loading_prev.get()
-                                                    || s.calendar_timeline_loading_next.get()));
-                                        if syncing && !label.is_empty() {
-                                            format!(
-                                                "{label} · {}",
-                                                tr(l, "同步中", "Syncing")
-                                            )
-                                        } else if !label.is_empty() {
+                                        if !label.is_empty() {
                                             label
                                         } else {
                                             tr(l, "本周排期", "Schedule").to_string()
@@ -5398,7 +5486,26 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                     move || {
                         view()
                             .child(when(
-                                move || calendar_timeline_columns(s).is_empty(),
+                                move || {
+                                    calendar_timeline_columns(s).is_empty()
+                                        && s.calendar_loading.get()
+                                },
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .items_stretch()
+                                        .gap(px(TIMELINE_COLUMN_GAP))
+                                        .px(px(PAGE_X))
+                                        .overflow_hidden()
+                                        .child(calendar_timeline_skeleton_column(dk))
+                                        .child(calendar_timeline_skeleton_column(dk))
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    calendar_timeline_columns(s).is_empty()
+                                        && !s.calendar_loading.get()
+                                },
                                 move || {
                                     surface_card(dk, SurfaceKind::Glass, RAD_LG, SP_5)
                                         .mx(px(PAGE_X))
@@ -5436,7 +5543,14 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             if !cols.is_empty() {
                                                 let step =
                                                     TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
-                                                let idx = ((offset_x + 40.0) / step).floor()
+                                                let lead_px = if timeline_has_leading_skeleton(s) {
+                                                    step
+                                                } else {
+                                                    0.0
+                                                };
+                                                let idx = (((offset_x - lead_px).max(0.0) + 40.0)
+                                                    / step)
+                                                    .floor()
                                                     as usize;
                                                 let vis_col = cols
                                                     .get(idx)
@@ -5473,6 +5587,10 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 .items_stretch()
                                                 .gap(px(TIMELINE_COLUMN_GAP))
                                                 .px(px(PAGE_X))
+                                                .child(when(
+                                                    move || timeline_has_leading_skeleton(s),
+                                                    move || calendar_timeline_skeleton_column(dk),
+                                                ))
                                                 .child(each(
                                                     move || calendar_timeline_columns(s),
                                                     move |day| {
@@ -5494,6 +5612,10 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                     move |day, _| {
                                                         calendar_timeline_column(s, day.get())
                                                     },
+                                                ))
+                                                .child(when(
+                                                    move || s.calendar_timeline_loading_next.get(),
+                                                    move || calendar_timeline_skeleton_column(dk),
                                                 )),
                                         )
                                 },
@@ -12295,7 +12417,7 @@ mod calendar_tests {
         assert_eq!(cols.last().unwrap().date, "2027-02-28");
         assert_eq!(cols.len(), 31 + 31 + 28);
         // Today (2027-01-15) sits at index 31 + 14 = 45; leading by 1 day aligns scroll to index 44.
-        let today_x = timeline_x_for_date(&cols, "2027-01-15", true).expect("today x");
+        let today_x = timeline_x_for_date_with_lead(&cols, "2027-01-15", true, false).expect("today x");
         assert_eq!(today_x, 44.0 * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP));
 
         // Gap at 2027-03 stops forward stitching cleanly at 2027-02.
@@ -12596,5 +12718,41 @@ mod calendar_tests {
                 "nsh-node/index.wxss missing motion primitive: {keyframe}"
             );
         }
+    }
+
+    #[test]
+    fn timeline_scroll_offset_accounts_for_leading_skeleton_without_header_sync_text() {
+        let make_day = |date: &str, day_num: i64| CalendarDay {
+            weekday: 1,
+            label: String::new(),
+            short_label: String::new(),
+            date: date.to_string(),
+            short_date: String::new(),
+            day_num,
+            is_today: date == "2027-01-02",
+            items: Vec::new(),
+        };
+        let cols = vec![
+            make_day("2027-01-01", 1),
+            make_day("2027-01-02", 2),
+            make_day("2027-01-03", 3),
+            make_day("2027-01-04", 4),
+        ];
+        let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+        // On Jan 2 with lead_one_day=true (aligned=0), keeping x=0 exposes the left skeleton card directly.
+        assert_eq!(
+            timeline_x_for_date_with_lead(&cols, "2027-01-02", true, true),
+            Some(0.0)
+        );
+        // On Jan 4 with lead_one_day=true (aligned=2 > 0), offset shifts +1 col while left skeleton is mounted.
+        assert_eq!(
+            timeline_x_for_date_with_lead(&cols, "2027-01-04", true, true),
+            Some(3.0 * step)
+        );
+        // Once skeleton unmounts, offset returns to aligned * step.
+        assert_eq!(
+            timeline_x_for_date_with_lead(&cols, "2027-01-04", true, false),
+            Some(2.0 * step)
+        );
     }
 }

@@ -200,9 +200,9 @@ const candidates = [
 ]
 let subscribed = []
 
-function respond(opts, status, envelope) {
+function respond(opts, status, envelope, delayMs = 5) {
   const body = JSON.stringify(envelope)
-  setTimeout(() => opts.success({ statusCode: status, header: { 'content-type': 'application/json' }, data: body }), 5)
+  setTimeout(() => opts.success({ statusCode: status, header: { 'content-type': 'application/json' }, data: body }), delayMs)
 }
 function authOk(opts) {
   const headers = opts.header || {}
@@ -307,7 +307,8 @@ global.wx = {
     if (p === '/api/media/calendar') {
       const reqMonth = url.searchParams.get('month') || '2026-04'
       const data = calendarByMonth[reqMonth] || calendarByMonth['2026-04']
-      return respond(opts, 200, { success: true, data, message: 'ok' })
+      const delayMs = reqMonth === '2026-02' ? 60 : 5
+      return respond(opts, 200, { success: true, data, message: 'ok' }, delayMs)
     }
     if (p === '/api/media/detail') {
       const rawTitle = url.searchParams.get('title') || '未知影片'
@@ -703,8 +704,17 @@ async function scrollNearBottom(stage) {
     // Today (4月17日) is index 31 + 16 = 47; leading by 1 day -> index 46 -> 46 * 180 = 8280px
     assert(Math.abs(timelineScrollNode.so[0] - 46 * 180) < 2, '时间轴初始 scrollTo 应定位到今天(约8280px): ' + JSON.stringify(timelineScrollNode.so))
   }
-  // Simulate dragging near left edge (x=120) -> auto-loads Feb (2026-02) AND compensates scroll-left rightward!
+  // Simulate dragging near left edge (x=120) -> shows left skeleton card (NO "同步中" in month header), then loads Feb (2026-02) & compensates scroll-left!
   app.scroll(timelineScrollNode.id, 120, 0)
+  await sleep(15)
+  {
+    assert(!pageText().includes('同步中') && !pageText().includes('Syncing'), '月份标题不应再显示「同步中」文案')
+    const nodes = flatten(page.data.root)
+    const skeletonCols = nodes.filter(
+      n => Array.isArray(n.f) && Math.abs(n.f[2] - 168) < 2 && Math.abs(n.f[3] - 384) < 2 && flatten(n).some(c => typeof c.s === 'string' && c.s.includes('nsh-pulse'))
+    )
+    assert(skeletonCols.length >= 1, '向左加载更早月份时时间轴左侧应展示 168x384 骨架框占位卡')
+  }
   await waitFor(
     () => pageText().includes('2月25日') && pageText().includes('二月经典'),
     '时间轴向左滑近边缘自动加载更早月份(2026-02)',
