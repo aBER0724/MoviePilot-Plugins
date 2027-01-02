@@ -81,39 +81,14 @@ pub fn enter_rise(el: View, duration_ms: f32) -> View {
 
 // ---------- App Backdrop Canvas ----------
 
-/// Full-screen themed Liquid Glass canvas with subtle ambient color blobs.
+/// Full-screen solid themed backdrop canvas.
 pub fn app_canvas(is_dark: bool, content: View) -> View {
     let p = palette(is_dark);
     view()
         .flex_1()
         .relative()
         .overflow_hidden()
-        .bg_linear_to_b()
-        .gradient_from(rgb(p.bg_top))
-        .gradient_via(rgb(p.bg_mid))
-        .gradient_to(rgb(p.bg_bot))
-        .child(
-            view()
-                .absolute()
-                .top(px(-96.0))
-                .right(px(-72.0))
-                .w(px(280.0))
-                .h(px(280.0))
-                .rounded(px(RAD_PILL))
-                .bg(rgba(p.blob_primary))
-                .pointer_events(PointerEvents::None),
-        )
-        .child(
-            view()
-                .absolute()
-                .bottom(px(-112.0))
-                .left(px(-88.0))
-                .w(px(304.0))
-                .h(px(304.0))
-                .rounded(px(RAD_PILL))
-                .bg(rgba(p.blob_secondary))
-                .pointer_events(PointerEvents::None),
-        )
+        .bg(rgb(p.bg_canvas))
         .child(content.relative())
 }
 

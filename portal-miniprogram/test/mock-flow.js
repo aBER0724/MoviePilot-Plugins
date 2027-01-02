@@ -131,6 +131,10 @@ const calendarByMonth = {
     ],
     18: [
       { title: '鬼灭之刃', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '85937', number_of_seasons: 4, poster: 'https://example.com/ds.jpg', backdrop: null, overview: '斩鬼之路。', vote: 8.7, release_date: '2026-04-18', episode_label: 'S4E03-E04' },
+      { title: '药屋少女的呢喃', year: '2025', type: '电视剧', media_source: 'themoviedb', media_id: '211089', number_of_seasons: 2, poster: 'https://example.com/apothecary.jpg', backdrop: null, overview: '后宫解谜日常。', vote: 8.8, release_date: '2026-04-18', episode_label: 'S2E14' },
+      { title: '迷宫饭', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '207764', number_of_seasons: 1, poster: 'https://example.com/dungeon.jpg', backdrop: null, overview: '地下城美食冒险。', vote: 8.5, release_date: '2026-04-18', episode_label: 'S1E16' },
+      { title: '怪兽8号', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '207468', number_of_seasons: 2, poster: 'https://example.com/kaiju.jpg', backdrop: null, overview: '防卫队热血战斗。', vote: 8.4, release_date: '2026-04-18', episode_label: 'S2E02' },
+      { title: '胆大党', year: '2025', type: '电视剧', media_source: 'themoviedb', media_id: '240411', number_of_seasons: 2, poster: 'https://example.com/dandadan.jpg', backdrop: null, overview: '超自然青春冒险。', vote: 8.6, release_date: '2026-04-18', episode_label: 'S2E05' },
     ],
   }),
   '2026-05': buildMockMonthCalendar(2026, 5, 5, 31, '2026-04-17', {
@@ -648,6 +652,12 @@ async function scrollNearBottom(stage) {
   const horizontalScrolls = flatten(page.data.root).filter(n => n.k === 'scroll' && n.h === true)
   assert(horizontalScrolls.length >= 5, `首页应包含日历 + 4 个横向滚动栏，实际: ${horizontalScrolls.length}`)
   assert(!pressables().some(n => n.text === '搜索' && n.y > 700), '底部导航不应包含搜索 Tab')
+  assert(
+    !flatten(page.data.root).some(
+      n => Array.isArray(n.f) && ((Math.abs(n.f[2] - 280) < 2 && Math.abs(n.f[3] - 280) < 2) || (Math.abs(n.f[2] - 304) < 2 && Math.abs(n.f[3] - 304) < 2)) && typeof n.s === 'string' && n.s.includes('pointer-events:none')
+    ),
+    '全局背景应使用纯色，不应再渲染装饰圆斑图形',
+  )
   findSearchIconButton()
   assertDockSliderAt(0, 'home')
   assertSaneFrames('home-rails', { expectPoster: true })
@@ -785,9 +795,20 @@ async function scrollNearBottom(stage) {
   await sleep(25)
   await waitFor(() => pageText().includes('2026年5月') && pageText().includes('5月2日') && pageText().includes('五月新番'), '放送日历切换下月')
   assert(requests.some(r => r.path === '/api/media/calendar' && r.url.includes('month=2026-05')), '未请求 month=2026-05')
-  // Tap 返回今天 to return to current month, switch back to 月历, open Detail from poster shelf
+  // Tap 返回今天 to return to current month, then test 「查看全部 5 部」 opens dedicated daily subpage without forcing switch to 月历!
   await press('返回今天')
   await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '点击返回今天回到本月')
+  assert(!pageText().includes('胆大党'), '时间轴单日列仅展示前 4 部，第 5 部「胆大党」应折叠在「查看全部 5 部」内')
+  await press('查看全部 5 部')
+  await waitFor(
+    () => pageText().includes('4月18日 · 周六') && pageText().includes('共 5 部更新') && pageText().includes('胆大党') && pageText().includes('S2E05'),
+    '点击「查看全部 5 部」应推入当日全部更新子页并展示全部 5 部作品',
+  )
+  assert(!pageText().includes('热门影视'), '进入当日全部子页后应完整覆盖首页而非在首页就地跳回月历')
+  // Back from CalendarDay returns directly to Home STILL in Timeline mode (scroll view & 3月/4月/5月 columns preserved!)
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-light.png').id, 'onPress')
+  await waitFor(() => pageText().includes('热门影视') && pageText().includes('查看全部 5 部') && pageText().includes('4月17日'), '从当日全部子页返回后应保持时间轴视图不变')
+  assert(!pageText().includes('4月18日 · 周六'), '返回后不应被强制切回月历模式')
   await press('月历')
   await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('S1E08'), '切回月历视图')
   await pressContaining('S1E08')

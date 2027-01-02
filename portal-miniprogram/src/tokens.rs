@@ -149,12 +149,8 @@ pub fn apply_theme_pref(pref: ThemePref, persist: bool) {
 pub struct Palette {
     pub is_dark: bool,
 
-    // Backdrop gradient & ambient liquid-glass blobs
-    pub bg_top: u32,
-    pub bg_mid: u32,
-    pub bg_bot: u32,
-    pub blob_primary: u32,
-    pub blob_secondary: u32,
+    // Solid app backdrop color
+    pub bg_canvas: u32,
 
     // Surfaces (rgba hex 0xRRGGBBAA)
     pub surface: u32,
@@ -223,11 +219,7 @@ pub struct Palette {
 pub const LIGHT_PALETTE: Palette = Palette {
     is_dark: false,
 
-    bg_top: 0xeaf1f8,
-    bg_mid: 0xf4f7fa,
-    bg_bot: 0xe8f3ef,
-    blob_primary: 0x34d39926,
-    blob_secondary: 0x60a5fa1c,
+    bg_canvas: 0xf4f7fa,
 
     surface: 0xffffffeb,
     surface_elevated: 0xffffffff,
@@ -290,11 +282,7 @@ pub const LIGHT_PALETTE: Palette = Palette {
 pub const DARK_PALETTE: Palette = Palette {
     is_dark: true,
 
-    bg_top: 0x090f19,
-    bg_mid: 0x0d1522,
-    bg_bot: 0x0a1817,
-    blob_primary: 0x10b98122,
-    blob_secondary: 0x38bdf818,
+    bg_canvas: 0x0b111c,
 
     surface: 0x151f2ef0,
     surface_elevated: 0x1b2738ff,
