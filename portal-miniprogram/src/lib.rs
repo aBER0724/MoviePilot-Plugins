@@ -2834,6 +2834,173 @@ fn refresh_profile(s: State) {
     });
 }
 
+fn media_matches_key(
+    item_id: &str,
+    item_title: &str,
+    cand_id: &str,
+    cand_title: &str,
+) -> bool {
+    let cid = cand_id.trim();
+    let ctitle = cand_title.trim();
+    (!cid.is_empty() && item_id.trim() == cid)
+        || (!ctitle.is_empty() && item_title.trim() == ctitle)
+}
+
+fn search_card_sub_flags(
+    s: State,
+    media_id: &str,
+    title: &str,
+    fallback_global: bool,
+    fallback_mine: bool,
+) -> (bool, bool) {
+    let list = s.search_results.get();
+    let (g, m) = list
+        .iter()
+        .find(|it| media_matches_key(&it.media_id, &it.title, media_id, title))
+        .map(|it| (it.subscribed, it.my_subscribed))
+        .unwrap_or((fallback_global, fallback_mine));
+    let mine = m || is_media_subscribed(s, media_id, title);
+    (g || mine, mine)
+}
+
+fn sync_local_subscription_state(
+    s: State,
+    cand_id: &str,
+    cand_title: &str,
+    season: Option<i64>,
+    site_subscribed: bool,
+    my_subscribed: bool,
+) {
+    if let Some(mut cur_detail) = s.detail_data.get() {
+        let season_ok = match (season, cur_detail.selected_season) {
+            (Some(target_s), Some(cur_s)) => target_s == cur_s,
+            _ => true,
+        };
+        if season_ok
+            && media_matches_key(&cur_detail.media_id, &cur_detail.title, cand_id, cand_title)
+        {
+            cur_detail.subscribed = site_subscribed || my_subscribed;
+            cur_detail.my_subscribed = my_subscribed;
+            s.detail_data.set(Some(cur_detail));
+        }
+    }
+
+    let mut search_list = s.search_results.get();
+    let mut search_changed = false;
+    for item in &mut search_list {
+        if media_matches_key(&item.media_id, &item.title, cand_id, cand_title) {
+            let next_global = site_subscribed || my_subscribed;
+            if item.subscribed != next_global || item.my_subscribed != my_subscribed {
+                item.subscribed = next_global;
+                item.my_subscribed = my_subscribed;
+                search_changed = true;
+            }
+        }
+    }
+    if search_changed {
+        s.search_results.set(search_list);
+    }
+
+    let is_mine_scope = s.subs_scope.get() != "all";
+    let mut subs_list = s.subs.get();
+    let mut subs_changed = false;
+    if !my_subscribed {
+        if is_mine_scope {
+            let before = subs_list.len();
+            subs_list.retain(|sub| {
+                let matched = media_matches_key(
+                    sub.media_id.as_deref().unwrap_or(""),
+                    &sub.name,
+                    cand_id,
+                    cand_title,
+                );
+                let season_ok = match (season, sub.season) {
+                    (Some(target_s), Some(sub_s)) => target_s == sub_s,
+                    _ => true,
+                };
+                !(matched && season_ok)
+            });
+            if subs_list.len() != before {
+                subs_changed = true;
+                let removed_n = (before - subs_list.len()) as i64;
+                s.subs_total.set((s.subs_total.get() - removed_n).max(0));
+            }
+        } else {
+            for sub in &mut subs_list {
+                let matched = media_matches_key(
+                    sub.media_id.as_deref().unwrap_or(""),
+                    &sub.name,
+                    cand_id,
+                    cand_title,
+                );
+                let season_ok = match (season, sub.season) {
+                    (Some(target_s), Some(sub_s)) => target_s == sub_s,
+                    _ => true,
+                };
+                if matched && season_ok && sub.my_subscribed {
+                    sub.my_subscribed = false;
+                    subs_changed = true;
+                }
+            }
+        }
+    } else if !is_mine_scope {
+        for sub in &mut subs_list {
+            let matched = media_matches_key(
+                sub.media_id.as_deref().unwrap_or(""),
+                &sub.name,
+                cand_id,
+                cand_title,
+            );
+            let season_ok = match (season, sub.season) {
+                (Some(target_s), Some(sub_s)) => target_s == sub_s,
+                _ => true,
+            };
+            if matched && season_ok && !sub.my_subscribed {
+                sub.my_subscribed = true;
+                subs_changed = true;
+            }
+        }
+    }
+    if subs_changed {
+        s.subs.set(subs_list);
+    }
+
+    let update_cal_days = |days: &mut Vec<CalendarDay>| -> bool {
+        let mut changed = false;
+        for day in days.iter_mut() {
+            for item in &mut day.items {
+                if media_matches_key(&item.media_id, &item.title, cand_id, cand_title) {
+                    let next_global = site_subscribed || my_subscribed;
+                    if item.subscribed != next_global || item.my_subscribed != my_subscribed {
+                        item.subscribed = next_global;
+                        item.my_subscribed = my_subscribed;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    };
+    let mut cal_days = s.calendar_days.get();
+    if update_cal_days(&mut cal_days) {
+        s.calendar_days.set(cal_days);
+    }
+    let mut cal_month = s.calendar_month_days.get();
+    if update_cal_days(&mut cal_month) {
+        s.calendar_month_days.set(cal_month);
+    }
+    let mut cal_cache = s.calendar_month_cache.get();
+    let mut cache_changed = false;
+    for (_, days) in cal_cache.iter_mut() {
+        if update_cal_days(days) {
+            cache_changed = true;
+        }
+    }
+    if cache_changed {
+        s.calendar_month_cache.set(cal_cache);
+    }
+}
+
 fn subscribe_candidate(
     s: State,
     candidate: Candidate,
@@ -2882,34 +3049,72 @@ fn subscribe_candidate(
                     message,
                 );
                 if ok {
-                    let cand_id = candidate.media_id.trim();
-                    let cand_title = candidate.title.trim();
-                    if let Some(mut cur_detail) = s.detail_data.get() {
-                        let matched = (!cand_id.is_empty()
-                            && cur_detail.media_id.trim() == cand_id)
-                            || (!cand_title.is_empty()
-                                && cur_detail.title.trim() == cand_title);
-                        if matched {
-                            cur_detail.subscribed = true;
-                            cur_detail.my_subscribed = true;
-                            s.detail_data.set(Some(cur_detail));
-                        }
-                    }
-                    let mut search_list = s.search_results.get();
-                    let mut search_changed = false;
-                    for item in &mut search_list {
-                        let matched = (!cand_id.is_empty() && item.media_id.trim() == cand_id)
-                            || (!cand_title.is_empty() && item.title.trim() == cand_title);
-                        if matched && (!item.subscribed || !item.my_subscribed) {
-                            item.subscribed = true;
-                            item.my_subscribed = true;
-                            search_changed = true;
-                        }
-                    }
-                    if search_changed {
-                        s.search_results.set(search_list);
-                    }
+                    sync_local_subscription_state(
+                        s,
+                        &candidate.media_id,
+                        &candidate.title,
+                        season,
+                        true,
+                        true,
+                    );
                 }
+                load_subscriptions_inner(s, &token).await;
+            }
+            Err(err) => {
+                let message = handle_unauthorized(s, err);
+                feedback_ok.set(false);
+                feedback.set(message.clone());
+                show_toast(s, ToastTone::Error, message);
+            }
+        }
+        busy.set(false);
+    });
+}
+
+fn unsubscribe_candidate(
+    s: State,
+    candidate: Candidate,
+    season: Option<i64>,
+    busy: Signal<bool>,
+    feedback: Signal<String>,
+    feedback_ok: Signal<bool>,
+) {
+    if busy.get() {
+        return;
+    }
+    let token = s.token.get();
+    if token.is_empty() {
+        return;
+    }
+    busy.set(true);
+    feedback.set(String::new());
+    spawn_app(async move {
+        match api::unsubscribe_media(&token, &candidate, season).await {
+            Ok(data) => {
+                let l = loc(s);
+                let message = if !data.message.trim().is_empty() {
+                    data.message
+                } else if data.subscribed {
+                    tr(
+                        l,
+                        "已移出我的订阅（全站追更保留）",
+                        "Removed from your list (site-wide tracking kept)",
+                    )
+                    .to_owned()
+                } else {
+                    tr(l, "已移出我的订阅", "Removed from your subscriptions").to_owned()
+                };
+                feedback_ok.set(true);
+                feedback.set(message.clone());
+                show_toast(s, ToastTone::Info, message);
+                sync_local_subscription_state(
+                    s,
+                    &candidate.media_id,
+                    &candidate.title,
+                    season,
+                    data.subscribed,
+                    false,
+                );
                 load_subscriptions_inner(s, &token).await;
             }
             Err(err) => {
@@ -7494,6 +7699,9 @@ fn submit_detail_subscribe(s: State) {
         return;
     }
     let is_tv = detail_is_tv(&info);
+    let multi = is_tv && detail_season_numbers(&info).len() > 1;
+    let my_sub = info.my_subscribed
+        || (!multi && is_media_subscribed(s, &info.media_id, &info.title));
     let season = if is_tv {
         Some(s.detail_season.get().max(1))
     } else {
@@ -7516,17 +7724,28 @@ fn submit_detail_subscribe(s: State) {
         vote: info.vote,
         release_date: info.release_date,
         episode_label: String::new(),
-        subscribed: info.subscribed,
-        my_subscribed: info.my_subscribed,
+        subscribed: info.subscribed || my_sub,
+        my_subscribed: my_sub,
     };
-    subscribe_candidate(
-        s,
-        candidate,
-        season,
-        s.detail_sub_busy,
-        s.detail_sub_feedback,
-        s.detail_sub_ok,
-    );
+    if my_sub {
+        unsubscribe_candidate(
+            s,
+            candidate,
+            season,
+            s.detail_sub_busy,
+            s.detail_sub_feedback,
+            s.detail_sub_ok,
+        );
+    } else {
+        subscribe_candidate(
+            s,
+            candidate,
+            season,
+            s.detail_sub_busy,
+            s.detail_sub_feedback,
+            s.detail_sub_ok,
+        );
+    }
 }
 
 fn detail_hero_icon_button(
@@ -12134,6 +12353,8 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     let sub_title_bg = sub_title.clone();
     let sub_media_id_fg = sub_media_id.clone();
     let sub_title_fg = sub_title.clone();
+    let sub_media_id_press = sub_media_id.clone();
+    let sub_title_press = sub_title.clone();
     let cand_my_sub = candidate.my_subscribed;
     let cand_global_sub = candidate.subscribed;
 
@@ -12163,14 +12384,21 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     }
     meta_row = meta_row
         .child(when(
-            move || cand_my_sub || is_media_subscribed(s, &sub_media_id, &sub_title),
+            move || {
+                search_card_sub_flags(s, &sub_media_id, &sub_title, cand_global_sub, cand_my_sub).1
+            },
             move || status_badge(dk, tr(l, "已订阅", "Subscribed"), BadgeTone::Accent),
         ))
         .child(when(
             move || {
-                let my_sub =
-                    cand_my_sub || is_media_subscribed(s, &sub_media_id_global, &sub_title_global);
-                cand_global_sub && !my_sub
+                let (global_sub, my_sub) = search_card_sub_flags(
+                    s,
+                    &sub_media_id_global,
+                    &sub_title_global,
+                    cand_global_sub,
+                    cand_my_sub,
+                );
+                global_sub && !my_sub
             },
             move || status_badge(dk, tr(l, "全站追更中", "Site Tracking"), BadgeTone::Info),
         ));
@@ -12227,20 +12455,28 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .rounded(px(RAD_PILL))
                 .border_1()
                 .border_color(move || {
-                    let my_sub = !(is_tv && season_count > 1)
-                        && (cand_my_sub
-                            || is_media_subscribed(s, &sub_media_id_bd, &sub_title_bd));
-                    if my_sub {
+                    let (_, my_sub) = search_card_sub_flags(
+                        s,
+                        &sub_media_id_bd,
+                        &sub_title_bd,
+                        cand_global_sub,
+                        cand_my_sub,
+                    );
+                    if !(is_tv && season_count > 1) && my_sub {
                         rgba(p.accent_border)
                     } else {
                         rgb(p.accent_strong)
                     }
                 })
                 .bg(move || {
-                    let my_sub = !(is_tv && season_count > 1)
-                        && (cand_my_sub
-                            || is_media_subscribed(s, &sub_media_id_bg, &sub_title_bg));
-                    if my_sub {
+                    let (_, my_sub) = search_card_sub_flags(
+                        s,
+                        &sub_media_id_bg,
+                        &sub_title_bg,
+                        cand_global_sub,
+                        cand_my_sub,
+                    );
+                    if !(is_tv && season_count > 1) && my_sub {
                         rgba(p.accent_soft)
                     } else {
                         rgb(p.accent_strong)
@@ -12266,25 +12502,37 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                     } else {
                         None
                     };
-                    subscribe_candidate(
+                    let (global_sub, my_sub) = search_card_sub_flags(
                         s,
-                        cand_for_button.clone(),
-                        season,
-                        busy,
-                        feedback,
-                        feedback_ok,
+                        &sub_media_id_press,
+                        &sub_title_press,
+                        cand_global_sub,
+                        cand_my_sub,
                     );
+                    let mut target = cand_for_button.clone();
+                    target.subscribed = global_sub;
+                    target.my_subscribed = my_sub;
+                    if !(is_tv && season_count > 1) && my_sub {
+                        unsubscribe_candidate(s, target, season, busy, feedback, feedback_ok);
+                    } else {
+                        subscribe_candidate(s, target, season, busy, feedback, feedback_ok);
+                    }
                 })
                 .child(
                     text(move || {
                         if busy.get() {
                             return tr(l, "提交中…", "Saving…").to_owned();
                         }
-                        let my_sub = cand_my_sub
-                            || is_media_subscribed(s, &sub_media_id_btn, &sub_title_btn);
+                        let (global_sub, my_sub) = search_card_sub_flags(
+                            s,
+                            &sub_media_id_btn,
+                            &sub_title_btn,
+                            cand_global_sub,
+                            cand_my_sub,
+                        );
                         if is_tv && season_count > 1 {
                             let sn = selected_season.get();
-                            if cand_global_sub && !my_sub {
+                            if global_sub && !my_sub {
                                 match l {
                                     Locale::Zh => format!("第 {sn} 季加入我的订阅"),
                                     Locale::En => format!("Add S{sn} to Mine"),
@@ -12297,7 +12545,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                             }
                         } else if my_sub {
                             tr(l, "已订阅", "Subscribed").to_owned()
-                        } else if cand_global_sub {
+                        } else if global_sub {
                             tr(l, "加入我的订阅", "Add to Mine").to_owned()
                         } else {
                             tr(l, "订阅", "Subscribe").to_owned()
@@ -12306,10 +12554,14 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                     .text_size(px(TEXT_SM))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || {
-                        let my_sub = !(is_tv && season_count > 1)
-                            && (cand_my_sub
-                                || is_media_subscribed(s, &sub_media_id_fg, &sub_title_fg));
-                        if my_sub {
+                        let (_, my_sub) = search_card_sub_flags(
+                            s,
+                            &sub_media_id_fg,
+                            &sub_title_fg,
+                            cand_global_sub,
+                            cand_my_sub,
+                        );
+                        if !(is_tv && season_count > 1) && my_sub {
                             rgb(p.accent_text)
                         } else {
                             rgb(p.text_on_accent)

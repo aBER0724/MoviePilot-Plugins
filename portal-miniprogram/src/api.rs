@@ -326,6 +326,15 @@ pub struct SubscribeData {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
+pub struct UnsubscribeData {
+    pub removed: bool,
+    pub subscribed: bool,
+    pub my_subscribed: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct Library {
     pub server: String,
     pub id: String,
@@ -835,6 +844,25 @@ pub async fn subscribe_media(
         body["season"] = json!(season);
     }
     request(Some(token), "/api/media/subscribe", "POST", Some(body)).await
+}
+
+pub async fn unsubscribe_media(
+    token: &str,
+    candidate: &Candidate,
+    season: Option<i64>,
+) -> Result<UnsubscribeData, ApiError> {
+    let mut body = json!({
+        "title": candidate.title,
+        "year": candidate.year,
+        "type": candidate.media_type,
+        "media_source": candidate.media_source,
+        "media_id": candidate.media_id,
+        "subscribed": candidate.subscribed,
+    });
+    if let Some(season) = season {
+        body["season"] = json!(season);
+    }
+    request(Some(token), "/api/media/unsubscribe", "POST", Some(body)).await
 }
 
 pub async fn fetch_emby_libraries(token: &str) -> Result<LibrariesData, ApiError> {

@@ -492,7 +492,8 @@ global.wx = {
           directors: ['斋藤圭一郎'],
           in_library: true,
           subscribed: mediaId === '901' || mediaId === '1',
-          my_subscribed: mediaId === '1',
+          subscribed: mediaId === '1' || mediaId === '901',
+          my_subscribed: mediaId === '1' || (mediaId === '901' && Boolean(siteOnlySub.my_subscribed)),
           crew: [
             { name: '斋藤圭一郎', role: 'Director', kind: 'director', avatar: null },
             { name: '铃木智寻', role: 'Writer', kind: 'director', avatar: null },
@@ -576,6 +577,26 @@ global.wx = {
       return respond(opts, 200, {
         success: true,
         data: { added: true, exists: false, my_added: true, already_mine: false, message: '订阅已添加' },
+        message: 'ok',
+      })
+    }
+    if (p === '/api/media/unsubscribe') {
+      if (payload && String(payload.media_id) === '901') {
+        siteOnlySub.my_subscribed = false
+        return respond(opts, 200, {
+          success: true,
+          data: {
+            removed: true,
+            subscribed: true,
+            my_subscribed: false,
+            message: '已移出我的订阅（全站追更保留）：全站榜单剧',
+          },
+          message: 'ok',
+        })
+      }
+      return respond(opts, 200, {
+        success: true,
+        data: { removed: true, subscribed: true, my_subscribed: false, message: '已移出我的订阅（全站追更保留）' },
         message: 'ok',
       })
     }
@@ -1236,12 +1257,23 @@ async function scrollNearBottom(stage) {
   await press('第 2 季')
   await press('订阅第 2 季')
   await waitFor(() => pageText().includes('订阅已添加'), '搜索页剧集订阅反馈')
-  // Join existing site-wide subscription
+  // Join existing site-wide subscription, then toggle off back to site-wide-only state on search card AND detail screen
   await press('加入我的订阅')
   await waitFor(() => pageText().includes('已加入我的订阅（全站追更中）'), '搜索页加入全站追更订阅')
+  await press('已订阅')
+  await waitFor(() => pageText().includes('已移出我的订阅（全站追更保留）') && pageText().includes('全站追更中') && pageText().includes('加入我的订阅'), '搜索页点击已订阅应恢复为全站追更中/加入我的订阅状态')
+  // Open detail page for siteOnlySub (901), join mine -> then click 已订阅 to return to site-wide-only state
+  await pressContaining('全站榜单剧')
+  await waitFor(() => pageText().includes('全站追更中 · 点击加入我的订阅列表') && pageText().includes('加入我的订阅'), '详情页应显示全站追更中与加入我的订阅')
+  await press('加入我的订阅')
+  await waitFor(() => pressables().some(n => n.text === '已订阅') && !pageText().includes('全站追更中 · 点击加入我的订阅列表'), '详情页加入我的订阅后应切换为已订阅')
+  await press('已订阅')
+  await waitFor(() => pageText().includes('全站追更中 · 点击加入我的订阅列表') && pressables().some(n => n.text === '加入我的订阅'), '详情页点击已订阅后应切回全站追更中与加入我的订阅')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
+  await waitFor(() => pageText().includes('找到 3 个结果'), '从详情页返回搜索结果页')
   // Subscribe brand-new movie
   await press('订阅')
-  await waitFor(() => subscribed.length === 4, '搜索页电影订阅')
+  await waitFor(() => subscribed.length === 5, '搜索页电影订阅')
   // Inline Kubai Close clear button returns to discovery view with persisted 最近搜索
   app.event(findPressableWithIcon('/assets/icons/kb-x-line-muted-light.png').id, 'onPress')
   await sleep(25)

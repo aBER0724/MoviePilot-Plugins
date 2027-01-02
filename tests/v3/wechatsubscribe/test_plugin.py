@@ -3802,3 +3802,160 @@ def test_portal_admin_center_auth_users_and_invites(monkeypatch) -> None:
     )
     assert del_inv.status_code == 200
     assert created_codes[0] not in store["emby_register_invites"]
+
+def test_portal_media_unsubscribe_keeps_site_subscription_and_clears_mine(monkeypatch):
+    """移出个人订阅时仅清除当前用户的个人订阅记录，保留 MoviePilot 全站订阅不变。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin = WechatSubscribe()
+    store: Dict[str, Any] = {}
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(plugin, "save_data", lambda key, val: store.__setitem__(key, val))
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "portal_enabled": True,
+            "openids": "openid-u1",
+        }
+    )
+
+    mp_subs: List[Dict[str, Any]] = []
+
+    class _FakeSubChain:
+        def add(self, **kwargs):
+            for existing in mp_subs:
+                if (
+                    existing["media_id"] == str(kwargs.get("media_id") or "")
+                    and existing["type"] == kwargs["mtype"].value
+                    and existing.get("season") == kwargs.get("season")
+                ):
+                    return existing["id"], "订阅已存在"
+            new_id = len(mp_subs) + 101
+            mp_subs.append(
+                {
+                    "id": new_id,
+                    "name": kwargs["title"],
+                    "year": kwargs.get("year", ""),
+                    "type": kwargs["mtype"].value,
+                    "media_source": kwargs["media_source"].value,
+                    "media_id": str(kwargs["media_id"]),
+                    "season": kwargs.get("season"),
+                }
+            )
+            return new_id, ""
+
+    monkeypatch.setattr(plugin_module, "SubscribeChain", lambda: _FakeSubChain())
+    monkeypatch.setattr(plugin_module, "list_subscriptions", lambda **kwargs: SimpleNamespace(items=list(mp_subs), total=len(mp_subs)))
+    monkeypatch.setattr(plugin, "_fetch_mp_subscriptions_all", lambda max_items=500: list(mp_subs))
+
+    token = plugin._create_portal_session(
+        "openid-u1",
+        {"openid": "openid-u1", "username": "alice", "server": "", "whitelist": True},
+    )
+    hdr = {"authorization": f"Bearer {token}"}
+
+    movie_body = {
+        "title": "林冲：风雪山神庙",
+        "year": "2026",
+        "type": "电影",
+        "media_source": "themoviedb",
+        "media_id": "556677",
+    }
+
+    # 1) 用户首次订阅 -> 进入全站与个人订阅
+    sub_res = asyncio.run(
+        plugin.api_portal_media_subscribe(_PortalRequest("POST", headers=hdr, body=movie_body))
+    )
+    assert sub_res.status_code == 200
+    sub_data = json.loads(sub_res.body)["data"]
+    assert sub_data["added"] is True
+    assert sub_data["my_added"] is True
+
+    mine1 = asyncio.run(
+        plugin.api_portal_subscriptions(_PortalRequest("GET", headers=hdr, query={"scope": "mine"}))
+    )
+    assert json.loads(mine1.body)["data"]["total"] == 1
+
+    # 2) 用户点击「已订阅」取消个人订阅 -> 移出个人列表，但全站订阅保留
+    unsub_res = asyncio.run(
+        plugin.api_portal_media_unsubscribe(_PortalRequest("POST", headers=hdr, body=movie_body))
+    )
+    assert unsub_res.status_code == 200
+    unsub_data = json.loads(unsub_res.body)["data"]
+    assert unsub_data["removed"] is True
+    assert unsub_data["subscribed"] is True
+    assert unsub_data["my_subscribed"] is False
+    assert "全站追更保留" in unsub_data["message"]
+
+    mine2 = asyncio.run(
+        plugin.api_portal_subscriptions(_PortalRequest("GET", headers=hdr, query={"scope": "mine"}))
+    )
+    assert json.loads(mine2.body)["data"]["total"] == 0
+
+    all2 = asyncio.run(
+        plugin.api_portal_subscriptions(_PortalRequest("GET", headers=hdr, query={"scope": "all"}))
+    )
+    all2_items = json.loads(all2.body)["data"]["items"]
+    assert len(all2_items) == 1
+    assert all2_items[0]["media_id"] == "556677"
+    assert all2_items[0]["my_subscribed"] is False
+
+    # 3) 用户再次点击「加入我的订阅」-> 重新关联个人订阅
+    rejoin = asyncio.run(
+        plugin.api_portal_media_subscribe(_PortalRequest("POST", headers=hdr, body=movie_body))
+    )
+    rejoin_data = json.loads(rejoin.body)["data"]
+    assert rejoin_data["exists"] is True
+    assert rejoin_data["my_added"] is True
+    assert rejoin_data["already_mine"] is False
+    assert "已加入我的订阅" in rejoin_data["message"]
+
+    mine3 = asyncio.run(
+        plugin.api_portal_subscriptions(_PortalRequest("GET", headers=hdr, query={"scope": "mine"}))
+    )
+    assert json.loads(mine3.body)["data"]["total"] == 1
+
+    # 4) 剧集按季取消个人订阅：取消第 2 季时保留第 1 季
+    for sn in (1, 2):
+        res = asyncio.run(
+            plugin.api_portal_media_subscribe(
+                _PortalRequest(
+                    "POST",
+                    headers=hdr,
+                    body={
+                        "title": "葬送的芙莉莲",
+                        "year": "2023",
+                        "type": "电视剧",
+                        "media_source": "themoviedb",
+                        "media_id": "209867",
+                        "season": sn,
+                    },
+                )
+            )
+        )
+        assert res.status_code == 200
+
+    unsub_s2 = asyncio.run(
+        plugin.api_portal_media_unsubscribe(
+            _PortalRequest(
+                "POST",
+                headers=hdr,
+                body={
+                    "title": "葬送的芙莉莲",
+                    "year": "2023",
+                    "type": "电视剧",
+                    "media_source": "themoviedb",
+                    "media_id": "209867",
+                    "season": 2,
+                },
+            )
+        )
+    )
+    assert json.loads(unsub_s2.body)["data"]["removed"] is True
+    assert json.loads(unsub_s2.body)["data"]["subscribed"] is True
+    assert plugin._is_user_subscribed(
+        "openid-u1", mtype="电视剧", media_source="themoviedb", media_id="209867", season=1
+    ) is True
+    assert plugin._is_user_subscribed(
+        "openid-u1", mtype="电视剧", media_source="themoviedb", media_id="209867", season=2
+    ) is False

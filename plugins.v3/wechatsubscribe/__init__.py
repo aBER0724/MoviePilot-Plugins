@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.17"
+    plugin_version = "1.0.18"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -1170,6 +1170,7 @@ class WechatSubscribe(_PluginBase):
             self._portal_api("/portal/api/media/detail", "GET", self.api_portal_media_detail, "门户影视详情"),
             self._portal_api("/portal/api/media/search", "POST", self.api_portal_media_search, "门户媒体搜索"),
             self._portal_api("/portal/api/media/subscribe", "POST", self.api_portal_media_subscribe, "门户添加订阅"),
+            self._portal_api("/portal/api/media/unsubscribe", "POST", self.api_portal_media_unsubscribe, "门户移出个人订阅"),
             self._portal_api("/portal/api/emby/libraries", "GET", self.api_portal_emby_libraries, "门户 Emby 媒体库"),
             self._portal_api("/portal/api/emby/latest", "GET", self.api_portal_emby_latest, "门户 Emby 最近入库"),
             self._portal_api("/portal/api/emby/items", "GET", self.api_portal_emby_items, "门户 Emby 媒体库条目"),
@@ -2185,6 +2186,110 @@ class WechatSubscribe(_PluginBase):
             store[uid] = user_map
             self._save_user_subscriptions_store(store)
             return newly_recorded
+
+    def _remove_user_subscription(
+        self,
+        openid: str,
+        *,
+        mtype: Any,
+        media_source: Any,
+        media_id: Any,
+        season: Optional[int],
+        title: str = "",
+    ) -> bool:
+        """从当前用户的个人订阅关系表中移除匹配条目（不删除 MoviePilot 全站订阅）。"""
+        uid = str(openid or "").strip()
+        if not uid:
+            return False
+        mtype_obj = self._media_type(mtype)
+        source_obj = self._media_source(media_source)
+        mid = str(media_id or "").strip()
+        clean_title = str(title or "").strip()
+        if not mid and not clean_title:
+            return False
+        effective_season = season if mtype_obj == MediaType.TV else None
+        if mtype_obj == MediaType.TV and not effective_season:
+            effective_season = 1
+        direct_key = self._user_subscription_key(
+            mtype_obj, source_obj, mid, effective_season
+        )
+        with self._lock:
+            store = self._load_user_subscriptions_store()
+            user_map = dict(store.get(uid) or {})
+            if not user_map:
+                return False
+            remove_keys: Set[str] = set()
+            if direct_key in user_map:
+                remove_keys.add(direct_key)
+            for k, entry in list(user_map.items()):
+                if not isinstance(entry, dict):
+                    continue
+                if (
+                    self._match_user_subscription(
+                        {k: entry},
+                        mtype=mtype_obj or mtype,
+                        media_source=source_obj or media_source,
+                        media_id=mid,
+                        season=effective_season,
+                        title=clean_title,
+                    )
+                    is not None
+                ):
+                    remove_keys.add(k)
+            if not remove_keys:
+                return False
+            for k in remove_keys:
+                user_map.pop(k, None)
+            if user_map:
+                store[uid] = user_map
+            else:
+                store.pop(uid, None)
+            self._save_user_subscriptions_store(store)
+            return True
+
+    def _mp_subscription_exists(
+        self,
+        *,
+        mtype: Any,
+        media_id: str,
+        season: Optional[int],
+        title: str = "",
+    ) -> Optional[bool]:
+        """检查 MoviePilot 全站订阅列表中是否仍存在该条目的活跃订阅。"""
+        mtype_norm = self._normalize_sub_mtype(mtype)
+        mid = str(media_id or "").strip()
+        title_norm = str(title or "").strip().lower()
+        target_season: Optional[int] = None
+        if mtype_norm == "tv":
+            target_season = season if isinstance(season, int) and season > 0 else 1
+        try:
+            all_raw = self._fetch_mp_subscriptions_all(max_items=500)
+        except Exception as err:
+            logger.debug(f"检查全站订阅状态跳过：{err}")
+            return None
+        for raw_item in all_raw:
+            payload = self._portal_subscription_payload(raw_item)
+            sub_mtype = self._normalize_sub_mtype(payload.get("type"))
+            if mtype_norm and sub_mtype and sub_mtype != mtype_norm:
+                continue
+            if mtype_norm == "tv" and target_season is not None:
+                try:
+                    sub_season = (
+                        int(payload.get("season"))
+                        if payload.get("season") not in (None, "")
+                        else 1
+                    )
+                except (TypeError, ValueError):
+                    sub_season = 1
+                if sub_season != target_season:
+                    continue
+            sub_mid = str(payload.get("media_id") or "").strip()
+            if mid and sub_mid and sub_mid == mid:
+                return True
+            sub_name = str(payload.get("name") or "").strip().lower()
+            if not mid and title_norm and sub_name == title_norm:
+                return True
+        return False
 
     def _add_subscription(
         self,
@@ -8569,6 +8674,77 @@ class WechatSubscribe(_PluginBase):
                 "exists": exists,
                 "my_added": my_added,
                 "already_mine": already_mine,
+                "message": message,
+            }
+        )
+
+    async def api_portal_media_unsubscribe(self, request: Request) -> Response:
+        """将影视移出当前用户的个人订阅列表（保留 MoviePilot 全站订阅不变）。"""
+        self._ensure_state()
+        session, error = self._portal_authenticate(request)
+        if error is not None:
+            return error
+        openid = str((session or {}).get("openid") or "").strip()
+        body = await self._portal_read_json(request)
+        candidate: Dict[str, Any] = {
+            "title": str(body.get("title") or "").strip(),
+            "year": str(body.get("year") or "").strip(),
+            "type": body.get("type"),
+            "media_source": body.get("media_source"),
+            "media_id": str(body.get("media_id") or "").strip(),
+        }
+        mtype = self._media_type(candidate.get("type"))
+        source = self._media_source(candidate.get("media_source"))
+        if (
+            not candidate["title"]
+            and not candidate["media_id"]
+        ) or mtype is None:
+            return self._portal_error("取消订阅信息不完整", 400)
+        season: Optional[int] = None
+        if mtype == MediaType.TV:
+            raw_season = body.get("season", 1)
+            try:
+                season = int(raw_season if raw_season not in (None, "") else 1)
+            except (TypeError, ValueError):
+                return self._portal_error("季数无效", 400)
+            if season < 1 or season > 99:
+                return self._portal_error("季号超出范围，请使用 1-99 之间的季数", 400)
+
+        removed = await asyncio.to_thread(
+            self._remove_user_subscription,
+            openid,
+            mtype=mtype,
+            media_source=source,
+            media_id=candidate["media_id"],
+            season=season,
+            title=candidate["title"],
+        )
+        site_exists = await asyncio.to_thread(
+            self._mp_subscription_exists,
+            mtype=mtype,
+            media_id=candidate["media_id"],
+            season=season,
+            title=candidate["title"],
+        )
+        site_subscribed = (
+            bool(site_exists)
+            if site_exists is not None
+            else bool(body.get("subscribed", True))
+        )
+        label = self._format_result_label(candidate, season)
+        if removed:
+            message = (
+                f"已移出我的订阅（全站追更保留）：{label}"
+                if site_subscribed
+                else f"已移出我的订阅：{label}"
+            )
+        else:
+            message = f"当前未在我的订阅列表中：{label}"
+        return self._portal_ok(
+            {
+                "removed": removed,
+                "subscribed": site_subscribed,
+                "my_subscribed": False,
                 "message": message,
             }
         )
