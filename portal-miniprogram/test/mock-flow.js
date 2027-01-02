@@ -130,7 +130,7 @@ const calendarByMonth = {
       { title: '葬送的芙莉莲', year: '2023', type: '电视剧', media_source: 'themoviedb', media_id: '209867', number_of_seasons: 2, poster: 'https://example.com/frieren.jpg', backdrop: null, overview: '勇者一行人的旅途余韵。', vote: 8.9, release_date: '2026-04-17', episode_label: 'S1E08', my_subscribed: true },
     ],
     18: [
-      { title: '鬼灭之刃', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '85937', number_of_seasons: 4, poster: 'https://example.com/ds.jpg', backdrop: null, overview: '斩鬼之路。', vote: 8.7, release_date: '2026-04-18', episode_label: 'S4E03' },
+      { title: '鬼灭之刃', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '85937', number_of_seasons: 4, poster: 'https://example.com/ds.jpg', backdrop: null, overview: '斩鬼之路。', vote: 8.7, release_date: '2026-04-18', episode_label: 'S4E03-E04' },
     ],
   }),
   '2026-05': buildMockMonthCalendar(2026, 5, 5, 31, '2026-04-17', {
@@ -665,24 +665,41 @@ async function scrollNearBottom(stage) {
   )
   await press('我的订阅')
   await waitFor(
-    () => pageText().includes('4月18日 · 周六') && pageText().includes('鬼灭之刃') && pageText().includes('S4E03'),
+    () => pageText().includes('4月18日 · 周六') && pageText().includes('鬼灭之刃') && pageText().includes('S4E03-E04'),
     '关闭「我的订阅」筛选后恢复全部日历排期',
   )
-  // Month Grid: tap day 18 cell -> selected day shows 4月18日 & 鬼灭之刃 & S4E03; tap empty day 19 -> 当天无更新
+  // Month Grid: tap day 18 cell -> selected day shows 4月18日 & 鬼灭之刃 & S4E03-E04; verify multi-episode badge does NOT overlap score badge on 112x168 poster
   assert(!pageText().includes('天有更'), '不应显示冗余的 X天有更 文案')
   await pressContaining('18鬼灭之')
-  await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03'), '月历点击日期查看当日排期')
+  await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03-E04'), '月历点击日期查看当日排期')
+  {
+    const dsCard = pressables().find(n => n.text.includes('鬼灭之刃') && n.text.includes('S4E03-E04'))
+    assert(dsCard, '未找到多集更新海报卡片')
+    const dsNode = flatten(page.data.root).find(n => n.id === dsCard.id)
+    const posterNode = dsNode && flatten(dsNode).find(c => Array.isArray(c.f) && Math.abs(c.f[2] - 112) < 2 && Math.abs(c.f[3] - 168) < 2)
+    assert(posterNode, '未找到 112x168 海报容器')
+    const epBadge = (posterNode.c || []).find(c => nodeText(c) === 'S4E03-E04')
+    const scoreBadge = (posterNode.c || []).find(c => nodeText(c) === '8.7')
+    assert(epBadge && scoreBadge && Array.isArray(epBadge.f) && Array.isArray(scoreBadge.f), '海报应同时展示多集角标与评分角标')
+    const [ex, ey, ew, eh] = epBadge.f
+    const [sx, sy, sw, sh] = scoreBadge.f
+    const overlaps = ex < sx + sw && ex + ew > sx && ey < sy + sh && ey + eh > sy
+    assert(!overlaps, `多集角标与评分角标不应重叠: ep=${JSON.stringify(epBadge.f)}, score=${JSON.stringify(scoreBadge.f)}`)
+    assert(sy < 30 && ey > 120, `评分应在海报右上角且多集角标在左下角分离展示: ep=${JSON.stringify(epBadge.f)}, score=${JSON.stringify(scoreBadge.f)}`)
+  }
   await press('19')
   await waitFor(() => pageText().includes('4月19日 · 周日') && pageText().includes('当天无更新'), '月历点击无更新日期显示当天无更新')
-  // Switch to Timeline view -> auto-prefetches BOTH prev month (3月) AND next month (5月),
-  // stitches 3月+4月+5月 (92 columns) seamlessly, and auto-scrolls to Today (4月16/17日)!
+  // Switch to Timeline view -> wider 240px columns, Today (4月17日) centered horizontally in 390px viewport
   await press('时间轴')
   await waitFor(
     () => pageText().includes('3月30日') && pageText().includes('三月旧番') && pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新') && pageText().includes('5月1日') && pageText().includes('5月2日') && pageText().includes('五月新番'),
     '放送日历时间轴双向自动跨月无缝滚动视图',
   )
-  // Verify uniform column height (384px), 92 continuous columns, and initial scrollTo positioned at Today
+  // Verify uniform wider column size (240x384px), 92 continuous columns, centered Today scrollTo, and zero rating overflow
   let timelineScrollNode = null
+  const TIMELINE_COL_W = 240
+  const TIMELINE_STEP = 252
+  const TODAY_CENTER_X = 16 + 47 * TIMELINE_STEP + TIMELINE_COL_W / 2 - 390 / 2 // 11785
   {
     const colHeights = new Set()
     let colCount = 0
@@ -692,17 +709,44 @@ async function scrollNearBottom(stage) {
       }
       if (Array.isArray(n.f) && n.f.length === 4) {
         const [, , w, h] = n.f
-        if (Math.abs(w - 168) < 1 && h > 50) {
+        if (Math.abs(w - TIMELINE_COL_W) < 1 && h > 50) {
           colCount++
           colHeights.add(Math.round(h))
         }
       }
     }
-    assert.strictEqual(colCount, 31 + 30 + 31, '时间轴双向预加载应连续拼接 3月+4月+5月 共 92 列: ' + colCount)
+    assert.strictEqual(colCount, 31 + 30 + 31, '时间轴应连续拼接 3月+4月+5月 共 92 列: ' + colCount)
     assert.deepStrictEqual([...colHeights], [384], '时间轴每日列卡片高度必须统一为 384px: ' + JSON.stringify([...colHeights]))
     assert(timelineScrollNode && Array.isArray(timelineScrollNode.so), '时间轴应通过 scrollTo 自动定位到今天')
-    // Today (4月17日) is index 31 + 16 = 47; leading by 1 day -> index 46 -> 46 * 180 = 8280px
-    assert(Math.abs(timelineScrollNode.so[0] - 46 * 180) < 2, '时间轴初始 scrollTo 应定位到今天(约8280px): ' + JSON.stringify(timelineScrollNode.so))
+    assert(Math.abs(timelineScrollNode.so[0] - TODAY_CENTER_X) < 2, `时间轴初始 scrollTo 应将今天居中(约${TODAY_CENTER_X}px): ` + JSON.stringify(timelineScrollNode.so))
+    assert(!pressables().some(n => n.text === '返回今天'), '今天已在视口居中时不应显示「返回今天」按钮')
+    // Verify multi-episode + rating inside 240px timeline card does not overflow right border
+    const dsRow = flatten(page.data.root).find(n => n.p && nodeText(n).includes('鬼灭之刃') && nodeText(n).includes('S4E03-E04') && Array.isArray(n.f) && n.f[2] >= 200)
+    assert(dsRow, '未找到时间轴内多集剧目行')
+    const findAbsXInRow = (node, targetText, accX = 0) => {
+      if (!node || isHidden(node)) return null
+      if (node.k === 'text' && nodeText(node) === targetText && Array.isArray(node.f)) {
+        return { x: accX + node.f[0], w: node.f[2] }
+      }
+      for (const ch of node.c || []) {
+        const hit = findAbsXInRow(ch, targetText, accX + (node === dsRow ? 0 : (Array.isArray(node.f) ? node.f[0] : 0)))
+        if (hit) return hit
+      }
+      return null
+    }
+    const scoreBox = findAbsXInRow(dsRow, '8.7', 0)
+    assert(scoreBox && scoreBox.w > 0, '未找到时间轴内评分节点')
+    assert(scoreBox.x + scoreBox.w <= dsRow.f[2] - 4, `时间轴内评分不得超出卡片右边界: score=${JSON.stringify(scoreBox)}, rowW=${dsRow.f[2]}`)
+  }
+  // Scroll within the SAME month (to April 14 -> idx 44) -> 「返回今天」 button appears immediately & returns to Today centered!
+  const APRIL_14_X = 16 + 44 * TIMELINE_STEP + TIMELINE_COL_W / 2 - 390 / 2
+  app.scroll(timelineScrollNode.id, APRIL_14_X, 0)
+  await waitFor(() => pressables().some(n => n.text === '返回今天'), '时间轴同月内滑动离开今天后应显示「返回今天」按钮')
+  await press('返回今天')
+  await waitFor(() => !pressables().some(n => n.text === '返回今天'), '点击「返回今天」后回到今天并隐藏按钮')
+  {
+    const recentered = flatten(page.data.root).find(n => n.id === timelineScrollNode.id)
+    assert(recentered && Array.isArray(recentered.so) && Math.abs(recentered.so[0] - TODAY_CENTER_X) < 2, '点击「返回今天」应重新居中今日卡片: ' + JSON.stringify(recentered && recentered.so))
   }
   // Simulate dragging near left edge (x=120) -> shows left skeleton card (NO "同步中" in month header), then loads Feb (2026-02) & compensates scroll-left!
   app.scroll(timelineScrollNode.id, 120, 0)
@@ -711,9 +755,9 @@ async function scrollNearBottom(stage) {
     assert(!pageText().includes('同步中') && !pageText().includes('Syncing'), '月份标题不应再显示「同步中」文案')
     const nodes = flatten(page.data.root)
     const skeletonCols = nodes.filter(
-      n => Array.isArray(n.f) && Math.abs(n.f[2] - 168) < 2 && Math.abs(n.f[3] - 384) < 2 && flatten(n).some(c => typeof c.s === 'string' && c.s.includes('nsh-pulse'))
+      n => Array.isArray(n.f) && Math.abs(n.f[2] - TIMELINE_COL_W) < 2 && Math.abs(n.f[3] - 384) < 2 && flatten(n).some(c => typeof c.s === 'string' && c.s.includes('nsh-pulse'))
     )
-    assert(skeletonCols.length >= 1, '向左加载更早月份时时间轴左侧应展示 168x384 骨架框占位卡')
+    assert(skeletonCols.length >= 1, '向左加载更早月份时时间轴左侧应展示 240x384 骨架框占位卡')
   }
   await waitFor(
     () => pageText().includes('2月25日') && pageText().includes('二月经典'),
@@ -721,12 +765,11 @@ async function scrollNearBottom(stage) {
   )
   {
     const updatedScroll = flatten(page.data.root).find(n => n.id === timelineScrollNode.id)
-    // 120 + 28 * 180 = 5160px
-    assert(updatedScroll && Array.isArray(updatedScroll.so) && Math.abs(updatedScroll.so[0] - (120 + 28 * 180)) < 2, '左插2月后应补偿 scroll-left 偏移避免跳动: ' + JSON.stringify(updatedScroll && updatedScroll.so))
+    assert(updatedScroll && Array.isArray(updatedScroll.so) && Math.abs(updatedScroll.so[0] - (120 + 28 * TIMELINE_STEP)) < 2, '左插2月后应补偿 scroll-left 偏移避免跳动: ' + JSON.stringify(updatedScroll && updatedScroll.so))
   }
   // Return to Today, test "我的订阅" filter inside Timeline view, then test chevron-right jump to May
-  await press('今天')
-  await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '时间轴点击今天回到4月')
+  await press('返回今天')
+  await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '时间轴点击返回今天回到4月')
   await press('我的订阅')
   await waitFor(
     () => pageText().includes('葬送的芙莉莲') && !pageText().includes('鬼灭之刃') && !pageText().includes('五月新番') && pageText().includes('暂无我的订阅'),
@@ -742,9 +785,9 @@ async function scrollNearBottom(stage) {
   await sleep(25)
   await waitFor(() => pageText().includes('2026年5月') && pageText().includes('5月2日') && pageText().includes('五月新番'), '放送日历切换下月')
   assert(requests.some(r => r.path === '/api/media/calendar' && r.url.includes('month=2026-05')), '未请求 month=2026-05')
-  // Tap 今天 to return to current month, switch back to 月历, open Detail from poster shelf
-  await press('今天')
-  await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '点击今天回到本月')
+  // Tap 返回今天 to return to current month, switch back to 月历, open Detail from poster shelf
+  await press('返回今天')
+  await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '点击返回今天回到本月')
   await press('月历')
   await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('S1E08'), '切回月历视图')
   await pressContaining('S1E08')
@@ -768,17 +811,19 @@ async function scrollNearBottom(stage) {
   assert(pageText().includes('斋藤圭一郎') && pageText().includes('Director') && pageText().includes('种崎敦美') && pageText().includes('芙莉莲'), '主创团队与演员阵容未渲染')
   assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('linear-gradient(')), '详情页 Hero 背景应使用原生 CSS linear-gradient 平滑渐变')
   const detailGlassNodes = flatten(page.data.root).filter(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur('))
-  assert(detailGlassNodes.length >= 3 && detailGlassNodes.length <= 4, '详情页应仅在悬浮底栏与 Hero 悬浮按钮使用 Liquid Glass 毛玻璃，避免滚动卡顿')
+  assert(detailGlassNodes.length >= 2 && detailGlassNodes.length <= 3, '详情页应仅在悬浮底栏与 Hero 顶部悬浮按钮使用 Liquid Glass 毛玻璃，避免滚动卡顿: ' + detailGlassNodes.length)
   assert(!flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('inset 0px 1px 1px')), '不应存在发灰的黑色内阴影 inset_shadow_xs')
   assert(pageText().includes('1. S1 第 1 集故事') && pageText().includes('1-10') && pageText().includes('11-15'), '分集剧照与区间切换未渲染')
   // Switch episode range pill 1-10 -> 11-15
   await press('11-15')
   await waitFor(() => pageText().includes('11. S1 第 11 集故事'), '切换分集区间 11-15')
-  // Verify wide centered primary CTA pill + centered secondary actions
+  // Verify wide centered primary CTA pill + centered 选季 pill, and NO redundant secondary 搜索 pill
   const subPill = findPressable('订阅第 1 季')
-  const searchPill = findPressable('搜索')
+  const seasonPill = findPressable('选季')
+  assert(!pressables().some(n => n.text === '搜索'), '详情页主按钮下方不应再显示冗余的次级「搜索」按钮')
   const subCenter = subPill.x + subPill.w / 2
-  assert(subPill.w >= 240 && subPill.h >= 40 && Math.abs(subCenter - 195) <= 6 && searchPill.h <= 36, `详情页主/次按钮尺寸或居中异常: sub=${subPill.w}x${subPill.h}@x=${subPill.x}, search=${searchPill.h}`)
+  const seasonCenter = seasonPill.x + seasonPill.w / 2
+  assert(subPill.w >= 240 && subPill.h >= 40 && Math.abs(subCenter - 195) <= 6 && seasonPill.h <= 36 && Math.abs(seasonCenter - 195) <= 6, `详情页主/次按钮尺寸或居中异常: sub=${subPill.w}x${subPill.h}@x=${subPill.x}, season=${seasonPill.w}x${seasonPill.h}@x=${seasonPill.x}`)
   assert(pageText().includes('展开全部'), '长简介默认应折叠并显示「展开全部」')
   await press('展开全部')
   await waitFor(() => pageText().includes('收起'), '展开简介后显示收起')

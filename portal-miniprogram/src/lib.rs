@@ -86,6 +86,7 @@ struct State {
     calendar_timeline_loading_prev: Signal<bool>,
     calendar_timeline_loading_next: Signal<bool>,
     calendar_timeline_visible_month: Signal<String>,
+    calendar_timeline_centered_date: Signal<String>,
     calendar_timeline_scroll_ref: ElementRef,
     calendar_timeline_scroll_x: Signal<f32>,
     calendar_timeline_user_scrolled: Signal<bool>,
@@ -225,6 +226,7 @@ impl State {
             calendar_timeline_loading_prev: signal(false),
             calendar_timeline_loading_next: signal(false),
             calendar_timeline_visible_month: signal(String::new()),
+            calendar_timeline_centered_date: signal(String::new()),
             calendar_timeline_scroll_ref: element_ref(),
             calendar_timeline_scroll_x: signal(0.0_f32),
             calendar_timeline_user_scrolled: signal(false),
@@ -581,6 +583,7 @@ fn clear_session(s: State) {
     s.calendar_timeline_loading_prev.set(false);
     s.calendar_timeline_loading_next.set(false);
     s.calendar_timeline_visible_month.set(String::new());
+    s.calendar_timeline_centered_date.set(String::new());
     s.calendar_timeline_scroll_x.set(0.0);
     s.calendar_timeline_user_scrolled.set(false);
     s.calendar_timeline_scroll_nudge.set(false);
@@ -1100,26 +1103,53 @@ fn timeline_scroll_to_x(s: State, x: f32, animated: bool) {
     });
 }
 
+const TIMELINE_PRELOAD_DAYS: usize = 5;
+
+fn timeline_viewport_width() -> f32 {
+    let w = nsh_core::prelude::window().width.0;
+    if w > 0.0 { w } else { 390.0 }
+}
+
 fn timeline_has_leading_skeleton(s: State) -> bool {
     s.calendar_timeline_loading_prev.get() || s.calendar_loading.get()
 }
 
-fn timeline_x_for_date_with_lead(
+fn timeline_x_for_date_centered(
     cols: &[CalendarDay],
     target_date: &str,
-    lead_one_day: bool,
     lead_skeleton: bool,
+    viewport_w: f32,
 ) -> Option<f32> {
     let idx = cols.iter().position(|d| d.date == target_date)?;
-    let aligned = if lead_one_day {
-        idx.saturating_sub(1)
-    } else {
-        idx
+    // When targeting the first column while the previous month is loading, keep scroll at 0
+    // so the leading skeleton card stays directly visible as the loading placeholder.
+    if lead_skeleton && idx == 0 {
+        return Some(0.0);
+    }
+    let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+    let visual_idx = idx + if lead_skeleton { 1 } else { 0 };
+    let col_center = PAGE_X + (visual_idx as f32) * step + TIMELINE_COLUMN_WIDTH * 0.5;
+    Some((col_center - viewport_w * 0.5).max(0.0))
+}
+
+fn timeline_centered_col_index(offset_x: f32, viewport_w: f32, lead_skeleton: bool) -> usize {
+    let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+    let lead_px = if lead_skeleton { step } else { 0.0 };
+    let center_in_content = offset_x + viewport_w * 0.5 - PAGE_X - lead_px;
+    (center_in_content / step).floor().max(0.0) as usize
+}
+
+fn timeline_needs_adjacent_months(
+    cols: &[CalendarDay],
+    anchor_date: &str,
+    preload_days: usize,
+) -> (bool, bool) {
+    let Some(idx) = cols.iter().position(|d| d.date == anchor_date) else {
+        return (false, false);
     };
-    // When aligned == 0 (first day of range) and the prev month is loading, keep scroll at 0
-    // so the left skeleton card is directly visible as the loading placeholder.
-    let extra = if lead_skeleton && aligned > 0 { 1 } else { 0 };
-    Some(((aligned + extra) as f32) * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP))
+    let days_before = idx;
+    let days_after = cols.len().saturating_sub(idx + 1);
+    (days_before < preload_days, days_after < preload_days)
 }
 
 fn timeline_default_anchor_date(s: State) -> String {
@@ -1139,14 +1169,19 @@ fn timeline_default_anchor_date(s: State) -> String {
     }
 }
 
-fn timeline_scroll_to_date(s: State, target_date: &str, lead_one_day: bool, animated: bool) -> bool {
+fn timeline_scroll_to_date(s: State, target_date: &str, animated: bool) -> bool {
     let cols = calendar_timeline_columns(s);
     let lead_skeleton = timeline_has_leading_skeleton(s);
-    if let Some(x) = timeline_x_for_date_with_lead(&cols, target_date, lead_one_day, lead_skeleton) {
+    let viewport_w = timeline_viewport_width();
+    if let Some(x) =
+        timeline_x_for_date_centered(&cols, target_date, lead_skeleton, viewport_w)
+    {
         let ym: String = target_date.chars().take(7).collect();
         if ym.len() == 7 {
             s.calendar_timeline_visible_month.set(ym);
         }
+        s.calendar_timeline_centered_date
+            .set(target_date.to_string());
         timeline_scroll_to_x(s, x, animated);
         return true;
     }
@@ -1163,9 +1198,7 @@ fn timeline_scroll_to_anchor(s: State, animated: bool) {
     if target.is_empty() {
         return;
     }
-    let is_today_target = !s.calendar_today_date.get().is_empty()
-        && target == s.calendar_today_date.get();
-    let _ = timeline_scroll_to_date(s, &target, is_today_target, animated);
+    let _ = timeline_scroll_to_date(s, &target, animated);
 }
 
 fn load_timeline_prev_month(s: State) {
@@ -1269,17 +1302,23 @@ fn load_timeline_next_month(s: State) {
 }
 
 fn ensure_timeline_adjacent_months(s: State) {
-    let anchor = s.calendar_month.get();
-    let cache = s.calendar_month_cache.get();
-    if let Some(prev_ym) = shift_month_str(&anchor, -1) {
-        if !cache.iter().any(|(m, days)| m == &prev_ym && !days.is_empty()) {
-            load_timeline_prev_month(s);
-        }
+    let anchor_date = s.calendar_timeline_anchor_date.get();
+    let target_date = if anchor_date.is_empty() {
+        timeline_default_anchor_date(s)
+    } else {
+        anchor_date
+    };
+    if target_date.is_empty() {
+        return;
     }
-    if let Some(next_ym) = shift_month_str(&anchor, 1) {
-        if !cache.iter().any(|(m, days)| m == &next_ym && !days.is_empty()) {
-            load_timeline_next_month(s);
-        }
+    let cols = calendar_timeline_columns(s);
+    let (need_prev, need_next) =
+        timeline_needs_adjacent_months(&cols, &target_date, TIMELINE_PRELOAD_DAYS);
+    if need_prev {
+        load_timeline_prev_month(s);
+    }
+    if need_next {
+        load_timeline_next_month(s);
     }
 }
 
@@ -1296,6 +1335,7 @@ fn set_calendar_mode(s: State, mode: &'static str) {
     };
     s.calendar_mode.set(String::from(value));
     s.calendar_timeline_visible_month.set(String::new());
+    s.calendar_timeline_centered_date.set(String::new());
     let _ = Storage::set_item(CALENDAR_MODE_KEY, value);
     if value == "timeline" {
         let anchor = timeline_default_anchor_date(s);
@@ -1385,6 +1425,7 @@ fn load_home_calendar_month_with_date(
                         }
                     });
                 s.calendar_timeline_visible_month.set(String::new());
+                s.calendar_timeline_centered_date.set(String::new());
                 s.calendar_days.set(days);
                 s.calendar_month_days.set(month_days);
                 s.calendar_month.set(month);
@@ -2979,6 +3020,14 @@ fn poster_score_badge(is_dk: bool, vote: f64) -> impl IntoElement {
         .child(rating_pill(is_dk, vote))
 }
 
+fn poster_score_badge_top(is_dk: bool, vote: f64) -> impl IntoElement {
+    view()
+        .absolute()
+        .right(px(SP_2))
+        .top(px(SP_2))
+        .child(rating_pill(is_dk, vote))
+}
+
 fn grid_poster(is_dk: bool, src: Option<&str>, fallback_title: &str) -> impl IntoElement {
     let p = palette(is_dk);
     let mut poster = view()
@@ -3958,12 +4007,15 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .absolute()
                 .bottom(px(SP_2))
                 .left(px(SP_2))
+                .max_w(px(96.0))
+                .overflow_hidden()
                 .px(px(SP_2))
                 .py(px(SP_1))
                 .rounded(px(inner_radius(RAD_MD, SP_2)))
                 .bg(rgba(p.scrim_strong))
                 .child(
                     text(candidate.episode_label.trim().to_string())
+                        .number_of_lines(1u32)
                         .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0x6ee7b7)),
@@ -3971,7 +4023,7 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
         );
     }
     if let Some(v) = vote_val {
-        poster = poster.child(poster_score_badge(dk, v));
+        poster = poster.child(poster_score_badge_top(dk, v));
     }
 
     press_transition(
@@ -4624,6 +4676,7 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
         .gap(px(SP_2))
         .p(px(SP_2))
         .rounded(px(row_r))
+        .overflow_hidden()
         .bg(rgba(p.surface))
         .border_1()
         .border_color(rgba(p.border_subtle))
@@ -4642,6 +4695,7 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .gap(px(SP_1))
                 .child(
                     text(candidate.title.clone())
@@ -4653,11 +4707,16 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
                 )
                 .child(
                     view()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
                         .gap(px(SP_1))
+                        .overflow_hidden()
                         .child(
                             view()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .px(px(SP_1))
                                 .py(px(1.5))
                                 .rounded(px(RAD_XS))
@@ -4668,6 +4727,7 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
                                 })
                                 .child(
                                     text(kind_label)
+                                        .number_of_lines(1u32)
                                         .text_size(px(TEXT_XS))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_ep {
@@ -4682,6 +4742,7 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
                             move || {
                                 let v = vote_val.unwrap_or(0.0);
                                 view()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(2.0))
@@ -4703,6 +4764,7 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
                             move || is_candidate_subscribed(s, &cand_sub),
                             move || {
                                 view()
+                                    .flex_shrink_0()
                                     .px(px(SP_1))
                                     .py(px(1.5))
                                     .rounded(px(RAD_XS))
@@ -4719,7 +4781,7 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
         )
 }
 
-const TIMELINE_COLUMN_WIDTH: f32 = 168.0;
+const TIMELINE_COLUMN_WIDTH: f32 = 240.0;
 const TIMELINE_COLUMN_GAP: f32 = 12.0;
 const TIMELINE_COLUMN_HEIGHT: f32 = 384.0;
 
@@ -5084,7 +5146,6 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                         && timeline_scroll_to_date(
                                                             s,
                                                             &format!("{prev}-01"),
-                                                            false,
                                                             true,
                                                         )
                                                     {
@@ -5136,7 +5197,6 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                         && timeline_scroll_to_date(
                                                             s,
                                                             &format!("{next}-01"),
-                                                            false,
                                                             true,
                                                         )
                                                     {
@@ -5164,66 +5224,85 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                 .child(when(
                                     move || {
                                         let today = s.calendar_today_date.get();
+                                        if today.is_empty() {
+                                            return false;
+                                        }
                                         let disp_month = calendar_displayed_month(s);
-                                        let sel = s.calendar_selected_date.get();
-                                        !today.is_empty()
-                                            && ((!disp_month.is_empty()
+                                        if s.calendar_mode.get() == "timeline" {
+                                            let centered = s.calendar_timeline_centered_date.get();
+                                            (!centered.is_empty() && centered != today)
+                                                || (!disp_month.is_empty()
+                                                    && !today.starts_with(&disp_month))
+                                        } else {
+                                            let sel = s.calendar_selected_date.get();
+                                            (!disp_month.is_empty()
                                                 && !today.starts_with(&disp_month))
-                                                || (!sel.is_empty() && sel != today))
+                                                || (!sel.is_empty() && sel != today)
+                                        }
                                     },
                                     move || {
-                                        view()
-                                            .h(px(36.0))
-                                            .px(px(SP_3))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(RAD_PILL))
-                                            .border_1()
-                                            .border_color(rgba(p.accent_border))
-                                            .bg(rgba(p.accent_soft))
-                                            .transition()
-                                            .duration(DUR_FAST)
-                                            .ease_bezier(
-                                                EASE_OUT_STRONG[0],
-                                                EASE_OUT_STRONG[1],
-                                                EASE_OUT_STRONG[2],
-                                                EASE_OUT_STRONG[3],
-                                            )
-                                            .active(|style| style.scale(0.95).opacity(0.82))
-                                            .on_press(move || {
-                                                let today = s.calendar_today_date.get();
-                                                let cur_month = s.calendar_month.get();
-                                                if s.calendar_mode.get() == "timeline"
-                                                    && !today.is_empty()
-                                                    && timeline_scroll_to_date(
-                                                        s, &today, true, true,
-                                                    )
-                                                {
-                                                    s.calendar_selected_date.set(today);
-                                                    return;
-                                                }
-                                                s.calendar_timeline_visible_month.set(String::new());
-                                                if !today.is_empty()
-                                                    && !cur_month.is_empty()
-                                                    && !today.starts_with(&cur_month)
-                                                {
-                                                    let today_ym: String =
-                                                        today.chars().take(7).collect();
-                                                    load_home_calendar_month(
-                                                        s,
-                                                        Some(today_ym),
-                                                        false,
-                                                    );
-                                                } else if !today.is_empty() {
-                                                    s.calendar_selected_date.set(today);
-                                                }
-                                            })
-                                            .child(
-                                                text(tr(l, "今天", "Today"))
-                                                    .text_size(px(TEXT_SM))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(p.accent_text)),
-                                            )
+                                        enter_fade(
+                                            view()
+                                                .h(px(36.0))
+                                                .px(px(SP_2 + 2.0))
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(RAD_PILL))
+                                                .border_1()
+                                                .border_color(rgba(p.accent_border))
+                                                .bg(rgba(p.accent_soft))
+                                                .transition()
+                                                .duration(DUR_FAST)
+                                                .ease_bezier(
+                                                    EASE_OUT_STRONG[0],
+                                                    EASE_OUT_STRONG[1],
+                                                    EASE_OUT_STRONG[2],
+                                                    EASE_OUT_STRONG[3],
+                                                )
+                                                .active(|style| style.scale(0.95).opacity(0.82))
+                                                .on_press(move || {
+                                                    let today = s.calendar_today_date.get();
+                                                    let cur_month = s.calendar_month.get();
+                                                    if s.calendar_mode.get() == "timeline"
+                                                        && !today.is_empty()
+                                                        && timeline_scroll_to_date(
+                                                            s, &today, true,
+                                                        )
+                                                    {
+                                                        s.calendar_timeline_user_scrolled
+                                                            .set(false);
+                                                        s.calendar_timeline_anchor_date
+                                                            .set(today.clone());
+                                                        s.calendar_selected_date.set(today);
+                                                        return;
+                                                    }
+                                                    s.calendar_timeline_visible_month
+                                                        .set(String::new());
+                                                    s.calendar_timeline_centered_date
+                                                        .set(String::new());
+                                                    if !today.is_empty()
+                                                        && !cur_month.is_empty()
+                                                        && !today.starts_with(&cur_month)
+                                                    {
+                                                        let today_ym: String =
+                                                            today.chars().take(7).collect();
+                                                        load_home_calendar_month(
+                                                            s,
+                                                            Some(today_ym),
+                                                            false,
+                                                        );
+                                                    } else if !today.is_empty() {
+                                                        s.calendar_selected_date.set(today);
+                                                    }
+                                                })
+                                                .child(
+                                                    text(tr(l, "返回今天", "Today"))
+                                                        .text_size(px(TEXT_SM))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.accent_text)),
+                                                ),
+                                            DUR_FAST,
+                                        )
                                     },
                                 ))
                                 .child(
@@ -5539,23 +5618,30 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             }
                                             s.calendar_timeline_scroll_x.set(offset_x);
 
+                                            let step =
+                                                TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+                                            let view_w = if ev.size.width.0 > 0.0 {
+                                                ev.size.width.0
+                                            } else {
+                                                timeline_viewport_width()
+                                            };
                                             let cols = calendar_timeline_columns(s);
                                             if !cols.is_empty() {
-                                                let step =
-                                                    TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
-                                                let lead_px = if timeline_has_leading_skeleton(s) {
-                                                    step
-                                                } else {
-                                                    0.0
-                                                };
-                                                let idx = (((offset_x - lead_px).max(0.0) + 40.0)
-                                                    / step)
-                                                    .floor()
-                                                    as usize;
+                                                let idx = timeline_centered_col_index(
+                                                    offset_x,
+                                                    view_w,
+                                                    timeline_has_leading_skeleton(s),
+                                                );
                                                 let vis_col = cols
                                                     .get(idx)
                                                     .or_else(|| cols.last());
                                                 if let Some(day) = vis_col {
+                                                    if s.calendar_timeline_centered_date.get()
+                                                        != day.date
+                                                    {
+                                                        s.calendar_timeline_centered_date
+                                                            .set(day.date.clone());
+                                                    }
                                                     let ym: String =
                                                         day.date.chars().take(7).collect();
                                                     if ym.len() == 7
@@ -5567,15 +5653,15 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 }
                                             }
 
-                                            if offset_x <= 420.0
+                                            let edge_px = (TIMELINE_PRELOAD_DAYS as f32) * step;
+                                            if offset_x <= edge_px
                                                 && !s.calendar_timeline_loading_prev.get()
                                             {
                                                 load_timeline_prev_month(s);
                                             }
                                             let content_w = ev.content_size.width.0;
-                                            let view_w = ev.size.width.0;
                                             if content_w > 0.0
-                                                && offset_x + view_w + 420.0 >= content_w
+                                                && offset_x + view_w + edge_px >= content_w
                                                 && !s.calendar_timeline_loading_next.get()
                                             {
                                                 load_timeline_next_month(s);
@@ -6918,120 +7004,85 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         )
                                 },
                             ))
-                            // Centered secondary Liquid Glass actions directly underneath primary pill
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(SP_3))
-                                    .child(when(
-                                        move || {
-                                            let info = resolve_detail(s);
-                                            detail_is_tv(&info)
-                                                && detail_season_numbers(&info).len() > 1
-                                        },
-                                        move || {
-                                            view()
-                                                .h(px(36.0))
-                                                .px(px(SP_4))
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(SP_1))
-                                                .rounded(px(RAD_PILL))
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if season_drawer.get() {
-                                                        rgba(0x34d39970)
-                                                    } else {
-                                                        rgba(0xffffff28)
-                                                    }
-                                                })
-                                                .bg(move || {
-                                                    if season_drawer.get() {
-                                                        rgba(0x10b98133)
-                                                    } else {
-                                                        rgba(0xffffff18)
-                                                    }
-                                                })
-                                                .transition()
-                                                .duration(DUR_FAST)
-                                                .ease_bezier(
-                                                    EASE_OUT_STRONG[0],
-                                                    EASE_OUT_STRONG[1],
-                                                    EASE_OUT_STRONG[2],
-                                                    EASE_OUT_STRONG[3],
-                                                )
-                                                .active(|style| style.scale(0.95).opacity(0.82))
-                                                .on_press(move || {
-                                                    season_drawer.set(!season_drawer.get());
-                                                })
-                                                .child(
-                                                    text(move || {
-                                                        if season_drawer.get() {
-                                                            tr(l, "收起选季", "Hide").to_owned()
-                                                        } else {
-                                                            tr(l, "选季", "Seasons").to_owned()
-                                                        }
-                                                    })
-                                                    .text_size(px(TEXT_SM))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xffffff)),
-                                                )
-                                                .child(when(
-                                                    move || season_drawer.get(),
-                                                    move || {
-                                                        kubai_icon(
-                                                            IconName::ChevronUp,
-                                                            13.0,
-                                                            IconTone::OnSolid,
-                                                            true,
-                                                        )
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    move || !season_drawer.get(),
-                                                    move || {
-                                                        kubai_icon(
-                                                            IconName::ChevronDown,
-                                                            13.0,
-                                                            IconTone::OnSolid,
-                                                            true,
-                                                        )
-                                                    },
-                                                ))
-                                        },
-                                    ))
-                                    .child(
-                                        press_transition(glass_dark_pill(
-                                            view()
-                                                .h(px(36.0))
-                                                .px(px(SP_4))
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(SP_2)),
-                                        ))
+                            // Centered season selector underneath primary pill for multi-season TV
+                            .child(when(
+                                move || {
+                                    let info = resolve_detail(s);
+                                    detail_is_tv(&info)
+                                        && detail_season_numbers(&info).len() > 1
+                                },
+                                move || {
+                                    view()
+                                        .h(px(36.0))
+                                        .px(px(SP_4))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(SP_1))
+                                        .rounded(px(RAD_PILL))
+                                        .border_1()
+                                        .border_color(move || {
+                                            if season_drawer.get() {
+                                                rgba(0x34d39970)
+                                            } else {
+                                                rgba(0xffffff28)
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if season_drawer.get() {
+                                                rgba(0x10b98133)
+                                            } else {
+                                                rgba(0xffffff18)
+                                            }
+                                        })
+                                        .transition()
+                                        .duration(DUR_FAST)
+                                        .ease_bezier(
+                                            EASE_OUT_STRONG[0],
+                                            EASE_OUT_STRONG[1],
+                                            EASE_OUT_STRONG[2],
+                                            EASE_OUT_STRONG[3],
+                                        )
                                         .active(|style| style.scale(0.95).opacity(0.82))
                                         .on_press(move || {
-                                            let title = resolve_detail(s).title;
-                                            open_in_search(s, title);
+                                            season_drawer.set(!season_drawer.get());
                                         })
-                                        .child(kubai_icon(
-                                            IconName::Search,
-                                            14.0,
-                                            IconTone::OnSolid,
-                                            true,
-                                        ))
                                         .child(
-                                            text(tr(l, "搜索", "Search"))
-                                                .text_size(px(TEXT_SM))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xffffff)),
-                                        ),
-                                    ),
-                            )
+                                            text(move || {
+                                                if season_drawer.get() {
+                                                    tr(l, "收起选季", "Hide").to_owned()
+                                                } else {
+                                                    tr(l, "选季", "Seasons").to_owned()
+                                                }
+                                            })
+                                            .text_size(px(TEXT_SM))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff)),
+                                        )
+                                        .child(when(
+                                            move || season_drawer.get(),
+                                            move || {
+                                                kubai_icon(
+                                                    IconName::ChevronUp,
+                                                    13.0,
+                                                    IconTone::OnSolid,
+                                                    true,
+                                                )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || !season_drawer.get(),
+                                            move || {
+                                                kubai_icon(
+                                                    IconName::ChevronDown,
+                                                    13.0,
+                                                    IconTone::OnSolid,
+                                                    true,
+                                                )
+                                            },
+                                        ))
+                                },
+                            ))
                             // Progressive season picker drawer (disclosed on demand)
                             .child(when(
                                 move || {
@@ -12416,9 +12467,14 @@ mod calendar_tests {
         assert_eq!(cols.first().unwrap().date, "2026-12-01");
         assert_eq!(cols.last().unwrap().date, "2027-02-28");
         assert_eq!(cols.len(), 31 + 31 + 28);
-        // Today (2027-01-15) sits at index 31 + 14 = 45; leading by 1 day aligns scroll to index 44.
-        let today_x = timeline_x_for_date_with_lead(&cols, "2027-01-15", true, false).expect("today x");
-        assert_eq!(today_x, 44.0 * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP));
+        // Today (2027-01-15) sits at index 31 + 14 = 45; centered on a 390px viewport:
+        let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
+        let today_x = timeline_x_for_date_centered(&cols, "2027-01-15", false, 390.0).expect("today x");
+        assert_eq!(
+            today_x,
+            PAGE_X + 45.0 * step + TIMELINE_COLUMN_WIDTH * 0.5 - 195.0
+        );
+        assert_eq!(timeline_centered_col_index(today_x, 390.0, false), 45);
 
         // Gap at 2027-03 stops forward stitching cleanly at 2027-02.
         let cross_year = build_timeline_columns("2026-12", dec, &cache);
@@ -12721,38 +12777,52 @@ mod calendar_tests {
     }
 
     #[test]
-    fn timeline_scroll_offset_accounts_for_leading_skeleton_without_header_sync_text() {
-        let make_day = |date: &str, day_num: i64| CalendarDay {
+    fn timeline_centering_skeleton_offset_and_five_day_preload_window() {
+        let make_day = |day_num: i64| CalendarDay {
             weekday: 1,
             label: String::new(),
             short_label: String::new(),
-            date: date.to_string(),
+            date: format!("2027-04-{day_num:02}"),
             short_date: String::new(),
             day_num,
-            is_today: date == "2027-01-02",
+            is_today: day_num == 17,
             items: Vec::new(),
         };
-        let cols = vec![
-            make_day("2027-01-01", 1),
-            make_day("2027-01-02", 2),
-            make_day("2027-01-03", 3),
-            make_day("2027-01-04", 4),
-        ];
+        let cols: Vec<CalendarDay> = (1..=30).map(make_day).collect();
         let step = TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
-        // On Jan 2 with lead_one_day=true (aligned=0), keeping x=0 exposes the left skeleton card directly.
+        // First day with leading skeleton stays at 0 so the skeleton placeholder is visible.
         assert_eq!(
-            timeline_x_for_date_with_lead(&cols, "2027-01-02", true, true),
+            timeline_x_for_date_centered(&cols, "2027-04-01", true, 390.0),
             Some(0.0)
         );
-        // On Jan 4 with lead_one_day=true (aligned=2 > 0), offset shifts +1 col while left skeleton is mounted.
+        // Mid-month day (idx 16) centers horizontally inside 390px viewport and shifts +1 step when skeleton mounts.
+        let x_plain = timeline_x_for_date_centered(&cols, "2027-04-17", false, 390.0).unwrap();
+        let x_lead = timeline_x_for_date_centered(&cols, "2027-04-17", true, 390.0).unwrap();
+        assert_eq!(x_plain, PAGE_X + 16.0 * step + TIMELINE_COLUMN_WIDTH * 0.5 - 195.0);
+        assert_eq!(x_lead, x_plain + step);
+        assert_eq!(timeline_centered_col_index(x_plain, 390.0, false), 16);
+        assert_eq!(timeline_centered_col_index(x_lead, 390.0, true), 16);
+
+        // +-5 day preload window only requests adjacent months when anchor is within 5 days of an edge.
         assert_eq!(
-            timeline_x_for_date_with_lead(&cols, "2027-01-04", true, true),
-            Some(3.0 * step)
+            timeline_needs_adjacent_months(&cols, "2027-04-17", TIMELINE_PRELOAD_DAYS),
+            (false, false)
         );
-        // Once skeleton unmounts, offset returns to aligned * step.
         assert_eq!(
-            timeline_x_for_date_with_lead(&cols, "2027-01-04", true, false),
-            Some(2.0 * step)
+            timeline_needs_adjacent_months(&cols, "2027-04-05", TIMELINE_PRELOAD_DAYS),
+            (true, false)
+        );
+        assert_eq!(
+            timeline_needs_adjacent_months(&cols, "2027-04-06", TIMELINE_PRELOAD_DAYS),
+            (false, false)
+        );
+        assert_eq!(
+            timeline_needs_adjacent_months(&cols, "2027-04-25", TIMELINE_PRELOAD_DAYS),
+            (false, false)
+        );
+        assert_eq!(
+            timeline_needs_adjacent_months(&cols, "2027-04-26", TIMELINE_PRELOAD_DAYS),
+            (false, true)
         );
     }
 }
