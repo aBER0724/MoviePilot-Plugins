@@ -1702,6 +1702,157 @@ def test_portal_media_calendar_v3_tmdb_chain_movies_and_paginated_bangumi(monkey
     assert weekdays_with_bangumi == {1, 2, 3, 4, 5, 6, 7}
 
 
+def test_portal_media_calendar_v3_themoviedb_episode_group_douban_and_digital_movie(
+    monkeypatch,
+) -> None:
+    """回归：MoviePilot V3 真实 SubscriptionSnapshot 仅有 media_source=themoviedb + media_id（无旧 tmdbid），
+    且需透传 episode_group、反查豆瓣订阅、提取电影数字发行日（type=4）及跨月当周排期。"""
+    import sys
+    import types
+    from datetime import date as _date, timedelta as _timedelta
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _ = _portal_plugin(monkeypatch)
+    today = _date.today()
+    ym = f"{today.year:04d}-{today.month:02d}"
+    monday = today - _timedelta(days=today.isoweekday() - 1)
+    # 故意构造 4 条纯 V3 风格订阅（全部不含旧 tmdbid / tmdb_id 字段）
+    sub_v3_tv = SimpleNamespace(
+        id=201,
+        name="凡人修仙传",
+        year="2020",
+        type="电视剧",
+        season=1,
+        media_source=MediaSource.TMDB,
+        media_id="106449",
+        episode_group="65a0group001",
+        poster="",
+        backdrop="",
+        vote=8.8,
+        description="使用 TMDB 剧集组的长篇番剧",
+        state="R",
+    )
+    sub_douban_tv = SimpleNamespace(
+        id=202,
+        name="喜人奇妙夜",
+        year=str(today.year),
+        type="电视剧",
+        season=1,
+        media_source=MediaSource.Douban,
+        media_id="36888001",
+        episode_group=None,
+        poster="",
+        backdrop="",
+        vote=8.5,
+        description="豆瓣来源订阅",
+        state="R",
+    )
+    sub_v3_movie = SimpleNamespace(
+        id=203,
+        name="偷偷藏不住",
+        year=str(today.year),
+        type="电影",
+        media_source=MediaSource.TMDB,
+        media_id="998877",
+        poster="",
+        backdrop="",
+        vote=7.9,
+        description="仅数字发行日落在当月的电影",
+        state="R",
+    )
+
+    tmdb_ep_calls: List[Tuple[int, int, Any]] = []
+
+    class _V3RealMediaChain:
+        def recognize_media(
+            self,
+            media_source=None,
+            media_id=None,
+            mtype=None,
+            episode_group=None,
+            **kwargs,
+        ):
+            if media_source == MediaSource.Douban and media_id == "36888001":
+                return SimpleNamespace(tmdb_id=255001)
+            if media_source == MediaSource.TMDB and media_id == "998877":
+                return SimpleNamespace(
+                    tmdb_id=998877,
+                    release_date="2025-05-01",
+                    release_dates=[
+                        {"type": 3, "date": "2025-05-01T00:00:00.000Z"},
+                        {"type": 4, "date": f"{ym}-03T00:00:00.000Z"},
+                        {"type": 4, "date": f"{ym}-15T00:00:00.000Z"},
+                    ],
+                )
+            return None
+
+    class _V3RealTmdbChain:
+        def tmdb_episodes(self, tmdbid=None, season=None, episode_group=None):
+            tmdb_ep_calls.append((tmdbid, season, episode_group))
+            if tmdbid == 106449 and season == 1 and episode_group == "65a0group001":
+                return [
+                    SimpleNamespace(episode_number=207, air_date=f"{ym}-02"),
+                    SimpleNamespace(episode_number=206, air_date=monday.strftime("%Y-%m-%d")),
+                ]
+            if tmdbid == 255001 and season == 1:
+                return [
+                    SimpleNamespace(episode_number=8, air_date=f"{ym}-02"),
+                ]
+            return []
+
+    fake_tmdb_mod = types.ModuleType("app.chain.tmdb")
+    fake_tmdb_mod.TmdbChain = _V3RealTmdbChain
+    monkeypatch.setitem(sys.modules, "app.chain.tmdb", fake_tmdb_mod)
+
+    class _EmptyRecommendChain:
+        def bangumi_calendar(self, page=1, count=50):
+            return []
+
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscriptions",
+        lambda **kwargs: SimpleNamespace(
+            items=[sub_v3_tv, sub_douban_tv, sub_v3_movie], total=3
+        ),
+    )
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscription_history",
+        lambda **kwargs: SimpleNamespace(items=[], total=0),
+    )
+    monkeypatch.setattr(plugin_module, "MediaChain", _V3RealMediaChain)
+    monkeypatch.setattr(plugin_module, "RecommendChain", _EmptyRecommendChain)
+
+    token = _portal_token(plugin)
+    response = asyncio.run(
+        plugin.api_portal_media_calendar(
+            _PortalRequest(
+                "GET",
+                query={"month": ym},
+                headers={"authorization": f"Bearer {token}"},
+            )
+        )
+    )
+    assert response.status_code == 200
+    data = json.loads(response.body)["data"]
+
+    day2 = next(d for d in data["month_days"] if d["date"] == f"{ym}-02")
+    titles_day2 = {it["title"]: it for it in day2["items"]}
+    # 1) media_source=themoviedb 且带 episode_group 的订阅命中当天
+    assert "凡人修仙传" in titles_day2
+    assert titles_day2["凡人修仙传"]["episode_label"] == "S1E207"
+    assert titles_day2["凡人修仙传"]["media_source"] == MediaSource.TMDB.value
+    assert (106449, 1, "65a0group001") in tmdb_ep_calls
+    # 2) 豆瓣来源订阅通过 recognize_media 反查 TMDB ID 后命中当天
+    assert "喜人奇妙夜" in titles_day2
+    assert titles_day2["喜人奇妙夜"]["episode_label"] == "S1E08"
+    # 3) 电影取最早数字发行日（type=4 -> 3 号，而非院线 2025-05-01 或更晚的 15 号）
+    day3 = next(d for d in data["month_days"] if d["date"] == f"{ym}-03")
+    assert any(it["title"] == "偷偷藏不住" and it["type"] == "电影" for it in day3["items"])
+    # 4) 当周周一（即便跨月）也应出现在 days[0]
+    monday_bucket = next(d for d in data["days"] if d["date"] == monday.strftime("%Y-%m-%d"))
+    assert any(it["title"] == "凡人修仙传" for it in monday_bucket["items"])
+
 def test_portal_trending_localizes_foreign_titles_to_chinese(monkeypatch) -> None:
     """热门列表遇到外文标题时自动补全中文译名并缓存复用。"""
     import app.plugins.wechatsubscribe as plugin_module

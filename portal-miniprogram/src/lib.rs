@@ -5835,7 +5835,9 @@ fn effective_tmdb_id(info: &ResolvedDetail) -> Option<i64> {
     if let Some(tid) = info.tmdb_id.filter(|v| *v > 0) {
         return Some(tid);
     }
-    if info.media_source.eq_ignore_ascii_case("tmdb") {
+    if info.media_source.eq_ignore_ascii_case("tmdb")
+        || info.media_source.eq_ignore_ascii_case("themoviedb")
+    {
         return info.media_id.trim().parse::<i64>().ok().filter(|v| *v > 0);
     }
     None
@@ -11384,6 +11386,19 @@ mod calendar_tests {
         assert_eq!(cross_year.len(), 31 + 31 + 28);
     }
 
+    #[test]
+    fn effective_tmdb_id_accepts_both_tmdb_and_themoviedb_sources() {
+        let mut info = ResolvedDetail {
+            media_source: String::from("themoviedb"),
+            media_id: String::from("106449"),
+            ..Default::default()
+        };
+        assert_eq!(effective_tmdb_id(&info), Some(106449));
+        info.media_source = String::from("tmdb");
+        assert_eq!(effective_tmdb_id(&info), Some(106449));
+        info.media_source = String::from("douban");
+        assert_eq!(effective_tmdb_id(&info), None);
+    }
     #[test]
     fn design_tokens_enforce_4px_grid_and_concentric_radii() {
         for sp in [
