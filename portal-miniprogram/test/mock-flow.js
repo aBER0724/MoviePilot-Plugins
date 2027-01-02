@@ -216,6 +216,7 @@ function authOk(opts) {
 let wxCalls = 0
 let linked = false
 let loginFails = false
+const unusedInvites = new Set(['ONEUSEME1', 'ONEUSELOG1'])
 global.wx = {
   login(opts) {
     const code = `wx-temp-${++wxCalls}`
@@ -248,6 +249,32 @@ global.wx = {
       if (!linked) return respond(opts, 403, { success: false, message: '请先输入公众号绑定码' })
       return respond(opts, 200, { success: true, data: { token: 'tok123', user: { ...user, wechat_linked: true } } })
     }
+    if (p === '/api/emby/register') {
+      assert.strictEqual(opts.method, 'POST')
+      assert.strictEqual(payload.js_code, `wx-temp-${wxCalls}`, '登录页直连注册必须自动注入 wx.login 临时码')
+      assert(!authOk(opts))
+      const code = String((payload && payload.invite_code) || '').trim().toUpperCase()
+      if (!unusedInvites.has(code)) {
+        return respond(opts, 403, { success: false, data: null, message: '邀请码无效或已被使用' })
+      }
+      unusedInvites.delete(code)
+      linked = true
+      user = {
+        username: payload.username,
+        server: '家里 Emby',
+        emby_bound: true,
+        emby_source: 'emby_register',
+        can_unbind_emby: false,
+        avatar: null,
+        emby_servers: ['家里 Emby', '备用 Emby'],
+        emby_url: 'https://emby.example.com',
+      }
+      return respond(opts, 200, {
+        success: true,
+        data: { token: 'tok123', user: { ...user, wechat_linked: true }, emby_url: 'https://emby.example.com' },
+        message: `Emby 账号 ${payload.username} 注册成功`,
+      })
+    }
     if (p === '/api/login' && opts.method === 'POST') {
       if (payload && payload.code === '123456') return respond(opts, 200, { success: true, data: { token: 'tok123', user }, message: 'ok' })
       return respond(opts, 401, { success: false, data: null, message: '绑定码无效或已过期' })
@@ -277,6 +304,29 @@ global.wx = {
         return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: '已绑定 Emby 账号 AberEmby' })
       }
       return respond(opts, 422, { success: false, data: null, message: 'Emby 用户名或密码错误，请检查后重试' })
+    }
+    if (p === '/api/me/emby/register') {
+      assert.strictEqual(opts.method, 'POST')
+      const code = String((payload && payload.invite_code) || '').trim().toUpperCase()
+      if (!unusedInvites.has(code)) {
+        return respond(opts, 403, { success: false, data: null, message: '邀请码无效或已被使用' })
+      }
+      unusedInvites.delete(code)
+      user = {
+        username: payload.username,
+        server: '家里 Emby',
+        emby_bound: true,
+        emby_source: 'emby_register',
+        can_unbind_emby: true,
+        avatar: null,
+        emby_servers: ['家里 Emby', '备用 Emby'],
+        emby_url: 'https://emby.example.com',
+      }
+      return respond(opts, 200, {
+        success: true,
+        data: { user: { ...user, wechat_linked: linked }, emby_url: 'https://emby.example.com' },
+        message: `Emby 账号 ${payload.username} 注册成功`,
+      })
     }
     if (p === '/api/me/emby/unbind') {
       user = {
@@ -1122,7 +1172,40 @@ async function scrollNearBottom(stage) {
   await press('解除绑定')
   await waitFor(() => pageText().includes('解除 Emby 绑定？') && pageText().includes('确认解除') && pageText().includes('取消'), '解除 Emby 绑定应弹出居中确认弹窗')
   await press('确认解除')
-  await waitFor(() => pageText().includes('已授权用户') && pageText().includes('白名单授权') && pageText().includes('绑定 Emby 账号'), '解绑 Emby 后应恢复为白名单授权并显示绑定入口')
+  await waitFor(() => pageText().includes('已授权用户') && pageText().includes('白名单授权') && pageText().includes('绑定 Emby 账号') && pageText().includes('邀请码注册'), '解绑 Emby 后应恢复为白名单授权并同时显示绑定与邀请码注册入口')
+
+  // Profile screen direct Emby registration with one-time invite code + Emby URL copy
+  await press('邀请码注册')
+  await waitFor(() => pageText().includes('立即注册'), '「我的」页点击邀请码注册应展开注册表单')
+  {
+    const regInputs = flatten(page.data.root).filter(n => n.k === 'input')
+    assert.strictEqual(regInputs.length, 4, `「我的」页注册表单应包含 4 个输入框，实际: ${regInputs.length}`)
+    assert.strictEqual(regInputs[2].in && regInputs[2].in.pw, true, '注册密码框应启用隐藏输入')
+    assert.strictEqual(regInputs[3].in && regInputs[3].in.pw, true, '确认密码框应启用隐藏输入')
+    app.text(regInputs[0].id, 'onChangeText', 'BADCODE')
+    app.text(regInputs[1].id, 'onChangeText', 'profile_reg')
+    app.text(regInputs[2].id, 'onChangeText', 'secret123')
+    app.text(regInputs[3].id, 'onChangeText', 'secret123')
+    await sleep(20)
+    await press('立即注册')
+    await waitFor(() => pageText().includes('邀请码无效或已被使用'), '无效邀请码应提示错误且保留表单')
+    app.text(regInputs[0].id, 'onChangeText', 'ONEUSEME1')
+    await sleep(20)
+    await press('立即注册')
+    await waitFor(
+      () => pageText().includes('profile_reg') && pageText().includes('邀请码直连注册') && pageText().includes('复制地址') && !pageText().includes('立即注册'),
+      '「我的」页使用一次性邀请码注册后应自动绑定并展示 Emby 地址复制按钮',
+    )
+    const clipBefore = copiedLinks.length
+    await press('复制地址')
+    await waitFor(() => copiedLinks.length > clipBefore, '点击复制地址应调用 wx.setClipboardData')
+    assert.strictEqual(copiedLinks[copiedLinks.length - 1], 'https://emby.example.com')
+    // Unbind back to allowlist so the existing Emby bind test below still runs end-to-end
+    await press('解除绑定')
+    await waitFor(() => pageText().includes('解除 Emby 绑定？') && pageText().includes('确认解除'), '解除直连注册绑定弹窗')
+    await press('确认解除')
+    await waitFor(() => pageText().includes('已授权用户') && pageText().includes('绑定 Emby 账号'), '解除后恢复白名单继续测试绑定表单')
+  }
 
   // Open Emby bind form, verify masked password input, wrong password error, then successful bind with avatar
   await press('绑定 Emby 账号')
@@ -1261,7 +1344,48 @@ async function scrollNearBottom(stage) {
   app.text(inputNode2.id, 'onChangeText', '123456')
   await press('仅用绑定码登录')
   await waitFor(() => pageText().includes('放送日历'), '仅用绑定码登录')
-  console.log('SUCCESS profile, logout, unlink & login failover')
+
+  // Login screen direct Emby registration with one-time invite code & auto WeChat link
+  await press('我的')
+  await press('退出登录')
+  await waitFor(() => pageText().includes('确认退出'), '退出确认弹窗')
+  await press('确认退出')
+  await waitFor(() => pageText().includes('邀请码注册 Emby'), '登录页应显示邀请码注册 Emby 入口')
+  loginFails = false
+  await press('邀请码注册 Emby')
+  await waitFor(() => pageText().includes('创建账号并登录'), '登录页展开邀请码注册表单')
+  {
+    const loginRegInputs = flatten(page.data.root).filter(n => n.k === 'input')
+    assert.strictEqual(loginRegInputs.length, 4, `登录页注册表单应有 4 个输入框，实际: ${loginRegInputs.length}`)
+    assert.strictEqual(loginRegInputs[2].in && loginRegInputs[2].in.pw, true, '登录页注册密码框应启用隐藏输入')
+    assert.strictEqual(loginRegInputs[3].in && loginRegInputs[3].in.pw, true, '登录页确认密码框应启用隐藏输入')
+    // Mismatched confirm password caught client-side
+    app.text(loginRegInputs[0].id, 'onChangeText', 'ONEUSELOG1')
+    app.text(loginRegInputs[1].id, 'onChangeText', 'fresh_emby')
+    app.text(loginRegInputs[2].id, 'onChangeText', 'pass1234')
+    app.text(loginRegInputs[3].id, 'onChangeText', 'pass9999')
+    await sleep(20)
+    await press('创建账号并登录')
+    await waitFor(() => pageText().includes('两次输入的密码不一致'), '两次密码不一致应本地拦截提示')
+    // Already-used invite code rejected by backend
+    app.text(loginRegInputs[0].id, 'onChangeText', 'ONEUSEME1')
+    app.text(loginRegInputs[3].id, 'onChangeText', 'pass1234')
+    await sleep(20)
+    await press('创建账号并登录')
+    await waitFor(() => pageText().includes('邀请码无效或已被使用'), '已核销的一次性邀请码不可再次使用')
+    // Valid unused one-time invite code succeeds & auto-logs into Home
+    app.text(loginRegInputs[0].id, 'onChangeText', 'ONEUSELOG1')
+    await sleep(20)
+    await press('创建账号并登录')
+    await waitFor(() => pageText().includes('放送日历'), '登录页凭有效一次性邀请码注册后应自动进入首页')
+    await press('我的')
+    await waitFor(
+      () => pageText().includes('fresh_emby') && pageText().includes('邀请码直连注册') && pageText().includes('https://emby.example.com'),
+      '直连注册进入「我的」页应展示新用户名、邀请码直连注册方式及 Emby 地址',
+    )
+    assertSaneFrames('profile-direct-registered')
+  }
+  console.log('SUCCESS profile, logout, unlink, direct Emby register & login failover')
 
   if (errors.length) throw new Error('宿主错误: ' + errors.join('; '))
   console.log('ALL FLOW OK requests=' + requests.length)

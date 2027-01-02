@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.15"
+    plugin_version = "1.0.16"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -75,6 +75,14 @@ class WechatSubscribe(_PluginBase):
     EMBY_AUTH_TTL = 600.0
     EMBY_AUTH_MAX_FAILURES = 5
     EMBY_AUTH_FAILURE_WINDOW = 600.0
+    INVITE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    INVITE_CODE_LENGTH = 10
+    INVITE_CODE_MAX_BATCH = 20
+    INVITE_CODE_MAX_STORED = 500
+    DIRECT_EMBY_USER_MIN_LEN = 2
+    DIRECT_EMBY_USER_MAX_LEN = 32
+    DIRECT_EMBY_PASS_MIN_LEN = 6
+    DIRECT_EMBY_PASS_MAX_LEN = 64
     REPLY_MAX_BYTES = REPLY_MAX_BYTES
     PORTAL_BIND_TTL = 300.0
     PORTAL_SESSION_TTL = 30 * 24 * 3600.0
@@ -115,6 +123,10 @@ class WechatSubscribe(_PluginBase):
     _wizarr_expires_days: int = 7
     _wizarr_duration: str = "unlimited"
     _emby_register_code: str = ""
+    _emby_register_invite_codes: Tuple[str, ...] = ()
+    _emby_register_server: str = ""
+    _emby_register_template_user: str = ""
+    _emby_public_url: str = ""
     _emby_notify: bool = True
     _emby_notify_openid: str = ""
     _emby_auto_authorize: bool = True
@@ -135,6 +147,7 @@ class WechatSubscribe(_PluginBase):
         self._emby_auth_failures: Dict[str, List[float]] = {}
         self._running_jobs: Dict[str, int] = {}
         self._emby_linked_openids: Optional[Set[str]] = None
+        self._invite_codes_in_flight: Set[str] = set()
         self._portal_bind_codes: Dict[str, Dict[str, Any]] = {}
         self._portal_login_failures: Dict[str, List[float]] = {}
         self._portal_secret_cache: Optional[str] = None
@@ -167,6 +180,7 @@ class WechatSubscribe(_PluginBase):
             or not hasattr(self, "_running_jobs")
             or not hasattr(self, "_portal_bind_codes")
             or not hasattr(self, "_portal_login_failures")
+            or not hasattr(self, "_invite_codes_in_flight")
         ):
             self._init_runtime_state()
 
@@ -201,6 +215,16 @@ class WechatSubscribe(_PluginBase):
         self._emby_register_code = str(
             config.get("emby_register_code") or ""
         ).strip()
+        self._emby_register_invite_codes = self._parse_invite_codes(
+            config.get("emby_register_invite_codes")
+        )
+        self._emby_register_server = str(
+            config.get("emby_register_server") or ""
+        ).strip()
+        self._emby_register_template_user = str(
+            config.get("emby_register_template_user") or ""
+        ).strip()
+        self._emby_public_url = self._strip_url(config.get("emby_public_url"))
         notify_value = config.get("emby_notify")
         self._emby_notify = bool(notify_value) if notify_value is not None else True
         self._emby_notify_openid = str(
@@ -220,6 +244,7 @@ class WechatSubscribe(_PluginBase):
             self._running_jobs.clear()
             self._portal_bind_codes.clear()
             self._portal_login_failures.clear()
+            self._invite_codes_in_flight.clear()
             self._emby_linked_openids = None
             if hasattr(self, "_portal_image_cache") and self._portal_image_cache:
                 self._portal_image_cache.clear()
@@ -227,6 +252,7 @@ class WechatSubscribe(_PluginBase):
             self._portal_emby_config_cache = None
             if hasattr(self, "_portal_emby_avatar_cache") and self._portal_emby_avatar_cache:
                 self._portal_emby_avatar_cache.clear()
+        self._sync_config_register_invites(self._emby_register_invite_codes)
         self._portal_secret_cache = None
         with self._token_lock:
             self._access_token = None
@@ -708,17 +734,88 @@ class WechatSubscribe(_PluginBase):
                                 "props": {"cols": 12},
                                 "content": [
                                     {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "emby_register_invite_codes",
+                                            "label": "小程序直连 Emby 一次性邀请码（可选）",
+                                            "rows": 3,
+                                            "placeholder": "每行一个邀请码（4-64 位字母/数字），也可在插件详情页一键生成",
+                                            "hint": "用于小程序登录页/「我的」页直连 Emby 注册，每个邀请码仅限使用 1 次，用过即失效；重新保存配置不会重置已使用的邀请码",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "emby_register_server",
+                                            "label": "直连注册目标 Emby 服务器（可选）",
+                                            "placeholder": "留空默认第一个已启用 Emby",
+                                            "hint": "填写 MoviePilot 媒体服务器中已配置的 Emby 名称",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "emby_register_template_user",
+                                            "label": "直连注册权限模板用户（可选）",
+                                            "placeholder": "留空使用安全默认权限",
+                                            "hint": "填写一个已有 Emby 用户名，新账号自动复制其媒体库与播放权限并强制关闭管理员及删库权限",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "emby_public_url",
+                                            "label": "Emby 客户端访问地址（可选）",
+                                            "placeholder": "https://emby.example.com",
+                                            "hint": "注册成功后在小程序展示并支持一键复制，方便用户登录 Emby 客户端",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
                                         "component": "VAlert",
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "配置 Wizarr 与 Emby 注册认证码后，任何关注者发送 /emby 并输入认证码"
-                                                "即可获得一条限 1 人使用的注册链接。开启「已注册 Emby 用户自动允许订阅」后，"
-                                                "通过公众号邀请链接完成的注册会把申请人的 OpenID 与 Emby 账号自动关联，"
-                                                "关联有效期间自动允许其搜索和添加订阅（无需再手动加白名单）；Emby 账号被删除后\n"
-                                                "自动收回。Wizarr 地址填 MoviePilot 可访问的容器/内网地址，对外注册地址填"
-                                                "粉丝可打开的域名；不填服务器 ID 时自动选择第一个已验证 Emby 服务器。"
+                                                "1）公众号 /emby 走 Wizarr 邀请链接：配置 Wizarr 与 Emby 注册认证码后，关注者发送 /emby 并输入认证码即可获取限 1 人使用的注册链接。\n"
+                                                "2）小程序直连 Emby 注册：在上方填写或在插件详情页一键生成一次性邀请码后，新用户可在小程序登录页凭邀请码直接创建 Emby 账号并自动绑定当前微信登录，已登录未绑定 Emby 的用户也可在「我的」页凭邀请码注册；每个邀请码仅限使用 1 次，Emby 账号被删除或禁用后自动收回权限。"
                                             ),
                                         },
                                     }
@@ -773,6 +870,10 @@ class WechatSubscribe(_PluginBase):
             "wizarr_expires_days": 7,
             "wizarr_duration": "unlimited",
             "emby_register_code": "",
+            "emby_register_invite_codes": "",
+            "emby_register_server": "",
+            "emby_register_template_user": "",
+            "emby_public_url": "",
             "emby_notify": True,
             "emby_notify_openid": "",
             "emby_auto_authorize": True,
@@ -780,8 +881,47 @@ class WechatSubscribe(_PluginBase):
         }
 
     def get_page(self) -> Optional[List[Dict[str, Any]]]:
-        """返回插件详情页中的公众号配置与使用说明。"""
-        return [
+        """返回插件详情页中的公众号配置说明与一次性邀请码管理。"""
+        self._ensure_state()
+        invites = self._load_register_invites()
+        unused_items = [
+            item
+            for item in invites.values()
+            if str(item.get("status") or "") == "unused"
+        ]
+        used_items = [
+            item
+            for item in invites.values()
+            if str(item.get("status") or "") != "unused"
+        ]
+        unused_items.sort(key=lambda item: int(item.get("created_at") or 0), reverse=True)
+        used_items.sort(key=lambda item: int(item.get("used_at") or 0), reverse=True)
+        ordered = (unused_items + used_items)[:30]
+        rows: List[Dict[str, Any]] = []
+        for item in ordered:
+            code = str(item.get("code") or "")
+            is_unused = str(item.get("status") or "") == "unused"
+            ts = int(item.get("created_at") or 0) if is_unused else int(item.get("used_at") or 0)
+            time_text = (
+                datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+                if ts > 0
+                else "-"
+            )
+            used_by = str(item.get("used_by") or "-") if not is_unused else "-"
+            server = str(item.get("server") or "-") if not is_unused else "-"
+            rows.append(
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": code},
+                        {"component": "td", "text": "未使用" if is_unused else "已使用"},
+                        {"component": "td", "text": used_by},
+                        {"component": "td", "text": server},
+                        {"component": "td", "text": time_text},
+                    ],
+                }
+            )
+        page: List[Dict[str, Any]] = [
             {
                 "component": "VAlert",
                 "props": {
@@ -790,9 +930,8 @@ class WechatSubscribe(_PluginBase):
                     "text": (
                         "公众号服务器地址填 https://你的MoviePilot地址/api/v1/plugin/"
                         "WechatSubscribe/callback，消息加解密方式选「明文模式」。"
-                        "向公众号发送「搜 片名」即可搜索并添加订阅；发送 /emby 并输入认证码获取 Emby 注册链接，"
-                        "注册成功后会自动关联 OpenID 并允许订阅；发送「绑定」获取 Emby 门户登录绑定码；"
-                        "发送 /id 查看 OpenID，发送「帮助」查看用法。"
+                        "向公众号发送「搜 片名」即可搜索并添加订阅；发送 /emby 并输入认证码获取 Wizarr 注册链接；"
+                        "小程序端可直接凭下方一次性邀请码直连 Emby 注册并自动登录（每个邀请码仅限使用 1 次）。"
                     ),
                 },
             },
@@ -801,12 +940,81 @@ class WechatSubscribe(_PluginBase):
                 "content": [
                     {
                         "component": "VCol",
-                        "props": {"cols": 12, "md": 4},
+                        "props": {"cols": 12, "md": 3},
                         "content": [
                             {
                                 "component": "VBtn",
                                 "props": {
                                     "color": "primary",
+                                    "variant": "tonal",
+                                    "block": True,
+                                    "prepend-icon": "mdi-ticket-confirmation-outline",
+                                },
+                                "text": "生成 1 个邀请码",
+                                "events": {
+                                    "click": {
+                                        "api": f"plugin/{self.__class__.__name__}/invite/create",
+                                        "method": "post",
+                                        "params": {"count": 1},
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 3},
+                        "content": [
+                            {
+                                "component": "VBtn",
+                                "props": {
+                                    "color": "primary",
+                                    "variant": "outlined",
+                                    "block": True,
+                                    "prepend-icon": "mdi-ticket-plus-outline",
+                                },
+                                "text": "生成 5 个邀请码",
+                                "events": {
+                                    "click": {
+                                        "api": f"plugin/{self.__class__.__name__}/invite/create",
+                                        "method": "post",
+                                        "params": {"count": 5},
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 3},
+                        "content": [
+                            {
+                                "component": "VBtn",
+                                "props": {
+                                    "color": "warning",
+                                    "variant": "tonal",
+                                    "block": True,
+                                    "prepend-icon": "mdi-broom",
+                                },
+                                "text": "清理已用邀请码",
+                                "events": {
+                                    "click": {
+                                        "api": f"plugin/{self.__class__.__name__}/invite/delete",
+                                        "method": "post",
+                                        "params": {"clear_used": True},
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 3},
+                        "content": [
+                            {
+                                "component": "VBtn",
+                                "props": {
+                                    "color": "secondary",
                                     "variant": "tonal",
                                     "block": True,
                                     "prepend-icon": "mdi-bell-ring-outline",
@@ -821,10 +1029,47 @@ class WechatSubscribe(_PluginBase):
                                 },
                             }
                         ],
-                    }
+                    },
                 ],
             },
+            {
+                "component": "VAlert",
+                "props": {
+                    "type": "success" if unused_items else "warning",
+                    "variant": "tonal",
+                    "text": (
+                        f"当前一次性邀请码：未使用 {len(unused_items)} 个，已使用 {len(used_items)} 个。"
+                        "点击上方「生成邀请码」后会返回新邀请码，刷新本页即可在下表查看最新列表。"
+                    ),
+                },
+            },
         ]
+        if rows:
+            page.append(
+                {
+                    "component": "VTable",
+                    "props": {"hover": True},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [
+                                        {"component": "th", "text": "邀请码"},
+                                        {"component": "th", "text": "状态"},
+                                        {"component": "th", "text": "注册用户"},
+                                        {"component": "th", "text": "服务器"},
+                                        {"component": "th", "text": "创建/使用时间"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": rows},
+                    ],
+                }
+            )
+        return page
 
     def get_api(self) -> List[Dict[str, Any]]:
         """注册公众号服务器回调接口，端点内自行校验公众号 Token 签名。"""
@@ -859,12 +1104,30 @@ class WechatSubscribe(_PluginBase):
                 "summary": "发送测试通知",
                 "description": "向管理员发送一条测试通知，检查公众号客服消息与 MoviePilot 插件通知渠道",
             },
+            {
+                "path": "/invite/create",
+                "endpoint": self.api_invite_create,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "生成一次性 Emby 注册邀请码",
+                "description": "生成 1 到 20 个限单次使用的小程序直连 Emby 注册邀请码",
+            },
+            {
+                "path": "/invite/delete",
+                "endpoint": self.api_invite_delete,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "删除或清理 Emby 注册邀请码",
+                "description": "按邀请码删除单个未使用邀请码，或清理所有已使用记录",
+            },
             self._portal_api("/portal/api/login", "POST", self.api_portal_login, "门户绑定码登录"),
             self._portal_api("/portal/api/wechat/login", "POST", self.api_portal_wechat_login, "小程序微信登录与首次关联"),
+            self._portal_api("/portal/api/emby/register", "POST", self.api_portal_emby_register, "小程序凭邀请码直连注册 Emby 并微信登录"),
             self._portal_api("/portal/api/wechat/unlink", "POST", self.api_portal_wechat_unlink, "解除小程序微信关联"),
             self._portal_api("/portal/api/logout", "POST", self.api_portal_logout, "门户退出登录"),
             self._portal_api("/portal/api/me", "GET", self.api_portal_me, "门户当前登录用户"),
             self._portal_api("/portal/api/me/emby/bind", "POST", self.api_portal_emby_bind, "门户验证并绑定 Emby 账号"),
+            self._portal_api("/portal/api/me/emby/register", "POST", self.api_portal_me_emby_register, "已登录用户凭邀请码直连注册 Emby"),
             self._portal_api("/portal/api/me/emby/unbind", "POST", self.api_portal_emby_unbind, "门户解除 Emby 账号绑定"),
             self._portal_api("/portal/api/subscriptions", "GET", self.api_portal_subscriptions, "门户订阅列表"),
             self._portal_api("/portal/api/subscriptions/history", "GET", self.api_portal_subscription_history, "门户已入库订阅历史"),
@@ -954,6 +1217,228 @@ class WechatSubscribe(_PluginBase):
         message = "；".join(parts)
         logger.info(f"测试通知结果：{message}")
         return {"success": bool(success), "message": message}
+
+    def api_invite_create(self, count: int = 1) -> Dict[str, Any]:
+        """生成一次性小程序直连 Emby 注册邀请码（1-20 个）。"""
+        self._ensure_state()
+        if not self._enabled:
+            return {"success": False, "message": "插件未启用，请先保存并启用插件"}
+        try:
+            parsed_count = int(count)
+        except (TypeError, ValueError):
+            parsed_count = 1
+        parsed_count = max(1, min(self.INVITE_CODE_MAX_BATCH, parsed_count))
+        codes = self._create_register_invites(parsed_count)
+        joined = "、".join(codes)
+        message = (
+            f"已生成 {len(codes)} 个一次性邀请码（每个限用 1 次）：{joined}"
+            if len(codes) > 1
+            else f"已生成一次性邀请码（限用 1 次）：{joined}"
+        )
+        logger.info(f"管理员生成了 {len(codes)} 个直连 Emby 一次性邀请码")
+        return {"success": True, "message": message, "data": {"codes": codes}}
+
+    def api_invite_delete(
+        self, code: str = "", clear_used: bool = False
+    ) -> Dict[str, Any]:
+        """删除单个未使用邀请码，或清理全部已使用邀请码记录。"""
+        self._ensure_state()
+        with self._lock:
+            invites = self._load_register_invites()
+            if clear_used:
+                before = len(invites)
+                remaining = {
+                    key: item
+                    for key, item in invites.items()
+                    if str(item.get("status") or "") == "unused"
+                }
+                removed = before - len(remaining)
+                if removed > 0:
+                    self._save_register_invites(remaining)
+                return {
+                    "success": True,
+                    "message": (
+                        f"已清理 {removed} 条已使用邀请码记录"
+                        if removed > 0
+                        else "当前没有可清理的已使用邀请码"
+                    ),
+                    "data": {"removed": removed},
+                }
+            normalized = self._normalize_invite_code(code)
+            if not normalized:
+                return {"success": False, "message": "请提供有效的邀请码"}
+            entry = invites.get(normalized)
+            if not isinstance(entry, dict):
+                return {"success": False, "message": f"未找到邀请码 {normalized}"}
+            if str(entry.get("status") or "") != "unused":
+                return {"success": False, "message": "已使用的邀请码请通过「清理已用邀请码」删除"}
+            invites.pop(normalized, None)
+            self._save_register_invites(invites)
+            return {"success": True, "message": f"已删除未使用邀请码 {normalized}"}
+
+    @staticmethod
+    def _normalize_invite_code(raw: Any) -> str:
+        """规范化一次性邀请码（去空白并转大写，限制 4-64 位字母数字横线下划线）。"""
+        text = str(raw or "").strip().upper()
+        if not text or not re.fullmatch(r"[A-Z0-9_-]{4,64}", text):
+            return ""
+        return text
+
+    @classmethod
+    def _parse_invite_codes(cls, raw: Any) -> Tuple[str, ...]:
+        """解析插件配置中填写的一次性邀请码列表。"""
+        if not raw:
+            return ()
+        parts = re.split(r"[\s,;，；]+", str(raw))
+        seen: Set[str] = set()
+        result: List[str] = []
+        for part in parts:
+            code = cls._normalize_invite_code(part)
+            if code and code not in seen:
+                seen.add(code)
+                result.append(code)
+        return tuple(result)
+
+    def _load_register_invites(self) -> Dict[str, Dict[str, Any]]:
+        """读取持久化的一次性邀请码记录。"""
+        try:
+            stored = self.get_data("emby_register_invites")
+        except Exception as err:
+            logger.warning(f"读取直连 Emby 邀请码失败：{err}")
+            return {}
+        if not isinstance(stored, dict):
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        for key, item in stored.items():
+            if not isinstance(item, dict):
+                continue
+            code = self._normalize_invite_code(item.get("code") or key)
+            if not code:
+                continue
+            entry = dict(item)
+            entry["code"] = code
+            entry["status"] = "unused" if str(entry.get("status") or "") == "unused" else "used"
+            result[code] = entry
+        return result
+
+    def _save_register_invites(self, invites: Dict[str, Dict[str, Any]]) -> None:
+        """持久化一次性邀请码，超出上限时优先裁剪最旧的已使用记录。"""
+        trimmed = dict(invites)
+        if len(trimmed) > self.INVITE_CODE_MAX_STORED:
+            used_keys = sorted(
+                (
+                    key
+                    for key, item in trimmed.items()
+                    if str(item.get("status") or "") != "unused"
+                ),
+                key=lambda key: int(trimmed[key].get("used_at") or trimmed[key].get("created_at") or 0),
+            )
+            for key in used_keys:
+                if len(trimmed) <= self.INVITE_CODE_MAX_STORED:
+                    break
+                trimmed.pop(key, None)
+        try:
+            self.save_data("emby_register_invites", trimmed)
+        except Exception as err:
+            logger.warning(f"保存直连 Emby 邀请码失败：{err}")
+
+    def _sync_config_register_invites(self, codes: Tuple[str, ...]) -> None:
+        """把配置里新填入的邀请码合并到持久化存储，绝不重置已使用的码。"""
+        if not codes:
+            return
+        with self._lock:
+            invites = self._load_register_invites()
+            now = int(time.time())
+            changed = False
+            for code in codes:
+                if code not in invites:
+                    invites[code] = {
+                        "code": code,
+                        "status": "unused",
+                        "source": "config",
+                        "created_at": now,
+                        "used_at": 0,
+                        "used_by": "",
+                        "server": "",
+                        "openid": "",
+                    }
+                    changed = True
+            if changed:
+                self._save_register_invites(invites)
+
+    def _create_register_invites(self, count: int = 1) -> List[str]:
+        """生成指定数量的高熵一次性邀请码并持久化。"""
+        with self._lock:
+            invites = self._load_register_invites()
+            now = int(time.time())
+            created: List[str] = []
+            for _ in range(count):
+                code = ""
+                for _attempt in range(32):
+                    candidate = "".join(
+                        secrets.choice(self.INVITE_CODE_ALPHABET)
+                        for _ in range(self.INVITE_CODE_LENGTH)
+                    )
+                    if candidate not in invites and candidate not in self._invite_codes_in_flight:
+                        code = candidate
+                        break
+                if not code:
+                    continue
+                invites[code] = {
+                    "code": code,
+                    "status": "unused",
+                    "source": "generated",
+                    "created_at": now,
+                    "used_at": 0,
+                    "used_by": "",
+                    "server": "",
+                    "openid": "",
+                }
+                created.append(code)
+            if created:
+                self._save_register_invites(invites)
+            return created
+
+    def _reserve_register_invite(self, raw_code: Any) -> Tuple[Optional[str], Optional[str]]:
+        """在锁内校验并临时占用一次性邀请码，防止并发请求重复核销。"""
+        normalized = self._normalize_invite_code(raw_code)
+        if not normalized:
+            return None, "请输入有效的邀请码"
+        with self._lock:
+            invites = self._load_register_invites()
+            entry = invites.get(normalized)
+            if not isinstance(entry, dict) or str(entry.get("status") or "") != "unused":
+                return None, "邀请码无效或已被使用"
+            if normalized in self._invite_codes_in_flight:
+                return None, "该邀请码正在使用中，请勿重复提交"
+            self._invite_codes_in_flight.add(normalized)
+            return normalized, None
+
+    def _release_register_invite(self, code: str) -> None:
+        """注册未成功时释放临时占用的邀请码，避免误作废。"""
+        if not code:
+            return
+        with self._lock:
+            self._invite_codes_in_flight.discard(code)
+
+    def _consume_register_invite(
+        self, code: str, *, username: str, server: str, openid: str
+    ) -> None:
+        """Emby 创建成功后永久核销该一次性邀请码。"""
+        if not code:
+            return
+        with self._lock:
+            self._invite_codes_in_flight.discard(code)
+            invites = self._load_register_invites()
+            entry = dict(invites.get(code) or {"code": code, "created_at": int(time.time())})
+            entry["code"] = code
+            entry["status"] = "used"
+            entry["used_at"] = int(time.time())
+            entry["used_by"] = username
+            entry["server"] = server
+            entry["openid"] = openid
+            invites[code] = entry
+            self._save_register_invites(invites)
 
     async def api_callback(self, request: Request) -> Response:
         """处理微信公众号服务器验证（GET）与用户消息（POST）。"""
@@ -2362,7 +2847,7 @@ class WechatSubscribe(_PluginBase):
                     if matched is None and candidates:
                         matched = candidates[0]
                 if isinstance(existing, dict):
-                    if str(existing.get("source") or "").strip() == "manual":
+                    if str(existing.get("source") or "").strip() in ("manual", "emby_register"):
                         if code and code in invite_codes:
                             invite_codes.pop(code, None)
                             codes_changed = True
@@ -2415,7 +2900,7 @@ class WechatSubscribe(_PluginBase):
                 identities.pop(openid, None)
                 changed = True
                 continue
-            if str(entry.get("source") or "").strip() == "manual":
+            if str(entry.get("source") or "").strip() in ("manual", "emby_register"):
                 continue
             user_id = str(entry.get("wizarr_user_id") or "").strip()
             username = str(entry.get("username") or "").strip()
@@ -3006,7 +3491,11 @@ class WechatSubscribe(_PluginBase):
     def _portal_identity(self, openid: str) -> Optional[Dict[str, Any]]:
         """读取门户可用身份：优先真实 Emby 关联，其次公众号白名单。"""
         identity = self._get_emby_identity(openid)
-        if identity is not None and (self._emby_auto_authorize or openid in self._openids):
+        if identity is not None and (
+            self._emby_auto_authorize
+            or openid in self._openids
+            or str(identity.get("source") or "").strip() == "emby_register"
+        ):
             return identity
         if openid and openid in self._openids:
             return {
@@ -3546,6 +4035,325 @@ class WechatSubscribe(_PluginBase):
             return None, "Emby 用户名或密码错误，请检查后重试", 422
         return None, last_error, 502
 
+    def _select_emby_register_target(self) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+        """选择用于直连注册的 Emby/Jellyfin 服务器（要求已配置管理员 API Key）。"""
+        targets = [t for t in self._portal_emby_auth_targets() if t.get("apikey")]
+        if not targets:
+            return None, "未在 MoviePilot 中配置带 API Key 的 Emby 服务器"
+        desired = str(getattr(self, "_emby_register_server", "") or "").strip()
+        if desired:
+            for item in targets:
+                if item["name"] == desired or item["name"].lower() == desired.lower():
+                    return item, None
+            return None, f"未找到配置的直连注册服务器：{desired}"
+        for item in targets:
+            if item["type"] == "emby":
+                return item, None
+        return targets[0], None
+
+    @classmethod
+    def _validate_direct_emby_credentials(
+        cls, raw_username: Any, raw_password: Any
+    ) -> Tuple[str, str, Optional[str]]:
+        """校验直连注册提交的 Emby 用户名与密码格式。"""
+        username = str(raw_username or "").strip()
+        password = "" if raw_password is None else str(raw_password)
+        if not (cls.DIRECT_EMBY_USER_MIN_LEN <= len(username) <= cls.DIRECT_EMBY_USER_MAX_LEN):
+            return (
+                "",
+                "",
+                f"用户名长度需为 {cls.DIRECT_EMBY_USER_MIN_LEN}-{cls.DIRECT_EMBY_USER_MAX_LEN} 位",
+            )
+        if any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in '/\\:?*"<>|'
+            for ch in username
+        ):
+            return "", "", "用户名不能包含空格或特殊符号"
+        if not (cls.DIRECT_EMBY_PASS_MIN_LEN <= len(password) <= cls.DIRECT_EMBY_PASS_MAX_LEN):
+            return (
+                "",
+                "",
+                f"密码长度需为 {cls.DIRECT_EMBY_PASS_MIN_LEN}-{cls.DIRECT_EMBY_PASS_MAX_LEN} 位",
+            )
+        if "\x00" in password:
+            return "", "", "密码包含无效字符"
+        return username, password, None
+
+    @staticmethod
+    def _safe_emby_register_policy(
+        base_policy: Optional[Dict[str, Any]], *, from_template: bool
+    ) -> Dict[str, Any]:
+        """构造新用户的最小安全 Emby Policy，强制关闭管理员与删除内容权限。"""
+        policy: Dict[str, Any] = dict(base_policy) if isinstance(base_policy, dict) else {}
+        policy["IsAdministrator"] = False
+        policy["IsHidden"] = False
+        policy["IsDisabled"] = False
+        policy["EnableContentDeletion"] = False
+        policy["EnableContentDeletionFromFolders"] = []
+        policy["EnableRemoteControlOfOtherUsers"] = False
+        policy["EnableSharedDeviceControl"] = False
+        policy["EnableLiveTvManagement"] = False
+        policy.setdefault("EnableRemoteAccess", True)
+        policy.setdefault("EnableMediaPlayback", True)
+        policy.setdefault("EnableAudioPlaybackTranscoding", True)
+        policy.setdefault("EnableVideoPlaybackTranscoding", True)
+        policy.setdefault("EnablePlaybackRemuxing", True)
+        if not from_template:
+            policy["EnableAllFolders"] = True
+        return policy
+
+    @staticmethod
+    def _delete_emby_user_best_effort(
+        base_url: str, user_id: str, headers: Dict[str, str]
+    ) -> None:
+        """创建失败时尝试回滚删除半成品 Emby 用户，避免残留无密码账号。"""
+        if not user_id:
+            return
+        url = f"{base_url}/Users/{quote(user_id, safe='')}"
+        try:
+            req = RequestUtils(headers=headers, timeout=10)
+            if hasattr(req, "delete_res"):
+                req.delete_res(url)
+            elif hasattr(req, "request"):
+                req.request("DELETE", url)
+        except Exception as err:
+            logger.warning(f"回滚删除 Emby 用户 {user_id} 失败：{err}")
+
+    def _create_emby_account(
+        self, username: str, password: str
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        """直连 Emby 官方 REST API 创建用户、设置密码并下发安全权限策略。"""
+        target, err = self._select_emby_register_target()
+        if target is None:
+            return None, err or "未配置可用的 Emby 服务器", 503
+
+        host = target["host"]
+        stype = target["type"]
+        prefixes = (
+            ["/emby", ""]
+            if stype == "emby" and not host.lower().endswith("/emby")
+            else [""]
+        )
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Emby-Token": target["apikey"],
+        }
+
+        base_url = ""
+        users_list: Optional[List[Dict[str, Any]]] = None
+        for idx, prefix in enumerate(prefixes):
+            candidate_base = f"{host}{prefix}"
+            try:
+                res = RequestUtils(headers=headers, timeout=10).get_res(f"{candidate_base}/Users")
+            except Exception as exc:
+                logger.warning(f"直连 Emby 查询用户列表失败（{target['name']}）：{exc}")
+                return None, f"无法连接到 Emby 服务器 {target['name']}，请稍后重试", 502
+            if res is None:
+                return None, f"无法连接到 Emby 服务器 {target['name']}，请稍后重试", 502
+            status = int(getattr(res, "status_code", 0) or 0)
+            if status == 404 and idx + 1 < len(prefixes):
+                continue
+            if status in (401, 403):
+                return None, "MoviePilot 中配置的 Emby API Key 无管理员权限，请联系管理员", 503
+            if status != 200:
+                return None, f"Emby 服务器返回异常（HTTP {status}）", 502
+            try:
+                parsed = res.json()
+            except Exception:
+                return None, "Emby 服务器返回格式异常", 502
+            if isinstance(parsed, list):
+                users_list = [u for u in parsed if isinstance(u, dict)]
+                base_url = candidate_base
+                break
+            return None, "Emby 用户列表格式异常", 502
+
+        if not base_url or users_list is None:
+            return None, "无法定位 Emby 用户接口地址", 502
+
+        template_name = str(getattr(self, "_emby_register_template_user", "") or "").strip()
+        template_policy: Optional[Dict[str, Any]] = None
+        for existing in users_list:
+            existing_name = str(existing.get("Name") or "").strip()
+            if existing_name.lower() == username.lower():
+                return None, "该用户名已被使用，请换一个用户名", 409
+            if template_name and existing_name.lower() == template_name.lower():
+                if isinstance(existing.get("Policy"), dict):
+                    template_policy = dict(existing["Policy"])
+
+        if template_name and template_policy is None:
+            return None, f"未找到配置的权限模板用户「{template_name}」，请联系管理员检查插件配置", 503
+
+        # 1) 创建用户
+        try:
+            create_res = RequestUtils(headers=headers, timeout=10).post_res(
+                f"{base_url}/Users/New",
+                json={"Name": username},
+                allow_redirects=False,
+            )
+        except Exception as exc:
+            logger.warning(f"直连 Emby 创建用户失败（{target['name']}）：{exc}")
+            return None, "创建 Emby 用户时连接失败，请稍后重试", 502
+        if create_res is None:
+            return None, "创建 Emby 用户时无响应，请稍后重试", 502
+        create_status = int(getattr(create_res, "status_code", 0) or 0)
+        if create_status == 400:
+            return None, "该用户名不可用或已存在，请更换用户名重试", 409
+        if create_status not in (200, 201):
+            return None, f"创建 Emby 用户失败（HTTP {create_status}）", 502
+        try:
+            created_obj = create_res.json()
+        except Exception:
+            return None, "Emby 创建用户响应格式异常", 502
+        if not isinstance(created_obj, dict) or not str(created_obj.get("Id") or "").strip():
+            return None, "Emby 创建用户响应缺少用户 ID", 502
+
+        user_id = str(created_obj.get("Id") or "").strip()
+        real_username = str(created_obj.get("Name") or username).strip()
+
+        # 2) 设置密码（失败立即回滚删除该用户）
+        try:
+            pw_res = RequestUtils(headers=headers, timeout=10).post_res(
+                f"{base_url}/Users/{quote(user_id, safe='')}/Password",
+                json={"Id": user_id, "NewPw": password, "ResetPassword": False},
+                allow_redirects=False,
+            )
+        except Exception as exc:
+            logger.warning(f"直连 Emby 设置密码失败（{real_username}）：{exc}")
+            self._delete_emby_user_best_effort(base_url, user_id, headers)
+            return None, "设置 Emby 密码失败，已回滚，请重试", 502
+        pw_status = int(getattr(pw_res, "status_code", 0) or 0) if pw_res is not None else 0
+        if pw_status not in (200, 204):
+            self._delete_emby_user_best_effort(base_url, user_id, headers)
+            return None, f"设置 Emby 密码失败（HTTP {pw_status or '无响应'}），已回滚", 502
+
+        # 3) 下发最小安全权限策略（失败同样回滚）
+        base_policy = template_policy if template_policy is not None else created_obj.get("Policy")
+        safe_policy = self._safe_emby_register_policy(
+            base_policy if isinstance(base_policy, dict) else None,
+            from_template=template_policy is not None,
+        )
+        try:
+            pol_res = RequestUtils(headers=headers, timeout=10).post_res(
+                f"{base_url}/Users/{quote(user_id, safe='')}/Policy",
+                json=safe_policy,
+                allow_redirects=False,
+            )
+        except Exception as exc:
+            logger.warning(f"直连 Emby 设置权限策略失败（{real_username}）：{exc}")
+            self._delete_emby_user_best_effort(base_url, user_id, headers)
+            return None, "配置 Emby 账号权限失败，已回滚，请重试", 502
+        pol_status = int(getattr(pol_res, "status_code", 0) or 0) if pol_res is not None else 0
+        if pol_status not in (200, 204):
+            self._delete_emby_user_best_effort(base_url, user_id, headers)
+            return None, f"配置 Emby 账号权限失败（HTTP {pol_status or '无响应'}），已回滚", 502
+
+        return {
+            "username": real_username,
+            "server": target["name"],
+            "emby_user_id": user_id,
+            "avatar_tag": "",
+            "avatar_url": "",
+        }, None, 200
+
+    def _verify_emby_user_active(self, identity: Dict[str, Any]) -> Optional[bool]:
+        """校验直连注册的 Emby 用户是否仍然存在且未被禁用；网络异常返回 None 避免误踢。"""
+        if str(identity.get("source") or "").strip() != "emby_register":
+            return True
+        emby_user_id = str(identity.get("emby_user_id") or "").strip()
+        if not emby_user_id:
+            return None
+        targets = [t for t in self._portal_emby_auth_targets() if t.get("apikey")]
+        if not targets:
+            return None
+        server_name = str(identity.get("server") or "").strip()
+        matched = next(
+            (t for t in targets if server_name and t["name"].lower() == server_name.lower()),
+            targets[0],
+        )
+        host = matched["host"]
+        prefixes = (
+            ["/emby", ""]
+            if matched["type"] == "emby" and not host.lower().endswith("/emby")
+            else [""]
+        )
+        headers = {"Accept": "application/json", "X-Emby-Token": matched["apikey"]}
+        for idx, prefix in enumerate(prefixes):
+            url = f"{host}{prefix}/Users/{quote(emby_user_id, safe='')}"
+            try:
+                res = RequestUtils(headers=headers, timeout=6).get_res(url)
+            except Exception:
+                return None
+            if res is None:
+                return None
+            status = int(getattr(res, "status_code", 0) or 0)
+            if status == 404:
+                if idx + 1 < len(prefixes):
+                    continue
+                return False
+            if status == 200:
+                try:
+                    data = res.json()
+                except Exception:
+                    return None
+                policy = data.get("Policy") if isinstance(data, dict) else None
+                if isinstance(policy, dict) and bool(policy.get("IsDisabled")):
+                    return False
+                return True
+            return None
+        return None
+
+    def _revoke_emby_identity(self, openid: str, reason: str) -> None:
+        """Emby 账号被删除或禁用时，收回对应门户授权与活动会话。"""
+        with self._lock:
+            stored = self.get_data("emby_identities")
+            identities: Dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+            if identities.pop(openid, None) is not None:
+                self.save_data("emby_identities", identities)
+                self._emby_linked_openids = {
+                    str(key)
+                    for key, item in identities.items()
+                    if key and isinstance(item, dict) and item.get("username")
+                }
+            if self._portal_identity(openid) is None:
+                sessions = self._portal_load_sessions()
+                kept = {
+                    k: v
+                    for k, v in sessions.items()
+                    if not (isinstance(v, dict) and str(v.get("openid") or "").strip() == openid)
+                }
+                if len(kept) != len(sessions):
+                    self._portal_save_sessions(kept)
+            logger.info(f"门户账号 {openid} 已收回 Emby 权限：{reason}")
+
+    def _notify_direct_emby_register(
+        self, created: Dict[str, Any], invite_code: str, *, channel: str = "微信小程序"
+    ) -> None:
+        """直连 Emby 注册成功后通知管理员。"""
+        if not self._emby_notify:
+            return
+        title = "Emby 新用户注册通知"
+        username = str(created.get("username") or "未知用户").strip()
+        server = str(created.get("server") or "").strip()
+        lines = [
+            f"有新用户通过{channel}完成 Emby 直连注册：",
+            f"用户名：{username}",
+        ]
+        if server:
+            lines.append(f"服务器：{server}")
+        if invite_code:
+            lines.append(f"使用邀请码：{invite_code}")
+        text = "\n".join(lines)
+        target = self._emby_notify_openid
+        if target:
+            self._remember_result(target, f"{title}\n{text}")
+        try:
+            self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+        except Exception as err:
+            logger.error(f"发送直连 Emby 注册通知到 MoviePilot 失败：{err}")
+        if target and self._can_push():
+            self._send_custom_message(target, f"{title}\n{text}")
+
     def _portal_user_payload(self, identity: Dict[str, Any]) -> Dict[str, Any]:
         """构造返回给门户前端的用户信息。"""
         username = str(identity.get("username") or "").strip()
@@ -3572,6 +4380,9 @@ class WechatSubscribe(_PluginBase):
             payload["emby_servers"] = emby_servers
         if identity.get("mini_link_id"):
             payload["wechat_linked"] = True
+        public_url = str(getattr(self, "_emby_public_url", "") or "").strip()
+        if public_url:
+            payload["emby_url"] = public_url
         return payload
 
     def _portal_client_key(self, request: Request) -> str:
@@ -3805,12 +4616,146 @@ class WechatSubscribe(_PluginBase):
             self._portal_clear_login_failures(client)
             link_id = links[openid]["id"]
             login_identity = {**identity, "openid": openid}
+        if str(login_identity.get("source") or "").strip() == "emby_register":
+            active = await asyncio.to_thread(self._verify_emby_user_active, login_identity)
+            if active is False:
+                self._revoke_emby_identity(openid, "Emby 账号已被删除或禁用")
+                return self._portal_error("你的 Emby 账号已被删除或禁用，门户权限已收回", 403)
         if not login_identity.get("avatar_tag") and not login_identity.get("avatar_url"):
             login_identity = await asyncio.to_thread(
                 self._portal_sync_emby_avatar, login_identity, False
             )
         with self._lock:
             return self._portal_login_response(openid, login_identity, link_id)
+
+    async def api_portal_emby_register(self, request: Request) -> Response:
+        """小程序登录页凭一次性邀请码直连 Emby 注册账号并自动微信登录。"""
+        self._ensure_state()
+        appid, secret = self._mini_appid, self._mini_appsecret
+        if not self._enabled:
+            return self._portal_error("插件未启用", 503)
+        if not appid or not secret:
+            return self._portal_error("未配置小程序 AppID/AppSecret，无法使用小程序直连注册", 503)
+        client = self._portal_client_key(request)
+        if self._portal_login_blocked(client):
+            return self._portal_error("注册尝试过于频繁，请稍后再试", 429)
+
+        body = await self._portal_read_json(request)
+        js_code = body.get("js_code")
+        if not isinstance(js_code, str) or not 1 <= len(js_code.strip()) <= 256:
+            return self._portal_error("请在微信小程序内重新提交注册", 400)
+        username, password, cred_err = self._validate_direct_emby_credentials(
+            body.get("username"), body.get("password")
+        )
+        if cred_err:
+            return self._portal_error(cred_err, 400)
+        raw_invite = body.get("invite_code")
+        if not self._normalize_invite_code(raw_invite):
+            return self._portal_error("请输入有效的一次性邀请码", 400)
+
+        subject = await asyncio.to_thread(self._exchange_mini_code, appid, secret, js_code)
+        if not subject:
+            self._portal_record_login_failure(client)
+            return self._portal_error("微信身份验证失败，请重试", 502)
+
+        with self._lock:
+            if not self._enabled or (appid, secret) != (self._mini_appid, self._mini_appsecret):
+                return self._portal_error("登录配置已变更，请重试", 503)
+            if self._portal_login_blocked(subject):
+                return self._portal_error("注册尝试过于频繁，请稍后再试", 429)
+            links = self._mini_links()
+            owner = next((key for key, link in links.items() if link.get("subject") == subject), None)
+            if owner:
+                existing = self._get_emby_identity(owner)
+                if existing is not None:
+                    return self._portal_error(
+                        "当前微信已绑定 Emby 账号，请直接点击「微信一键登录」", 409
+                    )
+                target_openid = owner
+            else:
+                target_openid = f"mini:{subject[:32]}"
+                existing = self._get_emby_identity(target_openid)
+                if existing is not None:
+                    return self._portal_error(
+                        "当前微信已注册过 Emby 账号，请直接点击「微信一键登录」", 409
+                    )
+
+            invite_code, inv_err = self._reserve_register_invite(raw_invite)
+            if not invite_code:
+                self._portal_record_login_failure(client)
+                self._portal_record_login_failure(subject)
+                return self._portal_error(inv_err or "邀请码无效或已被使用", 403)
+
+        try:
+            created, err_msg, err_status = await asyncio.to_thread(
+                self._create_emby_account, username, password
+            )
+        except Exception as exc:
+            self._release_register_invite(invite_code)
+            logger.warning(f"直连 Emby 注册异常：{exc}")
+            return self._portal_error("注册 Emby 账号时发生异常，请稍后重试", 502)
+
+        if created is None:
+            self._release_register_invite(invite_code)
+            return self._portal_error(err_msg or "注册 Emby 账号失败", err_status)
+
+        with self._lock:
+            self._consume_register_invite(
+                invite_code,
+                username=created["username"],
+                server=created["server"],
+                openid=target_openid,
+            )
+            stored = self.get_data("emby_identities")
+            identities: Dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+            entry: Dict[str, Any] = {
+                "openid": target_openid,
+                "username": created["username"],
+                "server": created["server"],
+                "emby_user_id": created["emby_user_id"],
+                "avatar_tag": "",
+                "avatar_url": "",
+                "source": "emby_register",
+                "invite_code": invite_code,
+                "linked_at": int(time.time()),
+            }
+            identities[target_openid] = entry
+            self.save_data("emby_identities", identities)
+            self._emby_linked_openids = {
+                str(key)
+                for key, item in identities.items()
+                if key and isinstance(item, dict) and item.get("username")
+            }
+            links = self._mini_links()
+            link_entry = links.get(target_openid)
+            if not isinstance(link_entry, dict) or link_entry.get("subject") != subject:
+                link_entry = {
+                    "appid": appid,
+                    "subject": subject,
+                    "id": secrets.token_hex(16),
+                }
+                links[target_openid] = link_entry
+                self.save_data("portal_mini_links", links)
+            link_id = str(link_entry.get("id") or "")
+            self._portal_clear_login_failures(client)
+            self._portal_clear_login_failures(subject)
+            token = self._create_portal_session(target_openid, entry, link_id)
+            user_payload = self._portal_user_payload({**entry, "mini_link_id": link_id})
+            logger.info(
+                f"小程序用户 {target_openid} 已凭邀请码 {invite_code} 直连注册 Emby 账号 {entry['username']}（{entry['server']}）"
+            )
+
+        await asyncio.to_thread(
+            self._notify_direct_emby_register, created, invite_code, channel="微信小程序登录页"
+        )
+        return self._portal_ok(
+            {
+                "token": token,
+                "user": user_payload,
+                "emby_url": str(getattr(self, "_emby_public_url", "") or "").strip(),
+            },
+            f"Emby 账号 {created['username']} 注册成功",
+        )
 
     async def api_portal_wechat_unlink(self, request: Request) -> Response:
         """仅允许本次微信登录的用户解除自己的关联。"""
@@ -3876,7 +4821,7 @@ class WechatSubscribe(_PluginBase):
         return self._portal_ok({"logged_out": True})
 
     async def api_portal_me(self, request: Request) -> Response:
-        """返回当前门户登录用户（自动补全/刷新 Emby 头像）。"""
+        """返回当前门户登录用户（自动补全/刷新 Emby 头像，并在刷新时核验直连账号状态）。"""
         self._ensure_state()
         session, error = self._portal_authenticate(request)
         if error is not None:
@@ -3885,10 +4830,127 @@ class WechatSubscribe(_PluginBase):
         force_refresh = str(
             request.query_params.get("refresh") or ""
         ).strip().lower() in {"1", "true", "yes"}
+        if force_refresh and str(session.get("source") or "").strip() == "emby_register":
+            active = await asyncio.to_thread(self._verify_emby_user_active, session)
+            if active is False:
+                self._revoke_emby_identity(
+                    str(session.get("openid") or "").strip(),
+                    "Emby 账号已被删除或禁用",
+                )
+                return self._portal_error("你的 Emby 账号已被删除或禁用，门户权限已收回", 401)
         session = await asyncio.to_thread(
             self._portal_sync_emby_avatar, session, force_refresh
         )
         return self._portal_ok(self._portal_user_payload(session))
+
+    async def api_portal_me_emby_register(self, request: Request) -> Response:
+        """已登录但未绑定 Emby 的用户在「我的」页凭一次性邀请码直连注册 Emby。"""
+        self._ensure_state()
+        if not self._enabled:
+            return self._portal_error("插件未启用", 503)
+        session, error = self._portal_authenticate(request)
+        if error is not None:
+            return error
+        assert session is not None
+        openid = str(session.get("openid") or "").strip()
+        rate_key = f"emby_register:{openid}"
+        if self._portal_login_blocked(rate_key):
+            return self._portal_error("注册尝试过于频繁，请稍后再试", 429)
+
+        body = await self._portal_read_json(request)
+        username, password, cred_err = self._validate_direct_emby_credentials(
+            body.get("username"), body.get("password")
+        )
+        if cred_err:
+            return self._portal_error(cred_err, 400)
+        raw_invite = body.get("invite_code")
+        if not self._normalize_invite_code(raw_invite):
+            return self._portal_error("请输入有效的一次性邀请码", 400)
+
+        with self._lock:
+            existing = self._get_emby_identity(openid)
+            if existing is not None:
+                return self._portal_error("当前账号已绑定 Emby，如需更换请使用绑定功能", 409)
+            invite_code, inv_err = self._reserve_register_invite(raw_invite)
+            if not invite_code:
+                self._portal_record_login_failure(rate_key)
+                return self._portal_error(inv_err or "邀请码无效或已被使用", 403)
+
+        try:
+            created, err_msg, err_status = await asyncio.to_thread(
+                self._create_emby_account, username, password
+            )
+        except Exception as exc:
+            self._release_register_invite(invite_code)
+            logger.warning(f"已登录用户直连 Emby 注册异常：{exc}")
+            return self._portal_error("注册 Emby 账号时发生异常，请稍后重试", 502)
+
+        if created is None:
+            self._release_register_invite(invite_code)
+            return self._portal_error(err_msg or "注册 Emby 账号失败", err_status)
+
+        self._portal_clear_login_failures(rate_key)
+        with self._lock:
+            fresh_session, fresh_error = self._portal_check_session(request)
+            if fresh_error is not None or fresh_session is None:
+                self._consume_register_invite(
+                    invite_code,
+                    username=created["username"],
+                    server=created["server"],
+                    openid=openid,
+                )
+                return fresh_error or self._portal_error("登录已失效，请重新登录", 401)
+            self._consume_register_invite(
+                invite_code,
+                username=created["username"],
+                server=created["server"],
+                openid=openid,
+            )
+            stored = self.get_data("emby_identities")
+            identities: Dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+            entry: Dict[str, Any] = {
+                "openid": openid,
+                "username": created["username"],
+                "server": created["server"],
+                "emby_user_id": created["emby_user_id"],
+                "avatar_tag": "",
+                "avatar_url": "",
+                "source": "emby_register",
+                "invite_code": invite_code,
+                "linked_at": int(time.time()),
+            }
+            identities[openid] = entry
+            self.save_data("emby_identities", identities)
+            self._emby_linked_openids = {
+                str(key)
+                for key, item in identities.items()
+                if key and isinstance(item, dict) and item.get("username")
+            }
+            sessions = self._portal_load_sessions()
+            token_hash = str(fresh_session.get("token_hash") or "")
+            if token_hash and isinstance(sessions.get(token_hash), dict):
+                updated_sess = dict(sessions[token_hash])
+                updated_sess["username"] = entry["username"]
+                updated_sess["server"] = entry["server"]
+                sessions[token_hash] = updated_sess
+                self._portal_save_sessions(sessions)
+            user_payload = self._portal_user_payload(
+                {**entry, "mini_link_id": fresh_session.get("mini_link_id")}
+            )
+            logger.info(
+                f"已登录门户用户 {openid} 已凭邀请码 {invite_code} 直连注册 Emby 账号 {entry['username']}（{entry['server']}）"
+            )
+
+        await asyncio.to_thread(
+            self._notify_direct_emby_register, created, invite_code, channel="微信小程序「我的」页"
+        )
+        return self._portal_ok(
+            {
+                "user": user_payload,
+                "emby_url": str(getattr(self, "_emby_public_url", "") or "").strip(),
+            },
+            f"Emby 账号 {created['username']} 注册成功",
+        )
 
     async def api_portal_emby_bind(self, request: Request) -> Response:
         """在门户「我的」页通过 Emby 账号密码实时核验并绑定当前用户。"""

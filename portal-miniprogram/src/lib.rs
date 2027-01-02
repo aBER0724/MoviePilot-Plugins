@@ -66,6 +66,11 @@ struct State {
     booting: Signal<bool>,
     login_code: Signal<String>,
     show_bind_code: Signal<bool>,
+    show_register: Signal<bool>,
+    reg_invite_code: Signal<String>,
+    reg_username: Signal<String>,
+    reg_password: Signal<String>,
+    reg_password_confirm: Signal<String>,
     login_busy: Signal<bool>,
     login_error: Signal<String>,
     logout_busy: Signal<bool>,
@@ -200,6 +205,11 @@ impl State {
             booting: signal(true),
             login_code: signal(String::new()),
             show_bind_code: signal(false),
+            show_register: signal(false),
+            reg_invite_code: signal(String::new()),
+            reg_username: signal(String::new()),
+            reg_password: signal(String::new()),
+            reg_password_confirm: signal(String::new()),
             login_busy: signal(false),
             login_error: signal(String::new()),
             logout_busy: signal(false),
@@ -449,13 +459,122 @@ fn do_login(s: State, mode: LoginMode) {
                 s.tab.set(Tab::Home);
                 s.login_code.set(String::new());
                 s.show_bind_code.set(false);
-                s.user.set(Some(data.user));
+                s.show_register.set(false);
+                s.reg_invite_code.set(String::new());
+                s.reg_username.set(String::new());
+                s.reg_password.set(String::new());
+                s.reg_password_confirm.set(String::new());
+                let mut user = data.user;
+                if user.emby_url.trim().is_empty() && !data.emby_url.trim().is_empty() {
+                    user.emby_url = data.emby_url;
+                }
+                s.user.set(Some(user));
             }
             Ok(_) => s.login_error.set("未收到登录凭证，请重试".into()),
             Err(err) => {
                 if is_wechat {
+                    s.show_register.set(false);
                     s.show_bind_code.set(true);
                 }
+                s.login_error.set(err.message);
+            }
+        }
+    });
+}
+
+fn validate_emby_register_form(
+    l: Locale,
+    invite_code: &str,
+    username: &str,
+    password: &str,
+    confirm: &str,
+) -> Result<(String, String), String> {
+    let invite = invite_code.trim().to_ascii_uppercase();
+    if invite.len() < 4 || invite.len() > 64 {
+        return Err(
+            tr(l, "请输入 4-64 位一次性邀请码", "Please enter a valid invite code").to_owned(),
+        );
+    }
+    let user = username.trim();
+    let user_chars = user.chars().count();
+    if !(2..=32).contains(&user_chars) {
+        return Err(
+            tr(l, "用户名长度需为 2-32 位", "Username must be 2–32 characters").to_owned(),
+        );
+    }
+    if user.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|')
+    }) {
+        return Err(
+            tr(l, "用户名不能包含空格或特殊符号", "Username cannot contain spaces or special symbols")
+                .to_owned(),
+        );
+    }
+    let pass_chars = password.chars().count();
+    if !(6..=64).contains(&pass_chars) {
+        return Err(
+            tr(l, "密码长度需为 6-64 位", "Password must be 6–64 characters").to_owned(),
+        );
+    }
+    if password != confirm {
+        return Err(
+            tr(l, "两次输入的密码不一致", "Passwords do not match").to_owned(),
+        );
+    }
+    Ok((invite, user.to_owned()))
+}
+
+fn do_register_emby_login(s: State) {
+    if s.login_busy.get() {
+        return;
+    }
+    let l = loc(s);
+    let invite_raw = s.reg_invite_code.get();
+    let user_raw = s.reg_username.get();
+    let password = s.reg_password.get();
+    let confirm = s.reg_password_confirm.get();
+    let (invite, username) = match validate_emby_register_form(
+        l, &invite_raw, &user_raw, &password, &confirm,
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            s.login_error.set(msg);
+            return;
+        }
+    };
+    s.login_busy.set(true);
+    s.login_error.set(String::new());
+    spawn_app(async move {
+        let result = api::register_emby_login(&invite, &username, &password).await;
+        s.login_busy.set(false);
+        match result {
+            Ok(data) if !data.token.is_empty() => {
+                let _ = Storage::set_item(TOKEN_KEY, data.token.clone());
+                let mut user = data.user;
+                if user.emby_url.trim().is_empty() && !data.emby_url.trim().is_empty() {
+                    user.emby_url = data.emby_url;
+                }
+                let display_name = user.username.clone();
+                s.token.set(data.token);
+                s.tab.set(Tab::Home);
+                s.login_code.set(String::new());
+                s.show_bind_code.set(false);
+                s.show_register.set(false);
+                s.reg_invite_code.set(String::new());
+                s.reg_username.set(String::new());
+                s.reg_password.set(String::new());
+                s.reg_password_confirm.set(String::new());
+                s.user.set(Some(user));
+                let msg = match l {
+                    Locale::Zh => format!("Emby 账号 {display_name} 注册成功，已自动登录"),
+                    Locale::En => format!("Emby account {display_name} created & signed in"),
+                };
+                show_toast(s, ToastTone::Success, msg);
+            }
+            Ok(_) => s.login_error.set("未收到登录凭证，请重试".into()),
+            Err(err) => {
                 s.login_error.set(err.message);
             }
         }
@@ -564,6 +683,11 @@ fn clear_session(s: State) {
     s.user.set(None);
     s.login_code.set(String::new());
     s.show_bind_code.set(false);
+    s.show_register.set(false);
+    s.reg_invite_code.set(String::new());
+    s.reg_username.set(String::new());
+    s.reg_password.set(String::new());
+    s.reg_password_confirm.set(String::new());
     s.login_error.set(String::new());
     s.login_busy.set(false);
     s.logout_busy.set(false);
@@ -3472,19 +3596,49 @@ fn login_screen(s: State) -> impl IntoElement {
                         },
                     ))
                     .child(when(move || s.login_busy.get(), move || {
-                        text(tr(l, "正在验证身份…", "Verifying account…"))
-                            .text_size(px(TEXT_SM))
-                            .text_center()
-                            .text_color(rgb(p.text_muted))
+                        text(move || {
+                            if s.show_register.get() {
+                                tr(l, "正在创建 Emby 账号…", "Creating Emby account…")
+                            } else {
+                                tr(l, "正在验证身份…", "Verifying account…")
+                            }
+                        })
+                        .text_size(px(TEXT_SM))
+                        .text_center()
+                        .text_color(rgb(p.text_muted))
                     }))
                     .child(when(
-                        move || !s.show_bind_code.get(),
+                        move || !s.show_bind_code.get() && !s.show_register.get(),
                         move || {
-                            view().items_center().pt(px(SP_1)).child(text_link(
-                                s,
-                                tr(l, "使用绑定码登录", "Sign in with Bind Code"),
-                                move || s.show_bind_code.set(true),
-                            ))
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(SP_3))
+                                .pt(px(SP_1))
+                                .child(text_link(
+                                    s,
+                                    tr(l, "使用绑定码登录", "Bind Code Sign-in"),
+                                    move || {
+                                        s.login_error.set(String::new());
+                                        s.show_register.set(false);
+                                        s.show_bind_code.set(true);
+                                    },
+                                ))
+                                .child(
+                                    text("·")
+                                        .text_size(px(TEXT_SM))
+                                        .text_color(rgb(p.text_muted)),
+                                )
+                                .child(text_link(
+                                    s,
+                                    tr(l, "邀请码注册 Emby", "Register Emby"),
+                                    move || {
+                                        s.login_error.set(String::new());
+                                        s.show_bind_code.set(false);
+                                        s.show_register.set(true);
+                                    },
+                                ))
                         },
                     ))
                     .child(when(
@@ -3558,10 +3712,168 @@ fn login_screen(s: State) -> impl IntoElement {
                                     move || do_login(s, LoginMode::Link),
                                 ))
                                 .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(SP_3))
+                                        .child(text_link(
+                                            s,
+                                            tr(l, "仅用绑定码登录", "Code-only Sign in"),
+                                            move || do_login(s, LoginMode::CodeOnly),
+                                        ))
+                                        .child(
+                                            text("·")
+                                                .text_size(px(TEXT_SM))
+                                                .text_color(rgb(p.text_muted)),
+                                        )
+                                        .child(text_link(
+                                            s,
+                                            tr(l, "邀请码注册 Emby", "Register Emby"),
+                                            move || {
+                                                s.login_error.set(String::new());
+                                                s.show_bind_code.set(false);
+                                                s.show_register.set(true);
+                                            },
+                                        )),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || s.show_register.get(),
+                        move || {
+                            enter_rise(
+                                view()
+                                    .gap(px(SP_3))
+                                    .pt(px(SP_2)),
+                                DUR_MD,
+                            )
+                            .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            text(tr(l, "邀请码注册 Emby", "Register Emby Account"))
+                                                .text_size(px(TEXT_LG))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.text_primary)),
+                                        )
+                                        .child(text_link(
+                                            s,
+                                            tr(l, "收起", "Hide"),
+                                            move || {
+                                                s.reg_password.set(String::new());
+                                                s.reg_password_confirm.set(String::new());
+                                                s.show_register.set(false);
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    text(tr(
+                                        l,
+                                        "输入管理员提供的一次性邀请码，直接创建 Emby 账号并自动绑定当前微信登录（每个邀请码仅限使用 1 次）。",
+                                        "Enter a one-time invite code to create an Emby account and link your WeChat automatically.",
+                                    ))
+                                    .text_size(px(TEXT_SM))
+                                    .line_height(px(18.0))
+                                    .text_color(rgb(p.text_muted)),
+                                )
+                                .child(
+                                    glass_input_surface(
+                                        dk,
+                                        input()
+                                            .value(s.reg_invite_code)
+                                            .on_change(move |val: &str| {
+                                                s.reg_invite_code.set(val.trim().to_ascii_uppercase());
+                                            })
+                                            .placeholder(tr(l, "输入一次性邀请码", "One-time invite code"))
+                                            .max_length(64u32)
+                                            .placeholder_color(rgb(p.text_muted))
+                                            .caret_color(rgb(p.accent))
+                                            .text_color(rgb(p.text_primary))
+                                            .text_size(px(TEXT_BASE))
+                                            .w_full()
+                                            .h(px(SP_11))
+                                            .px(px(SP_4)),
+                                    ),
+                                )
+                                .child(
+                                    glass_input_surface(
+                                        dk,
+                                        input()
+                                            .value(s.reg_username)
+                                            .on_change(move |val: &str| {
+                                                s.reg_username.set(val.to_owned());
+                                            })
+                                            .placeholder(tr(l, "Emby 用户名（2-32 位）", "Emby username (2–32 chars)"))
+                                            .max_length(32u32)
+                                            .placeholder_color(rgb(p.text_muted))
+                                            .caret_color(rgb(p.accent))
+                                            .text_color(rgb(p.text_primary))
+                                            .text_size(px(TEXT_BASE))
+                                            .w_full()
+                                            .h(px(SP_11))
+                                            .px(px(SP_4)),
+                                    ),
+                                )
+                                .child(
+                                    glass_input_surface(
+                                        dk,
+                                        input()
+                                            .value(s.reg_password)
+                                            .on_change(move |val: &str| {
+                                                s.reg_password.set(val.to_owned());
+                                            })
+                                            .masked(true)
+                                            .placeholder(tr(l, "设置密码（至少 6 位）", "Password (min 6 chars)"))
+                                            .max_length(64u32)
+                                            .placeholder_color(rgb(p.text_muted))
+                                            .caret_color(rgb(p.accent))
+                                            .text_color(rgb(p.text_primary))
+                                            .text_size(px(TEXT_BASE))
+                                            .w_full()
+                                            .h(px(SP_11))
+                                            .px(px(SP_4)),
+                                    ),
+                                )
+                                .child(
+                                    glass_input_surface(
+                                        dk,
+                                        input()
+                                            .value(s.reg_password_confirm)
+                                            .on_change(move |val: &str| {
+                                                s.reg_password_confirm.set(val.to_owned());
+                                            })
+                                            .masked(true)
+                                            .placeholder(tr(l, "再次输入密码确认", "Confirm password"))
+                                            .max_length(64u32)
+                                            .placeholder_color(rgb(p.text_muted))
+                                            .caret_color(rgb(p.accent))
+                                            .text_color(rgb(p.text_primary))
+                                            .text_size(px(TEXT_BASE))
+                                            .w_full()
+                                            .h(px(SP_11))
+                                            .px(px(SP_4)),
+                                    ),
+                                )
+                                .child(login_button(
+                                    s,
+                                    tr(l, "创建账号并登录", "Create Account & Sign in"),
+                                    false,
+                                    s.login_busy,
+                                    move || do_register_emby_login(s),
+                                ))
+                                .child(
                                     view().items_center().child(text_link(
                                         s,
-                                        tr(l, "仅用绑定码登录", "Code-only Sign in"),
-                                        move || do_login(s, LoginMode::CodeOnly),
+                                        tr(l, "已有账号？使用绑定码登录", "Have an account? Use Bind Code"),
+                                        move || {
+                                            s.login_error.set(String::new());
+                                            s.show_register.set(false);
+                                            s.show_bind_code.set(true);
+                                        },
                                     )),
                                 )
                         },
@@ -3571,8 +3883,8 @@ fn login_screen(s: State) -> impl IntoElement {
                 view().items_center().child(
                     text(tr(
                         l,
-                        "支持公众号白名单，或在公众号发送「/emby」注册后登录",
-                        "Supports whitelist or register via \"/emby\" in the official account",
+                        "支持公众号白名单/绑定码登录，或凭一次性邀请码直连注册 Emby",
+                        "Sign in via official account or register directly with a one-time Emby invite code",
                     ))
                     .text_size(px(TEXT_XS))
                     .line_height(px(16.0))
@@ -12108,13 +12420,17 @@ fn emby_account_card(s: State) -> impl IntoElement {
     let dk = is_dark(s);
     let l = loc(s);
     let p = pal(s);
-    let form_open = signal(false);
+    // 0 = closed, 1 = bind existing, 2 = direct register with one-time invite code
+    let form_mode = signal(0_u8);
     let busy = signal(false);
     let emby_username = signal(String::new());
     let emby_password = signal(String::new());
     let selected_srv = signal(String::new());
+    let reg_invite = signal(String::new());
+    let reg_username = signal(String::new());
+    let reg_password = signal(String::new());
+    let reg_password_confirm = signal(String::new());
     let error = signal(String::new());
-
 
     let open_bind_form = move || {
         if busy.get() {
@@ -12137,16 +12453,31 @@ fn emby_account_card(s: State) -> impl IntoElement {
         emby_password.set(String::new());
         error.set(String::new());
         close_confirm(s);
-        form_open.set(true);
+        form_mode.set(1);
     };
 
-    let close_bind_form = move || {
+    let open_register_form = move || {
+        if busy.get() {
+            return;
+        }
+        reg_invite.set(String::new());
+        reg_username.set(String::new());
+        reg_password.set(String::new());
+        reg_password_confirm.set(String::new());
+        error.set(String::new());
+        close_confirm(s);
+        form_mode.set(2);
+    };
+
+    let close_form = move || {
         if busy.get() {
             return;
         }
         emby_password.set(String::new());
+        reg_password.set(String::new());
+        reg_password_confirm.set(String::new());
         error.set(String::new());
-        form_open.set(false);
+        form_mode.set(0);
     };
 
     let submit_bind = move || {
@@ -12174,11 +12505,67 @@ fn emby_account_card(s: State) -> impl IntoElement {
                     s.user.set(Some(updated));
                     emby_username.try_set(String::new());
                     emby_password.try_set(String::new());
-                    form_open.try_set(false);
+                    form_mode.try_set(0);
                     error.try_set(String::new());
                     let msg = match l {
                         Locale::Zh => format!("已绑定 Emby 账号 {display_name}"),
                         Locale::En => format!("Linked Emby account {display_name}"),
+                    };
+                    show_toast(s, ToastTone::Success, msg);
+                }
+                Err(err) if err.unauthorized => {
+                    handle_unauthorized(s, err);
+                }
+                Err(err) => {
+                    error.try_set(err.message.clone());
+                    show_toast(s, ToastTone::Error, err.message);
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+
+    let submit_register = move || {
+        if busy.get() {
+            return;
+        }
+        let invite_raw = reg_invite.get();
+        let user_raw = reg_username.get();
+        let password = reg_password.get();
+        let confirm = reg_password_confirm.get();
+        let (invite, username) = match validate_emby_register_form(
+            l, &invite_raw, &user_raw, &password, &confirm,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                error.set(msg);
+                return;
+            }
+        };
+        let token = s.token.get();
+        if token.is_empty() {
+            return;
+        }
+        busy.set(true);
+        error.set(String::new());
+        spawn_app(async move {
+            match api::register_emby_me(&token, &invite, &username, &password).await {
+                Ok(data) => {
+                    let mut updated = data.user;
+                    if updated.emby_url.trim().is_empty() && !data.emby_url.trim().is_empty() {
+                        updated.emby_url = data.emby_url;
+                    }
+                    let display_name = updated.username.clone();
+                    s.user.set(Some(updated));
+                    reg_invite.try_set(String::new());
+                    reg_username.try_set(String::new());
+                    reg_password.try_set(String::new());
+                    reg_password_confirm.try_set(String::new());
+                    form_mode.try_set(0);
+                    error.try_set(String::new());
+                    let msg = match l {
+                        Locale::Zh => format!("Emby 账号 {display_name} 注册成功并已绑定"),
+                        Locale::En => format!("Created & linked Emby account {display_name}"),
                     };
                     show_toast(s, ToastTone::Success, msg);
                 }
@@ -12224,7 +12611,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
                 )),
         )
         .child(when(
-            move || !form_open.get(),
+            move || form_mode.get() == 0,
             move || {
                 view()
                     .gap(px(SP_3))
@@ -12249,8 +12636,8 @@ fn emby_account_card(s: State) -> impl IntoElement {
                             } else {
                                 tr(
                                     l,
-                                    "输入你的 Emby 用户名与密码实时验证身份，同步真实用户名和头像（密码不会被保存）。",
-                                    "Verify your Emby username and password to sync your real username and avatar. Password is never stored.",
+                                    "可绑定已有 Emby 账号实时验证身份，或凭管理员提供的一次性邀请码直接注册新账号。",
+                                    "Link an existing Emby account or create a new one with a one-time invite code.",
                                 )
                                 .to_owned()
                             }
@@ -12260,17 +12647,102 @@ fn emby_account_card(s: State) -> impl IntoElement {
                         .text_color(rgb(p.text_muted)),
                     )
                     .child(when(
+                        move || {
+                            s.user.get().as_ref().is_some_and(|u| {
+                                is_real_emby_user(u) && !u.emby_url.trim().is_empty()
+                            })
+                        },
+                        move || {
+                            styled_surface(
+                                view().px(px(SP_3)).py(px(SP_2)),
+                                dk,
+                                SurfaceKind::Subtle,
+                                RAD_LG,
+                            )
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SP_2))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(tr(l, "Emby 客户端地址", "Emby Server URL"))
+                                            .text_size(px(TEXT_XS))
+                                            .text_color(rgb(p.text_muted)),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            s.user
+                                                .get()
+                                                .map(|u| u.emby_url)
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(TEXT_SM))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text_primary))
+                                        .number_of_lines(1u32),
+                                    ),
+                            )
+                            .child(
+                                press_transition(glass_secondary_pill(
+                                    dk,
+                                    view()
+                                        .h(px(30.0))
+                                        .px(px(SP_3))
+                                        .items_center()
+                                        .justify_center(),
+                                ))
+                                .active(|st| st.scale(0.95).opacity(0.80))
+                                .on_press(move || {
+                                    if let Some(url) = s.user.get().map(|u| u.emby_url) {
+                                        copy_external_link(
+                                            s,
+                                            &url,
+                                            tr(l, "已复制 Emby 地址", "Copied Emby URL"),
+                                        );
+                                    }
+                                })
+                                .child(
+                                    text(tr(l, "复制地址", "Copy"))
+                                        .text_size(px(TEXT_XS))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.accent)),
+                                ),
+                            )
+                        },
+                    ))
+                    .child(when(
                         move || !s.user.get().as_ref().is_some_and(is_real_emby_user),
                         move || {
-                            action_button(
-                                dk,
-                                tr(l, "绑定 Emby 账号", "Link Emby Account"),
-                                None,
-                                ButtonVariant::Primary,
-                                true,
-                                open_bind_form,
-                            )
-                            .w_full()
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_2))
+                                .child(
+                                    action_button(
+                                        dk,
+                                        tr(l, "绑定 Emby 账号", "Link Emby"),
+                                        None,
+                                        ButtonVariant::Primary,
+                                        true,
+                                        open_bind_form,
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(
+                                    action_button(
+                                        dk,
+                                        tr(l, "邀请码注册", "Register"),
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        true,
+                                        open_register_form,
+                                    )
+                                    .flex_1(),
+                                )
                         },
                     ))
                     .child(when(
@@ -12314,7 +12786,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
             },
         ))
         .child(when(
-            move || form_open.get(),
+            move || form_mode.get() == 1,
             move || {
                 enter_rise(view().gap(px(SP_3)), DUR_MD)
                     .child(when(
@@ -12440,7 +12912,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
                                 None,
                                 ButtonVariant::Secondary,
                                 true,
-                                close_bind_form,
+                                close_form,
                             ))
                             .child(when(
                                 move || !busy.get(),
@@ -12462,6 +12934,143 @@ fn emby_account_card(s: State) -> impl IntoElement {
                                     action_button(
                                         dk,
                                         tr(l, "正在验证…", "Verifying…"),
+                                        None,
+                                        ButtonVariant::Primary,
+                                        true,
+                                        move || {},
+                                    )
+                                    .flex_1()
+                                    .opacity(0.65)
+                                },
+                            )),
+                    )
+            },
+        ))
+        .child(when(
+            move || form_mode.get() == 2,
+            move || {
+                enter_rise(view().gap(px(SP_3)), DUR_MD)
+                    .child(
+                        text(tr(
+                            l,
+                            "输入管理员提供的一次性邀请码，直接创建新的 Emby 账号并绑定到当前门户账号（限用 1 次）。",
+                            "Enter a one-time invite code to create and link a new Emby account.",
+                        ))
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(16.0))
+                        .text_color(rgb(p.text_muted)),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(reg_invite)
+                                .on_change(move |val: &str| {
+                                    reg_invite.set(val.trim().to_ascii_uppercase());
+                                })
+                                .placeholder(tr(l, "一次性邀请码", "One-time invite code"))
+                                .max_length(64u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_BASE))
+                                .w_full()
+                                .h(px(SP_11))
+                                .px(px(SP_4)),
+                        ),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(reg_username)
+                                .on_change(move |val: &str| {
+                                    reg_username.set(val.to_owned());
+                                })
+                                .placeholder(tr(l, "Emby 用户名（2-32 位）", "Emby username (2–32 chars)"))
+                                .max_length(32u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_BASE))
+                                .w_full()
+                                .h(px(SP_11))
+                                .px(px(SP_4)),
+                        ),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(reg_password)
+                                .on_change(move |val: &str| {
+                                    reg_password.set(val.to_owned());
+                                })
+                                .masked(true)
+                                .placeholder(tr(l, "设置密码（至少 6 位）", "Password (min 6 chars)"))
+                                .max_length(64u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_BASE))
+                                .w_full()
+                                .h(px(SP_11))
+                                .px(px(SP_4)),
+                        ),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(reg_password_confirm)
+                                .on_change(move |val: &str| {
+                                    reg_password_confirm.set(val.to_owned());
+                                })
+                                .masked(true)
+                                .placeholder(tr(l, "再次输入密码确认", "Confirm password"))
+                                .max_length(64u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_BASE))
+                                .w_full()
+                                .h(px(SP_11))
+                                .px(px(SP_4)),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SP_2))
+                            .child(action_button(
+                                dk,
+                                tr(l, "取消", "Cancel"),
+                                None,
+                                ButtonVariant::Secondary,
+                                true,
+                                close_form,
+                            ))
+                            .child(when(
+                                move || !busy.get(),
+                                move || {
+                                    action_button(
+                                        dk,
+                                        tr(l, "立即注册", "Create Account"),
+                                        Some(IconName::Check),
+                                        ButtonVariant::Primary,
+                                        true,
+                                        submit_register,
+                                    )
+                                    .flex_1()
+                                },
+                            ))
+                            .child(when(
+                                move || busy.get(),
+                                move || {
+                                    action_button(
+                                        dk,
+                                        tr(l, "正在创建…", "Creating…"),
                                         None,
                                         ButtonVariant::Primary,
                                         true,
@@ -12912,10 +13521,10 @@ fn profile_screen(s: State) -> impl IntoElement {
                                 tr(l, "授权方式", "Authorization"),
                                 move || match s.user.get() {
                                     Some(user) if is_real_emby_user(&user) => {
-                                        if user.emby_source == "manual" {
-                                            tr(l, "Emby 账号验证绑定", "Emby Verified").to_owned()
-                                        } else {
-                                            tr(l, "Emby 账号关联", "Emby Account").to_owned()
+                                        match user.emby_source.as_str() {
+                                            "manual" => tr(l, "Emby 账号验证绑定", "Emby Verified").to_owned(),
+                                            "emby_register" => tr(l, "邀请码直连注册", "Invite Registration").to_owned(),
+                                            _ => tr(l, "Emby 账号关联", "Emby Account").to_owned(),
                                         }
                                     }
                                     _ => tr(l, "公众号白名单", "WeChat Allowlist").to_owned(),
@@ -13021,6 +13630,25 @@ mod calendar_tests {
         assert!(api::image_url(bound.avatar.as_deref())
             .expect("avatar url")
             .ends_with("/portal/image?u=abc&s=def"));
+    }
+
+    #[test]
+    fn direct_emby_register_form_validation_enforces_invite_username_and_password() {
+        assert!(validate_emby_register_form(Locale::Zh, "ab", "alice", "secret1", "secret1").is_err());
+        assert!(validate_emby_register_form(Locale::Zh, "INVITE1234", "a", "secret1", "secret1").is_err());
+        assert!(validate_emby_register_form(Locale::Zh, "INVITE1234", "bad name", "secret1", "secret1").is_err());
+        assert!(validate_emby_register_form(Locale::Zh, "INVITE1234", "alice", "12345", "12345").is_err());
+        assert!(validate_emby_register_form(Locale::Zh, "INVITE1234", "alice", "secret1", "secret2").is_err());
+        let (code, user) = validate_emby_register_form(
+            Locale::Zh,
+            "  mp7k9x2q4n ",
+            " alice_01 ",
+            "secret123",
+            "secret123",
+        )
+        .expect("valid credentials");
+        assert_eq!(code, "MP7K9X2Q4N");
+        assert_eq!(user, "alice_01");
     }
 
     #[test]

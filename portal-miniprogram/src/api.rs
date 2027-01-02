@@ -57,6 +57,7 @@ pub struct User {
     pub can_unbind_emby: bool,
     pub avatar: Option<String>,
     pub emby_servers: Vec<String>,
+    pub emby_url: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -64,6 +65,14 @@ pub struct User {
 pub struct LoginData {
     pub token: String,
     pub user: User,
+    pub emby_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RegisterEmbyData {
+    pub user: User,
+    pub emby_url: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -337,8 +346,8 @@ async fn request<T: for<'de> Deserialize<'de>>(
 ) -> Result<T, ApiError> {
     let url = format!("{API_ORIGIN}{API_BASE}{path}");
     let mut req = HttpRequest::new(method, url).header("Accept", "application/json");
-    if path == "/api/wechat/login" {
-        // 仅此请求由微信宿主补入一次性 js_code，标记不会发送到服务器。
+    if path == "/api/wechat/login" || path == "/api/emby/register" {
+        // 仅微信登录与登录页直连注册请求由微信宿主补入一次性 js_code，标记不会发送到服务器。
         req = req.header("X-NSH-Wx-Login", "1");
     }
     if let Some(token) = token {
@@ -404,6 +413,43 @@ pub async fn wechat_login(code: Option<&str>) -> Result<LoginData, ApiError> {
         None => json!({}),
     };
     request(None, "/api/wechat/login", "POST", Some(payload)).await
+}
+
+pub async fn register_emby_login(
+    invite_code: &str,
+    username: &str,
+    password: &str,
+) -> Result<LoginData, ApiError> {
+    request(
+        None,
+        "/api/emby/register",
+        "POST",
+        Some(json!({
+            "invite_code": invite_code,
+            "username": username,
+            "password": password,
+        })),
+    )
+    .await
+}
+
+pub async fn register_emby_me(
+    token: &str,
+    invite_code: &str,
+    username: &str,
+    password: &str,
+) -> Result<RegisterEmbyData, ApiError> {
+    request(
+        Some(token),
+        "/api/me/emby/register",
+        "POST",
+        Some(json!({
+            "invite_code": invite_code,
+            "username": username,
+            "password": password,
+        })),
+    )
+    .await
 }
 
 pub async fn unlink(token: &str) -> Result<Value, ApiError> {

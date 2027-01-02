@@ -7,7 +7,7 @@ import json
 import re
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from app.plugins.wechatsubscribe import WechatSubscribe
@@ -3223,3 +3223,302 @@ def test_portal_emby_avatar_sync_and_image_proxy(monkeypatch) -> None:
     assert bind_data["username"] == "NoTagUser"
     assert bind_data["avatar"].startswith("/api/v1/plugin/WechatSubscribe/portal/image?u=")
     assert "ephemeral-token" not in json.dumps(store, ensure_ascii=False)
+
+
+def test_direct_emby_register_invite_codes_and_full_flows(monkeypatch) -> None:
+    """一次性邀请码管理、登录页与「我的」页直连 Emby 注册、模板权限收紧、失败回滚与权限回收。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, store = _portal_plugin(monkeypatch, identities={})
+    plugin._mini_appid = "wx-mini-app"
+    plugin._mini_appsecret = "wx-mini-secret"
+    plugin._openids = {"openid-wl"}
+    plugin._emby_register_template_user = "TemplateUser"
+    plugin._emby_public_url = "https://emby.example.com"
+    plugin._emby_notify = True
+    plugin._emby_auto_authorize = False  # 直连邀请码注册不依赖 Wizarr 自动授权开关
+
+    sent_notices = []
+    plugin.post_message = lambda **kwargs: sent_notices.append(kwargs)
+
+    class _FakeConf:
+        def __init__(self, name: str, stype: str, host: str, apikey: str) -> None:
+            self.name = name
+            self.type = stype
+            self.enabled = True
+            self.config = {"host": host, "apikey": apikey}
+
+    class _FakeHelper:
+        def get_configs(self):
+            return {
+                "HomeEmby": _FakeConf("HomeEmby", "emby", "http://emby.local:8096", "admin-key-1"),
+            }
+
+    monkeypatch.setattr(plugin_module, "MediaServerHelper", lambda: _FakeHelper())
+    monkeypatch.setattr(
+        plugin,
+        "_exchange_mini_code",
+        lambda appid, secret, js_code: f"subj-{js_code}",
+    )
+
+    emby_users: Dict[str, Dict[str, Any]] = {
+        "u-tpl": {
+            "Id": "u-tpl",
+            "Name": "TemplateUser",
+            "Policy": {
+                "IsAdministrator": True,
+                "EnableContentDeletion": True,
+                "EnableAllFolders": False,
+                "EnabledFolders": ["lib-movie", "lib-tv"],
+                "EnableRemoteAccess": True,
+            },
+        },
+        "u-exist": {
+            "Id": "u-exist",
+            "Name": "TakenName",
+            "Policy": {"IsAdministrator": False, "IsDisabled": False},
+        },
+    }
+    fail_password_once = {"flag": False}
+    deleted_ids: List[str] = []
+    next_id = {"n": 1}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body=None) -> None:
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class _FakeRequestUtils:
+        def __init__(self, headers=None, timeout=None, **_kwargs) -> None:
+            self.headers = headers or {}
+            self.timeout = timeout
+
+        def get_res(self, url: str):
+            assert self.headers.get("X-Emby-Token") == "admin-key-1"
+            if url.endswith("/emby/Users"):
+                return _FakeResp(200, list(emby_users.values()))
+            for uid, uobj in emby_users.items():
+                if url.endswith(f"/emby/Users/{uid}"):
+                    return _FakeResp(200, uobj)
+            if "/emby/Users/" in url:
+                return _FakeResp(404, {})
+            return _FakeResp(404, {})
+
+        def post_res(self, url: str, json=None, allow_redirects=False):
+            assert self.headers.get("X-Emby-Token") == "admin-key-1"
+            payload = dict(json or {})
+            if url.endswith("/emby/Users/New"):
+                uid = f"u-new-{next_id['n']}"
+                next_id["n"] += 1
+                obj = {
+                    "Id": uid,
+                    "Name": payload["Name"],
+                    "Policy": {"IsAdministrator": False, "IsDisabled": False},
+                }
+                emby_users[uid] = obj
+                return _FakeResp(200, obj)
+            if url.endswith("/Password"):
+                if fail_password_once["flag"]:
+                    fail_password_once["flag"] = False
+                    return _FakeResp(500, {})
+                return _FakeResp(204, {})
+            if url.endswith("/Policy"):
+                uid = url.split("/emby/Users/", 1)[1].split("/Policy", 1)[0]
+                if uid in emby_users:
+                    emby_users[uid]["Policy"] = payload
+                    return _FakeResp(204, {})
+                return _FakeResp(404, {})
+            return _FakeResp(404, {})
+
+        def delete_res(self, url: str):
+            uid = url.split("/emby/Users/", 1)[1]
+            deleted_ids.append(uid)
+            emby_users.pop(uid, None)
+            return _FakeResp(204, {})
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _FakeRequestUtils)
+
+    # 1) 生成一次性邀请码 + 合并配置邀请码 + 详情页表格展示
+    gen = plugin.api_invite_create(count=2)
+    assert gen["success"] is True
+    code1, code2 = gen["data"]["codes"]
+    assert len(code1) == 10 and code1 != code2
+    plugin._sync_config_register_invites(plugin._parse_invite_codes("MANUAL01\nmanual02"))
+    page_json = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert code1 in page_json and "MANUAL01" in page_json and "未使用" in page_json
+
+    # 2) 登录页直连注册：无效码拒绝
+    bad_res = asyncio.run(
+        plugin.api_portal_emby_register(
+            _PortalRequest(
+                "POST",
+                body={
+                    "js_code": "wx-u1",
+                    "invite_code": "NOPE9999",
+                    "username": "alice",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert bad_res.status_code == 403
+
+    # 3) 登录页直连注册：重名返回 409 且不消耗邀请码
+    dup_res = asyncio.run(
+        plugin.api_portal_emby_register(
+            _PortalRequest(
+                "POST",
+                body={
+                    "js_code": "wx-u1",
+                    "invite_code": code1,
+                    "username": "takenname",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert dup_res.status_code == 409
+    assert store["emby_register_invites"][code1]["status"] == "unused"
+
+    # 4) 设置密码失败时回滚删除 Emby 半成品账号，且不消耗邀请码
+    fail_password_once["flag"] = True
+    rb_res = asyncio.run(
+        plugin.api_portal_emby_register(
+            _PortalRequest(
+                "POST",
+                body={
+                    "js_code": "wx-u1",
+                    "invite_code": code1,
+                    "username": "alice",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert rb_res.status_code == 502
+    assert len(deleted_ids) == 1
+    assert deleted_ids[0] not in emby_users
+    assert store["emby_register_invites"][code1]["status"] == "unused"
+
+    # 5) 正常注册成功：复制模板媒体库权限、强制关闭管理员/删库、消耗一次性码、自动微信登录并通知
+    ok_res = asyncio.run(
+        plugin.api_portal_emby_register(
+            _PortalRequest(
+                "POST",
+                body={
+                    "js_code": "wx-u1",
+                    "invite_code": code1.lower(),
+                    "username": "alice",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert ok_res.status_code == 200
+    ok_body = json.loads(ok_res.body)["data"]
+    assert ok_body["token"]
+    assert ok_body["emby_url"] == "https://emby.example.com"
+    assert ok_body["user"]["username"] == "alice"
+    assert ok_body["user"]["emby_source"] == "emby_register"
+    assert ok_body["user"]["wechat_linked"] is True
+    assert store["emby_register_invites"][code1]["status"] == "used"
+    assert store["emby_register_invites"][code1]["used_by"] == "alice"
+    assert "password123" not in json.dumps(store, ensure_ascii=False)
+    assert len(sent_notices) == 1 and "alice" in sent_notices[0]["text"]
+
+    created_uid = next(uid for uid, u in emby_users.items() if u["Name"] == "alice")
+    created_policy = emby_users[created_uid]["Policy"]
+    assert created_policy["IsAdministrator"] is False
+    assert created_policy["EnableContentDeletion"] is False
+    assert created_policy["EnabledFolders"] == ["lib-movie", "lib-tv"]
+
+    # 重新同步配置里的同一邀请码不得把已使用状态重置回 unused
+    plugin._sync_config_register_invites((code1,))
+    assert store["emby_register_invites"][code1]["status"] == "used"
+
+    # 6) 已核销的邀请码不可被其他人二次使用
+    reuse_res = asyncio.run(
+        plugin.api_portal_emby_register(
+            _PortalRequest(
+                "POST",
+                body={
+                    "js_code": "wx-u2",
+                    "invite_code": code1,
+                    "username": "bob",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert reuse_res.status_code == 403
+
+    # 7) 同一微信账号不可再注册第二个账号（不消耗 code2）
+    second_res = asyncio.run(
+        plugin.api_portal_emby_register(
+            _PortalRequest(
+                "POST",
+                body={
+                    "js_code": "wx-u1",
+                    "invite_code": code2,
+                    "username": "alice2",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert second_res.status_code == 409
+    assert store["emby_register_invites"][code2]["status"] == "unused"
+
+    # 8) Wizarr 同步空用户列表不得误删 source == "emby_register" 身份
+    monkeypatch.setattr(plugin, "_wizarr_get", lambda _path: ({"invitations": []}, ""))
+    plugin._sync_emby_identities([])
+    alice_openid = store["emby_register_invites"][code1]["openid"]
+    assert alice_openid in store["emby_identities"]
+
+    # 9) 「我的」页已登录白名单用户凭一次性邀请码直连注册
+    wl_token = plugin._create_portal_session(
+        "openid-wl",
+        {"openid": "openid-wl", "username": "已授权用户", "server": "", "whitelist": True},
+    )
+    me_reg = asyncio.run(
+        plugin.api_portal_me_emby_register(
+            _PortalRequest(
+                "POST",
+                headers={"authorization": f"Bearer {wl_token}"},
+                body={
+                    "invite_code": code2,
+                    "username": "wl_user",
+                    "password": "password123",
+                },
+            )
+        )
+    )
+    assert me_reg.status_code == 200
+    me_reg_data = json.loads(me_reg.body)["data"]
+    assert me_reg_data["user"]["username"] == "wl_user"
+    assert me_reg_data["user"]["emby_source"] == "emby_register"
+    assert store["emby_register_invites"][code2]["status"] == "used"
+
+    # 10) Emby 后台删除该用户后，/api/me?refresh=1 自动收回权限并失效会话
+    emby_users.pop(created_uid, None)
+    revoked_me = asyncio.run(
+        plugin.api_portal_me(
+            _PortalRequest(
+                "GET",
+                headers={"authorization": f"Bearer {ok_body['token']}"},
+                query={"refresh": "1"},
+            )
+        )
+    )
+    assert revoked_me.status_code == 401
+    assert alice_openid not in store["emby_identities"]
+
+    # 11) 清理已使用邀请码
+    cleanup_res = plugin.api_invite_delete(clear_used=True)
+    assert cleanup_res["success"] is True
+    assert cleanup_res["data"]["removed"] == 2
+    assert code1 not in store["emby_register_invites"]
+    assert "MANUAL01" in store["emby_register_invites"]
