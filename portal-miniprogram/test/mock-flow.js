@@ -986,7 +986,7 @@ async function scrollNearBottom(stage) {
 
   // Unbind Emby account -> falls back to allowlist profile
   await press('解除绑定')
-  await waitFor(() => pageText().includes('确认解除') && pageText().includes('取消'), '解除 Emby 绑定应弹出内联确认')
+  await waitFor(() => pageText().includes('解除 Emby 绑定？') && pageText().includes('确认解除') && pageText().includes('取消'), '解除 Emby 绑定应弹出居中确认弹窗')
   await press('确认解除')
   await waitFor(() => pageText().includes('已授权用户') && pageText().includes('白名单授权') && pageText().includes('绑定 Emby 账号'), '解绑 Emby 后应恢复为白名单授权并显示绑定入口')
 
@@ -1070,13 +1070,31 @@ async function scrollNearBottom(stage) {
   await press('跟随系统')
   await waitFor(() => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === '/assets/icons/kb-rotate-cw-line-light.png'), '切回跟随系统主题')
 
-  // Sign Out inline confirmation (cancel first, then confirm)
+  // Sign Out modal confirmation (verify centered modal + concentric radii, cancel first, then confirm)
   await press('退出登录')
-  await waitFor(() => pageText().includes('确认退出') && pageText().includes('取消'), '退出登录应先展示内联二次确认')
+  await waitFor(
+    () => pageText().includes('退出当前账号？') && pageText().includes('确认退出') && pageText().includes('取消'),
+    '退出登录应弹出居中二次确认弹窗',
+  )
+  assertSaneFrames('profile-logout-modal')
+  {
+    const nodes = flatten(page.data.root)
+    const modalCard = nodes.find(n => typeof n.s === 'string' && n.s.includes('border-radius:28px'))
+    const confirmBtn = nodes.find(n => nodeText(n) === '确认退出')
+    assert(modalCard, '确认弹窗卡片应使用 28px (RAD_3XL) 外圆角')
+    assert(
+      confirmBtn && typeof confirmBtn.s === 'string' && confirmBtn.s.includes('border-radius:12px'),
+      `弹窗内确认按钮应使用同心 12px (28 - 16) 内圆角，实际: ${confirmBtn && confirmBtn.s}`,
+    )
+    assert(
+      modalCard.f[1] > 180 && modalCard.f[1] + modalCard.f[3] < 660,
+      `确认弹窗应居中显示在视窗中部，实际 frame: ${JSON.stringify(modalCard.f)}`,
+    )
+  }
   await press('取消')
-  await waitFor(() => pageText().includes('退出登录') && !pageText().includes('确认退出'), '取消退出应留在个人页')
+  await waitFor(() => pageText().includes('退出登录') && !pageText().includes('确认退出'), '取消退出应关闭弹窗并留在个人页')
   await press('退出登录')
-  await waitFor(() => pageText().includes('确认退出'), '再次展开退出二次确认')
+  await waitFor(() => pageText().includes('退出当前账号？') && pageText().includes('确认退出'), '再次打开退出确认弹窗')
   await press('确认退出')
   await waitFor(() => pageText().includes('使用绑定码登录'), '确认退出后返回登录页')
   assert(!String(storage.__nsh_app_storage__ || '').includes('tok123'))
@@ -1085,6 +1103,7 @@ async function scrollNearBottom(stage) {
   assert.strictEqual(wxCalls, 3)
   await press('我的')
   await press('解除微信关联')
+  await waitFor(() => pageText().includes('解除微信关联？') && pageText().includes('确认解除'), '解除微信关联应弹出居中确认弹窗')
   await press('确认解除')
   await waitFor(() => pageText().includes('微信一键登录'), '解除后回到登录页')
   loginFails = true

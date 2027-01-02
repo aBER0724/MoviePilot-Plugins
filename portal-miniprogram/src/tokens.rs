@@ -40,6 +40,7 @@ pub const RAD_MD: f32 = 12.0;
 pub const RAD_LG: f32 = 16.0;
 pub const RAD_XL: f32 = 20.0;
 pub const RAD_2XL: f32 = 24.0;
+pub const RAD_3XL: f32 = 28.0;
 pub const RAD_PILL: f32 = 999.0;
 
 /// Computes concentric inner radius `max(4, R_outer - padding)` snapped to the 4px grid.

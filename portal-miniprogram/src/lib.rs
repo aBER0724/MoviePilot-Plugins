@@ -34,6 +34,13 @@ enum Tab {
     Detail,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConfirmAction {
+    UnbindEmby,
+    UnlinkWechat,
+    Logout,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct DetailTarget {
     title: String,
@@ -172,7 +179,9 @@ struct State {
 
     theme_pref: Signal<ThemePref>,
     locale: Signal<Locale>,
-    logout_confirm: Signal<bool>,
+    confirm_action: Signal<Option<ConfirmAction>>,
+    confirm_busy: Signal<bool>,
+    confirm_error: Signal<String>,
     toast_message: Signal<String>,
     toast_tone: Signal<ToastTone>,
     toast_seq: Signal<u64>,
@@ -306,7 +315,9 @@ impl State {
             search_history: signal(load_search_history()),
             theme_pref: signal(load_theme_pref()),
             locale: signal(load_locale()),
-            logout_confirm: signal(false),
+            confirm_action: signal(Option::<ConfirmAction>::None),
+            confirm_busy: signal(false),
+            confirm_error: signal(String::new()),
             toast_message: signal(String::new()),
             toast_tone: signal(ToastTone::Info),
             toast_seq: signal(0_u64),
@@ -445,12 +456,93 @@ fn do_login(s: State, mode: LoginMode) {
     });
 }
 
-fn do_logout(s: State) {
-    if s.logout_busy.get() {
+fn open_confirm(s: State, action: ConfirmAction) {
+    if s.confirm_busy.get() || s.logout_busy.get() {
+        return;
+    }
+    s.confirm_error.set(String::new());
+    s.confirm_action.set(Some(action));
+}
+
+fn close_confirm(s: State) {
+    if s.confirm_busy.get() || s.logout_busy.get() {
+        return;
+    }
+    s.confirm_action.set(None);
+    s.confirm_error.set(String::new());
+}
+
+fn do_unbind_emby(s: State) {
+    if s.confirm_busy.get() {
         return;
     }
     let token = s.token.get();
+    if token.is_empty() {
+        return;
+    }
+    let l = loc(s);
+    s.confirm_busy.set(true);
+    s.confirm_error.set(String::new());
+    spawn_app(async move {
+        match api::unbind_emby(&token).await {
+            Ok(updated) => {
+                s.user.set(Some(updated));
+                s.confirm_busy.set(false);
+                s.confirm_action.set(None);
+                s.confirm_error.set(String::new());
+                show_toast(
+                    s,
+                    ToastTone::Success,
+                    tr(l, "已解除 Emby 账号绑定", "Emby account unlinked"),
+                );
+            }
+            Err(err) if err.unauthorized => {
+                handle_unauthorized(s, err);
+            }
+            Err(err) => {
+                s.confirm_busy.set(false);
+                s.confirm_error.set(err.message.clone());
+                show_toast(s, ToastTone::Error, err.message);
+            }
+        }
+    });
+}
+
+fn do_unlink_wechat(s: State) {
+    if s.confirm_busy.get() || s.logout_busy.get() {
+        return;
+    }
+    let token = s.token.get();
+    if token.is_empty() {
+        return;
+    }
+    s.confirm_busy.set(true);
     s.logout_busy.set(true);
+    s.confirm_error.set(String::new());
+    spawn_app(async move {
+        match api::unlink(&token).await {
+            Ok(_) => clear_session(s),
+            Err(err) if err.unauthorized => {
+                handle_unauthorized(s, err);
+            }
+            Err(err) => {
+                s.confirm_busy.set(false);
+                s.logout_busy.set(false);
+                s.confirm_error.set(err.message.clone());
+                show_toast(s, ToastTone::Error, err.message);
+            }
+        }
+    });
+}
+
+fn do_logout(s: State) {
+    if s.confirm_busy.get() || s.logout_busy.get() {
+        return;
+    }
+    let token = s.token.get();
+    s.confirm_busy.set(true);
+    s.logout_busy.set(true);
+    s.confirm_error.set(String::new());
     spawn_app(async move {
         if !token.is_empty() {
             let _ = api::logout(&token).await;
@@ -469,7 +561,9 @@ fn clear_session(s: State) {
     s.login_error.set(String::new());
     s.login_busy.set(false);
     s.logout_busy.set(false);
-    s.logout_confirm.set(false);
+    s.confirm_action.set(None);
+    s.confirm_busy.set(false);
+    s.confirm_error.set(String::new());
     s.main_data_kicked.set(false);
     s.profile_loading.set(false);
     s.profile_error.set(String::new());
@@ -3020,11 +3114,69 @@ pub fn App() -> impl IntoElement {
                     move || main_screen(state),
                 ))
                 .child(when(
+                    move || state.confirm_action.get().is_some(),
+                    move || confirm_modal_overlay(state),
+                ))
+                .child(when(
                     move || !state.toast_message.get().trim().is_empty(),
                     move || toast_banner(dk, state.toast_tone.get(), state.toast_message.get()),
                 )),
         )
     }))
+}
+
+fn confirm_modal_overlay(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let action = s.confirm_action.get().unwrap_or(ConfirmAction::Logout);
+    let (icon, title, message, confirm_label) = match action {
+        ConfirmAction::UnbindEmby => (
+            IconName::Alert,
+            tr(l, "解除 Emby 绑定？", "Unlink Emby Account?"),
+            tr(
+                l,
+                "解除后将恢复为白名单授权身份，不影响已添加的个人订阅。",
+                "Unlinking returns your profile to allowlist mode without removing your subscriptions.",
+            ),
+            tr(l, "确认解除", "Unlink"),
+        ),
+        ConfirmAction::UnlinkWechat => (
+            IconName::Alert,
+            tr(l, "解除微信关联？", "Unlink WeChat?"),
+            tr(
+                l,
+                "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。",
+                "Unlinking signs out all linked devices. You will need a bind code next time.",
+            ),
+            tr(l, "确认解除", "Unlink"),
+        ),
+        ConfirmAction::Logout => (
+            IconName::LogOut,
+            tr(l, "退出当前账号？", "Sign out?"),
+            tr(
+                l,
+                "退出后需重新登录；微信一键登录关联会继续保留。",
+                "You will need to sign in again. Your WeChat one-tap link will be preserved.",
+            ),
+            tr(l, "确认退出", "Sign Out"),
+        ),
+    };
+    confirm_dialog(
+        dk,
+        icon,
+        title,
+        message,
+        s.confirm_error,
+        confirm_label,
+        tr(l, "取消", "Cancel"),
+        s.confirm_busy,
+        move || close_confirm(s),
+        move || match action {
+            ConfirmAction::UnbindEmby => do_unbind_emby(s),
+            ConfirmAction::UnlinkWechat => do_unlink_wechat(s),
+            ConfirmAction::Logout => do_logout(s),
+        },
+    )
 }
 
 fn boot_screen(s: State) -> impl IntoElement {
@@ -10789,7 +10941,6 @@ fn emby_account_card(s: State) -> impl IntoElement {
     let l = loc(s);
     let p = pal(s);
     let form_open = signal(false);
-    let confirming_unbind = signal(false);
     let busy = signal(false);
     let emby_username = signal(String::new());
     let emby_password = signal(String::new());
@@ -10817,7 +10968,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
         emby_username.set(String::new());
         emby_password.set(String::new());
         error.set(String::new());
-        confirming_unbind.set(false);
+        close_confirm(s);
         form_open.set(true);
     };
 
@@ -10856,7 +11007,6 @@ fn emby_account_card(s: State) -> impl IntoElement {
                     emby_username.try_set(String::new());
                     emby_password.try_set(String::new());
                     form_open.try_set(false);
-                    confirming_unbind.try_set(false);
                     error.try_set(String::new());
                     let msg = match l {
                         Locale::Zh => format!("已绑定 Emby 账号 {display_name}"),
@@ -10956,10 +11106,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
                         },
                     ))
                     .child(when(
-                        move || {
-                            s.user.get().as_ref().is_some_and(is_real_emby_user)
-                                && !confirming_unbind.get()
-                        },
+                        move || s.user.get().as_ref().is_some_and(is_real_emby_user),
                         move || {
                             view()
                                 .flex_row()
@@ -10988,67 +11135,12 @@ fn emby_account_card(s: State) -> impl IntoElement {
                                             move || {
                                                 if !busy.get() {
                                                     error.set(String::new());
-                                                    confirming_unbind.set(true);
+                                                    open_confirm(s, ConfirmAction::UnbindEmby);
                                                 }
                                             },
                                         )
                                     },
                                 ))
-                        },
-                    ))
-                    .child(when(
-                        move || confirming_unbind.get(),
-                        move || {
-                            confirm_panel(
-                                dk,
-                                tr(
-                                    l,
-                                    "解除后将恢复为白名单授权身份，不影响已添加的个人订阅。",
-                                    "Unlinking returns your profile to allowlist mode without removing your subscriptions.",
-                                ),
-                                tr(l, "确认解除", "Unlink"),
-                                tr(l, "取消", "Cancel"),
-                                busy.get(),
-                                move || {
-                                    if !busy.get() {
-                                        confirming_unbind.set(false);
-                                        error.set(String::new());
-                                    }
-                                },
-                                move || {
-                                    if busy.get() {
-                                        return;
-                                    }
-                                    let token = s.token.get();
-                                    if token.is_empty() {
-                                        return;
-                                    }
-                                    busy.set(true);
-                                    error.set(String::new());
-                                    spawn_app(async move {
-                                        match api::unbind_emby(&token).await {
-                                            Ok(updated) => {
-                                                s.user.set(Some(updated));
-                                                confirming_unbind.try_set(false);
-                                                error.try_set(String::new());
-                                                show_toast(
-                                                    s,
-                                                    ToastTone::Success,
-                                                    tr(l, "已解除 Emby 账号绑定", "Emby account unlinked"),
-                                                );
-                                            }
-                                            Err(err) if err.unauthorized => {
-                                                handle_unauthorized(s, err);
-                                            }
-                                            Err(err) => {
-                                                error.try_set(err.message.clone());
-                                                show_toast(s, ToastTone::Error, err.message);
-                                            }
-                                        }
-                                        busy.try_set(false);
-                                    });
-                                },
-                            )
                         },
                     ))
             },
@@ -11288,8 +11380,6 @@ fn wechat_account(s: State) -> impl IntoElement {
     let dk = is_dark(s);
     let l = loc(s);
     let p = pal(s);
-    let confirming = signal(false);
-    let error = signal(String::new());
 
     surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
         .gap(px(SP_3))
@@ -11316,74 +11406,14 @@ fn wechat_account(s: State) -> impl IntoElement {
             .line_height(px(18.0))
             .text_color(rgb(p.text_muted)),
         )
-        .child(when(
-            move || !confirming.get(),
-            move || {
-                view().flex_row().child(action_button(
-                    dk,
-                    tr(l, "解除微信关联", "Unlink WeChat"),
-                    None,
-                    ButtonVariant::Danger,
-                    true,
-                    move || {
-                        if !s.logout_busy.get() {
-                            confirming.set(true);
-                        }
-                    },
-                ))
-            },
-        ))
-        .child(when(
-            move || confirming.get(),
-            move || {
-                confirm_panel(
-                    dk,
-                    tr(
-                        l,
-                        "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。",
-                        "Unlinking signs out all linked devices. You will need a bind code next time.",
-                    ),
-                    tr(l, "确认解除", "Unlink"),
-                    tr(l, "取消", "Cancel"),
-                    s.logout_busy.get(),
-                    move || {
-                        if !s.logout_busy.get() {
-                            confirming.set(false);
-                            error.set(String::new());
-                        }
-                    },
-                    move || {
-                        if s.logout_busy.get() {
-                            return;
-                        }
-                        s.logout_busy.set(true);
-                        error.set(String::new());
-                        let token = s.token.get();
-                        spawn_app(async move {
-                            match api::unlink(&token).await {
-                                Ok(_) => clear_session(s),
-                                Err(err) if err.unauthorized => {
-                                    handle_unauthorized(s, err);
-                                }
-                                Err(err) => {
-                                    s.logout_busy.set(false);
-                                    error.set(err.message.clone());
-                                    show_toast(s, ToastTone::Error, err.message);
-                                }
-                            }
-                        });
-                    },
-                )
-            },
-        ))
-        .child(when(
-            move || !error.get().is_empty(),
-            move || {
-                text(move || error.get())
-                    .text_size(px(TEXT_SM))
-                    .text_color(rgb(p.danger_text))
-            },
-        ))
+        .child(view().flex_row().child(action_button(
+            dk,
+            tr(l, "解除微信关联", "Unlink WeChat"),
+            None,
+            ButtonVariant::Danger,
+            true,
+            move || open_confirm(s, ConfirmAction::UnlinkWechat),
+        )))
 }
 
 fn profile_preferences_card(s: State) -> impl IntoElement {
@@ -11484,7 +11514,9 @@ fn profile_preferences_card(s: State) -> impl IntoElement {
 fn profile_screen(s: State) -> impl IntoElement {
     cleanup(move || {
         s.logout_busy.set(false);
-        s.logout_confirm.set(false);
+        s.confirm_busy.set(false);
+        s.confirm_action.set(None);
+        s.confirm_error.set(String::new());
     });
     let dk = is_dark(s);
     let l = loc(s);
@@ -11753,46 +11785,17 @@ fn profile_screen(s: State) -> impl IntoElement {
                                 )
                         },
                     ))
-                    .child(when(
-                        move || !s.logout_confirm.get(),
-                        move || {
-                            action_button(
-                                dk,
-                                tr(l, "退出登录", "Sign Out"),
-                                Some(IconName::LogOut),
-                                ButtonVariant::Danger,
-                                false,
-                                move || {
-                                    if !s.logout_busy.get() {
-                                        s.logout_confirm.set(true);
-                                    }
-                                },
-                            )
-                            .w_full()
-                        },
-                    ))
-                    .child(when(
-                        move || s.logout_confirm.get(),
-                        move || {
-                            confirm_panel(
-                                dk,
-                                tr(
-                                    l,
-                                    "确认退出当前账号吗？微信一键登录关联会继续保留。",
-                                    "Sign out of this account? Your WeChat one-tap link will be preserved.",
-                                ),
-                                tr(l, "确认退出", "Sign Out"),
-                                tr(l, "取消", "Cancel"),
-                                s.logout_busy.get(),
-                                move || {
-                                    if !s.logout_busy.get() {
-                                        s.logout_confirm.set(false);
-                                    }
-                                },
-                                move || do_logout(s),
-                            )
-                        },
-                    ))
+                    .child(
+                        action_button(
+                            dk,
+                            tr(l, "退出登录", "Sign Out"),
+                            Some(IconName::LogOut),
+                            ButtonVariant::Danger,
+                            false,
+                            move || open_confirm(s, ConfirmAction::Logout),
+                        )
+                        .w_full(),
+                    )
                     .child(
                         view().items_center().pt(px(SP_1)).child(
                             text(match l {
@@ -12123,6 +12126,7 @@ mod calendar_tests {
         ] {
             assert_eq!((sp as i32) % 4, 0, "spacing {sp} must sit on 4px grid");
         }
+        assert_eq!(inner_radius(RAD_3XL, SP_4), RAD_MD);
         assert_eq!(inner_radius(RAD_XL, SP_3), RAD_SM);
         assert_eq!(inner_radius(RAD_LG, SP_1), RAD_MD);
         assert_eq!(inner_radius(RAD_MD, SP_1), RAD_SM);

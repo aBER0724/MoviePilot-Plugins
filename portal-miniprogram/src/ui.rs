@@ -512,8 +512,8 @@ pub fn error_banner_card(
     on_retry: impl Fn() + 'static,
 ) -> View {
     let p = palette(is_dark);
-    let inner_r = inner_radius(RAD_LG, SP_3);
-    styled_surface(view().p(px(SP_3)), is_dark, SurfaceKind::Danger, RAD_LG)
+    let inner_r = inner_radius(RAD_XL, SP_3);
+    styled_surface(view().p(px(SP_3)), is_dark, SurfaceKind::Danger, RAD_XL)
         .flex_row()
         .items_center()
         .gap(px(SP_3))
@@ -622,66 +622,145 @@ pub fn skeleton_home_rail(is_dark: bool) -> View {
         .child(row)
 }
 
-// ---------- Inline Confirmation Bar (Tip 009) ----------
+// ---------- Centered Confirmation Modal Dialog (Tip 009 + Tip 004) ----------
 
-pub fn confirm_panel(
+/// Centered modal confirmation dialog for high-impact destructive actions.
+/// Outer card uses `RAD_3XL` (28px) with symmetric `SP_4` (16px) padding so inner action buttons
+/// sit on strictly concentric `inner_radius(RAD_3XL, SP_4) = RAD_MD` (12px) corners.
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_dialog(
     is_dark: bool,
-    prompt: impl Into<String>,
+    icon: IconName,
+    title: impl Into<String>,
+    message: impl Into<String>,
+    error: Signal<String>,
     confirm_label: impl Into<String>,
     cancel_label: impl Into<String>,
-    busy: bool,
-    on_cancel: impl Fn() + 'static,
+    busy: Signal<bool>,
+    on_cancel: impl Fn() + Copy + 'static,
     on_confirm: impl Fn() + 'static,
 ) -> View {
     let p = palette(is_dark);
-    let inner_r = inner_radius(RAD_XL, SP_4);
-    surface_card(is_dark, SurfaceKind::Danger, RAD_XL, SP_4)
-        .gap(px(SP_3))
-        .child(
-            text(prompt.into())
-                .text_size(px(TEXT_MD))
-                .line_height(px(20.0))
-                .text_color(rgb(p.danger_text)),
-        )
+    let inner_r = inner_radius(RAD_3XL, SP_4);
+    let danger_solid = 0xdc2626_u32;
+
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .items_center()
+        .justify_center()
+        .px(px(SP_6))
         .child(
             view()
-                .flex_row()
-                .gap(px(SP_2))
+                .absolute()
+                .inset(px(0.0))
+                .bg(rgba(p.scrim_soft))
+                .on_press(on_cancel),
+        )
+        .child(
+            surface_card(is_dark, SurfaceKind::Elevated, RAD_3XL, SP_4)
+                .relative()
+                .w_full()
+                .border_color(rgba(p.border_strong))
+                .shadow_md()
+                .gap(px(SP_4))
+                .on_press(|| {})
                 .child(
                     view()
-                        .flex_1()
-                        .h(px(40.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(inner_r))
-                        .border_1()
-                        .border_color(rgba(p.border))
-                        .bg(rgba(p.surface_elevated))
-                        .active(|style| style.opacity(0.75))
-                        .on_press(on_cancel)
+                        .px(px(SP_1))
+                        .pt(px(SP_1))
+                        .gap(px(SP_2))
                         .child(
-                            text(cancel_label.into())
-                                .text_size(px(TEXT_BASE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.text_primary)),
-                        ),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_3))
+                                .child(
+                                    view()
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(RAD_PILL))
+                                        .border_1()
+                                        .border_color(rgba(p.danger_border))
+                                        .bg(rgba(p.danger_soft))
+                                        .child(kubai_icon(icon, 18.0, IconTone::Danger, is_dark)),
+                                )
+                                .child(
+                                    text(title.into())
+                                        .flex_1()
+                                        .text_size(px(TEXT_LG))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_primary)),
+                                ),
+                        )
+                        .child(
+                            text(message.into())
+                                .text_size(px(TEXT_MD))
+                                .line_height(px(20.0))
+                                .text_color(rgb(p.text_secondary)),
+                        )
+                        .child(when(
+                            move || !error.get().trim().is_empty(),
+                            move || {
+                                styled_surface(
+                                    view().px(px(SP_3)).py(px(SP_2)),
+                                    is_dark,
+                                    SurfaceKind::Danger,
+                                    inner_r,
+                                )
+                                .child(
+                                    text(move || error.get())
+                                        .text_size(px(TEXT_SM))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(p.danger_text)),
+                                )
+                            },
+                        )),
                 )
                 .child(
                     view()
-                        .flex_1()
-                        .h(px(40.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(inner_r))
-                        .bg(rgb(p.danger_text))
-                        .opacity(if busy { 0.55_f32 } else { 1.0_f32 })
-                        .active(|style| style.opacity(0.78))
-                        .on_press(on_confirm)
+                        .flex_row()
+                        .gap(px(SP_3))
                         .child(
-                            text(confirm_label.into())
-                                .text_size(px(TEXT_BASE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.text_on_accent)),
+                            view()
+                                .flex_1()
+                                .h(px(SP_11))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(inner_r))
+                                .border_1()
+                                .border_color(rgba(p.border))
+                                .bg(rgba(p.surface_subtle))
+                                .style_when(move || busy.get(), |st| st.opacity(0.55))
+                                .active(|style| style.opacity(0.75))
+                                .on_press(on_cancel)
+                                .child(
+                                    text(cancel_label.into())
+                                        .text_size(px(TEXT_BASE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text_primary)),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .h(px(SP_11))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(inner_r))
+                                .bg(rgb(danger_solid))
+                                .style_when(move || busy.get(), |st| st.opacity(0.55))
+                                .active(|style| style.opacity(0.78))
+                                .on_press(on_confirm)
+                                .child(
+                                    text(confirm_label.into())
+                                        .text_size(px(TEXT_BASE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_on_accent)),
+                                ),
                         ),
                 ),
         )
