@@ -22,7 +22,7 @@ const ACCENT_DARK: u32 = 0x047857;
 const ACCENT_SOFT: u32 = 0xd1fae5;
 const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.11.1";
+const APP_VERSION: &str = "1.12.0";
 const SUBS_PAGE_SIZE: i64 = 20;
 const EMBY_LATEST_STEP: i64 = 24;
 const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
@@ -77,11 +77,16 @@ struct State {
     calendar_first_weekday: Signal<i64>,
     calendar_selected_date: Signal<String>,
     calendar_mode: Signal<String>,
-    calendar_timeline_full: Signal<bool>,
     calendar_month_cache: Signal<Vec<(String, Vec<CalendarDay>)>>,
     calendar_timeline_attempted: Signal<Vec<String>>,
-    calendar_timeline_loading_more: Signal<bool>,
+    calendar_timeline_loading_prev: Signal<bool>,
+    calendar_timeline_loading_next: Signal<bool>,
     calendar_timeline_visible_month: Signal<String>,
+    calendar_timeline_scroll_ref: ElementRef,
+    calendar_timeline_scroll_x: Signal<f32>,
+    calendar_timeline_user_scrolled: Signal<bool>,
+    calendar_timeline_scroll_nudge: Signal<bool>,
+    calendar_timeline_anchor_date: Signal<String>,
     calendar_weekday: Signal<i64>,
     calendar_req_seq: Signal<u64>,
     calendar_loading: Signal<bool>,
@@ -196,11 +201,16 @@ impl State {
                     .filter(|v| v == "calendar" || v == "timeline")
                     .unwrap_or_else(|| String::from("calendar")),
             ),
-            calendar_timeline_full: signal(false),
             calendar_month_cache: signal(Vec::<(String, Vec<CalendarDay>)>::new()),
             calendar_timeline_attempted: signal(Vec::<String>::new()),
-            calendar_timeline_loading_more: signal(false),
+            calendar_timeline_loading_prev: signal(false),
+            calendar_timeline_loading_next: signal(false),
             calendar_timeline_visible_month: signal(String::new()),
+            calendar_timeline_scroll_ref: element_ref(),
+            calendar_timeline_scroll_x: signal(0.0_f32),
+            calendar_timeline_user_scrolled: signal(false),
+            calendar_timeline_scroll_nudge: signal(false),
+            calendar_timeline_anchor_date: signal(String::new()),
             calendar_weekday: signal(1_i64),
             calendar_req_seq: signal(0_u64),
             calendar_loading: signal(false),
@@ -402,11 +412,15 @@ fn clear_session(s: State) {
     s.calendar_today_date.set(String::new());
     s.calendar_first_weekday.set(1);
     s.calendar_selected_date.set(String::new());
-    s.calendar_timeline_full.set(false);
     s.calendar_month_cache.set(Vec::new());
     s.calendar_timeline_attempted.set(Vec::new());
-    s.calendar_timeline_loading_more.set(false);
+    s.calendar_timeline_loading_prev.set(false);
+    s.calendar_timeline_loading_next.set(false);
     s.calendar_timeline_visible_month.set(String::new());
+    s.calendar_timeline_scroll_x.set(0.0);
+    s.calendar_timeline_user_scrolled.set(false);
+    s.calendar_timeline_scroll_nudge.set(false);
+    s.calendar_timeline_anchor_date.set(String::new());
     s.calendar_weekday.set(1);
     s.calendar_req_seq.set(s.calendar_req_seq.get().wrapping_add(1));
     s.calendar_loading.set(false);
@@ -848,6 +862,23 @@ fn is_month_within_calendar_bounds(s: State, ym: &str) -> bool {
     }
 }
 
+fn calendar_timeline_head_month(s: State) -> Option<String> {
+    let anchor = s.calendar_month.get();
+    if anchor.trim().len() != 7 {
+        return None;
+    }
+    let cache = s.calendar_month_cache.get();
+    let mut head = anchor;
+    while let Some(prev) = shift_month_str(&head, -1) {
+        if cache.iter().any(|(m, days)| m == &prev && !days.is_empty()) {
+            head = prev;
+        } else {
+            break;
+        }
+    }
+    Some(head)
+}
+
 fn calendar_timeline_tail_month(s: State) -> Option<String> {
     let anchor = s.calendar_month.get();
     if anchor.trim().len() != 7 {
@@ -865,6 +896,16 @@ fn calendar_timeline_tail_month(s: State) -> Option<String> {
     Some(tail)
 }
 
+fn calendar_timeline_prev_month(s: State) -> Option<String> {
+    let head = calendar_timeline_head_month(s)?;
+    let prev = shift_month_str(&head, -1)?;
+    if is_month_within_calendar_bounds(s, &prev) {
+        Some(prev)
+    } else {
+        None
+    }
+}
+
 fn calendar_timeline_next_month(s: State) -> Option<String> {
     let tail = calendar_timeline_tail_month(s)?;
     let next = shift_month_str(&tail, 1)?;
@@ -875,31 +916,97 @@ fn calendar_timeline_next_month(s: State) -> Option<String> {
     }
 }
 
-fn load_timeline_month_into_cache(s: State, target_ym: String, explicit: bool) {
-    let token = s.token.get();
-    if token.is_empty()
-        || target_ym.trim().len() != 7
-        || s.calendar_timeline_loading_more.get()
-        || !is_month_within_calendar_bounds(s, &target_ym)
-    {
+fn timeline_scroll_to_x(s: State, x: f32, animated: bool) {
+    let clamped = x.max(0.0);
+    let nudge = !s.calendar_timeline_scroll_nudge.get();
+    s.calendar_timeline_scroll_nudge.set(nudge);
+    let target_x = clamped + if nudge { 0.01 } else { 0.0 };
+    s.calendar_timeline_scroll_x.set(clamped);
+    s.calendar_timeline_scroll_ref
+        .scroll_to(point(px(target_x), px(0.0)), animated);
+    // Re-send once after the next frame in case the horizontal scroll view just mounted.
+    let _ = spawn(async move {
+        let _ = nsh_core::element::next_frame().await;
+        if (s.calendar_timeline_scroll_x.get() - clamped).abs() < 1.0 {
+            let n2 = !s.calendar_timeline_scroll_nudge.get();
+            s.calendar_timeline_scroll_nudge.set(n2);
+            let tx2 = clamped + if n2 { 0.01 } else { 0.0 };
+            s.calendar_timeline_scroll_ref
+                .scroll_to(point(px(tx2), px(0.0)), animated);
+        }
+    });
+}
+
+fn timeline_x_for_date(cols: &[CalendarDay], target_date: &str, lead_one_day: bool) -> Option<f32> {
+    let idx = cols.iter().position(|d| d.date == target_date)?;
+    let aligned = if lead_one_day {
+        idx.saturating_sub(1)
+    } else {
+        idx
+    };
+    Some((aligned as f32) * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP))
+}
+
+fn timeline_default_anchor_date(s: State) -> String {
+    let today = s.calendar_today_date.get();
+    let cur_month = s.calendar_month.get();
+    if !today.is_empty() && !cur_month.is_empty() && today.starts_with(&cur_month) {
+        return today;
+    }
+    let sel = s.calendar_selected_date.get();
+    if !sel.is_empty() && !cur_month.is_empty() && sel.starts_with(&cur_month) {
+        return sel;
+    }
+    if cur_month.len() == 7 {
+        format!("{cur_month}-01")
+    } else {
+        String::new()
+    }
+}
+
+fn timeline_scroll_to_date(s: State, target_date: &str, lead_one_day: bool, animated: bool) -> bool {
+    let cols = calendar_timeline_columns(s);
+    if let Some(x) = timeline_x_for_date(&cols, target_date, lead_one_day) {
+        let ym: String = target_date.chars().take(7).collect();
+        if ym.len() == 7 {
+            s.calendar_timeline_visible_month.set(ym);
+        }
+        timeline_scroll_to_x(s, x, animated);
+        return true;
+    }
+    false
+}
+
+fn timeline_scroll_to_anchor(s: State, animated: bool) {
+    let anchor = s.calendar_timeline_anchor_date.get();
+    let target = if anchor.is_empty() {
+        timeline_default_anchor_date(s)
+    } else {
+        anchor
+    };
+    if target.is_empty() {
         return;
     }
-    if s.calendar_month_cache
-        .get()
-        .iter()
-        .any(|(m, days)| m == &target_ym && !days.is_empty())
-    {
+    let is_today_target = !s.calendar_today_date.get().is_empty()
+        && target == s.calendar_today_date.get();
+    let _ = timeline_scroll_to_date(s, &target, is_today_target, animated);
+}
+
+fn load_timeline_prev_month(s: State) {
+    let Some(target_ym) = calendar_timeline_prev_month(s) else {
+        return;
+    };
+    let token = s.token.get();
+    if token.is_empty() || s.calendar_timeline_loading_prev.get() {
         return;
     }
     let mut attempted = s.calendar_timeline_attempted.get();
-    if !explicit && attempted.iter().any(|m| m == &target_ym) {
+    if attempted.iter().any(|m| m == &target_ym) {
         return;
     }
-    if !attempted.iter().any(|m| m == &target_ym) {
-        attempted.push(target_ym.clone());
-        s.calendar_timeline_attempted.set(attempted);
-    }
-    s.calendar_timeline_loading_more.set(true);
+    attempted.push(target_ym.clone());
+    s.calendar_timeline_attempted.set(attempted);
+    s.calendar_timeline_loading_prev.set(true);
     let _ = spawn(async move {
         if let Ok(data) = api::fetch_calendar(&token, Some(target_ym.as_str()), false).await {
             let (days, month_days, month, _label, _today_date, _first_wd) =
@@ -909,26 +1016,72 @@ fn load_timeline_month_into_cache(s: State, target_ym: String, explicit: bool) {
             } else {
                 &days
             };
-            // Only append when the backend honored ?month= (older v1.0.9 servers ignore it).
+            // Only prepend when the backend honored ?month= (older v1.0.9 servers ignore it).
+            if month == target_ym && !effective.is_empty() {
+                let before_first = calendar_timeline_columns(s)
+                    .first()
+                    .map(|d| d.date.clone());
+                upsert_calendar_month_cache(s, &month, effective);
+                if s.calendar_mode.get() == "timeline" {
+                    let after_cols = calendar_timeline_columns(s);
+                    let added_cols = before_first
+                        .as_deref()
+                        .and_then(|first_date| {
+                            after_cols.iter().position(|d| d.date == first_date)
+                        })
+                        .unwrap_or(0);
+                    if !s.calendar_timeline_user_scrolled.get() {
+                        timeline_scroll_to_anchor(s, false);
+                    } else if added_cols > 0 {
+                        let shift = (added_cols as f32)
+                            * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP);
+                        let compensated = s.calendar_timeline_scroll_x.get() + shift;
+                        timeline_scroll_to_x(s, compensated, false);
+                    }
+                    // Wait one frame before unlocking so stale pre-compensation scroll events cannot re-trigger.
+                    let _ = nsh_core::element::next_frame().await;
+                }
+            }
+        }
+        s.calendar_timeline_loading_prev.set(false);
+    });
+}
+
+fn load_timeline_next_month(s: State) {
+    let Some(target_ym) = calendar_timeline_next_month(s) else {
+        return;
+    };
+    let token = s.token.get();
+    if token.is_empty() || s.calendar_timeline_loading_next.get() {
+        return;
+    }
+    let mut attempted = s.calendar_timeline_attempted.get();
+    if attempted.iter().any(|m| m == &target_ym) {
+        return;
+    }
+    attempted.push(target_ym.clone());
+    s.calendar_timeline_attempted.set(attempted);
+    s.calendar_timeline_loading_next.set(true);
+    let _ = spawn(async move {
+        if let Ok(data) = api::fetch_calendar(&token, Some(target_ym.as_str()), false).await {
+            let (days, month_days, month, _label, _today_date, _first_wd) =
+                normalize_calendar_payload(data);
+            let effective: &[CalendarDay] = if !month_days.is_empty() {
+                &month_days
+            } else {
+                &days
+            };
             if month == target_ym && !effective.is_empty() {
                 upsert_calendar_month_cache(s, &month, effective);
             }
         }
-        s.calendar_timeline_loading_more.set(false);
+        s.calendar_timeline_loading_next.set(false);
     });
 }
 
-fn ensure_timeline_next_month(s: State) {
-    let cur = s.calendar_month.get();
-    if let Some(next_ym) = shift_month_str(&cur, 1) {
-        load_timeline_month_into_cache(s, next_ym, false);
-    }
-}
-
-fn load_timeline_next_month(s: State, explicit: bool) {
-    if let Some(next_ym) = calendar_timeline_next_month(s) {
-        load_timeline_month_into_cache(s, next_ym, explicit);
-    }
+fn ensure_timeline_adjacent_months(s: State) {
+    load_timeline_prev_month(s);
+    load_timeline_next_month(s);
 }
 
 fn set_calendar_mode(s: State, mode: &'static str) {
@@ -941,7 +1094,11 @@ fn set_calendar_mode(s: State, mode: &'static str) {
     s.calendar_timeline_visible_month.set(String::new());
     let _ = Storage::set_item(CALENDAR_MODE_KEY, value);
     if value == "timeline" {
-        ensure_timeline_next_month(s);
+        let anchor = timeline_default_anchor_date(s);
+        s.calendar_timeline_anchor_date.set(anchor);
+        s.calendar_timeline_user_scrolled.set(false);
+        timeline_scroll_to_anchor(s, false);
+        ensure_timeline_adjacent_months(s);
     }
 }
 
@@ -1023,9 +1180,6 @@ fn load_home_calendar_month_with_date(
                             1
                         }
                     });
-                if month_changed {
-                    s.calendar_timeline_full.set(false);
-                }
                 s.calendar_timeline_visible_month.set(String::new());
                 s.calendar_days.set(days);
                 s.calendar_month_days.set(month_days);
@@ -1039,7 +1193,11 @@ fn load_home_calendar_month_with_date(
                 s.calendar_weekday.set(target_wd);
                 s.calendar_loaded.set(true);
                 if s.calendar_mode.get() == "timeline" {
-                    ensure_timeline_next_month(s);
+                    let anchor = timeline_default_anchor_date(s);
+                    s.calendar_timeline_anchor_date.set(anchor);
+                    s.calendar_timeline_user_scrolled.set(false);
+                    timeline_scroll_to_anchor(s, false);
+                    ensure_timeline_adjacent_months(s);
                 }
             }
             Err(err) => {
@@ -3569,53 +3727,71 @@ fn build_timeline_columns(
     anchor_month: &str,
     current_days: Vec<CalendarDay>,
     month_cache: &[(String, Vec<CalendarDay>)],
-    timeline_full: bool,
-) -> (Vec<CalendarDay>, bool) {
+) -> Vec<CalendarDay> {
     if current_days.is_empty() {
-        return (Vec::new(), false);
+        return Vec::new();
     }
-    let (mut result, has_earlier) = if let Some(today) = current_days.iter().find(|d| d.is_today) {
-        let week_start = (today.day_num - (today.weekday.clamp(1, 7) - 1)).max(1);
-        let earlier = current_days.iter().any(|d| d.day_num < week_start);
-        if earlier && !timeline_full {
-            let trimmed: Vec<CalendarDay> = current_days
-                .into_iter()
-                .filter(|d| d.day_num >= week_start)
-                .collect();
-            (trimmed, true)
-        } else {
-            (current_days, earlier)
-        }
-    } else {
-        (current_days, false)
-    };
-
+    let mut prev_chunks: Vec<&Vec<CalendarDay>> = Vec::new();
+    let mut next_chunks: Vec<&Vec<CalendarDay>> = Vec::new();
     if anchor_month.trim().len() == 7 {
-        let mut cursor = anchor_month.trim().to_string();
-        while let Some(next_ym) = shift_month_str(&cursor, 1) {
+        let mut back_cursor = anchor_month.trim().to_string();
+        while let Some(prev_ym) = shift_month_str(&back_cursor, -1) {
+            let Some((_, prev_days)) = month_cache
+                .iter()
+                .find(|(m, days)| m == &prev_ym && !days.is_empty())
+            else {
+                break;
+            };
+            prev_chunks.push(prev_days);
+            back_cursor = prev_ym;
+        }
+        prev_chunks.reverse();
+
+        let mut fwd_cursor = anchor_month.trim().to_string();
+        while let Some(next_ym) = shift_month_str(&fwd_cursor, 1) {
             let Some((_, next_days)) = month_cache
                 .iter()
                 .find(|(m, days)| m == &next_ym && !days.is_empty())
             else {
                 break;
             };
-            for day in next_days {
-                if !result.iter().any(|existing| existing.date == day.date) {
-                    result.push(day.clone());
-                }
-            }
-            cursor = next_ym;
+            next_chunks.push(next_days);
+            fwd_cursor = next_ym;
         }
     }
 
-    (result, has_earlier)
+    let mut result: Vec<CalendarDay> = Vec::with_capacity(
+        current_days.len()
+            + prev_chunks.iter().map(|c| c.len()).sum::<usize>()
+            + next_chunks.iter().map(|c| c.len()).sum::<usize>(),
+    );
+    for chunk in prev_chunks {
+        for day in chunk {
+            if !result.iter().any(|existing| existing.date == day.date) {
+                result.push(day.clone());
+            }
+        }
+    }
+    for day in current_days {
+        if !result.iter().any(|existing| existing.date == day.date) {
+            result.push(day);
+        }
+    }
+    for chunk in next_chunks {
+        for day in chunk {
+            if !result.iter().any(|existing| existing.date == day.date) {
+                result.push(day.clone());
+            }
+        }
+    }
+    result
 }
 
-fn calendar_timeline_columns(s: State) -> (Vec<CalendarDay>, bool) {
+fn calendar_timeline_columns(s: State) -> Vec<CalendarDay> {
     let days = calendar_effective_days(s);
     let anchor_month = s.calendar_month.get();
     let cache = s.calendar_month_cache.get();
-    build_timeline_columns(&anchor_month, days, &cache, s.calendar_timeline_full.get())
+    build_timeline_columns(&anchor_month, days, &cache)
 }
 
 fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement {
@@ -3985,7 +4161,6 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
 const TIMELINE_COLUMN_WIDTH: f32 = 164.0;
 const TIMELINE_COLUMN_GAP: f32 = 10.0;
 const TIMELINE_COLUMN_HEIGHT: f32 = 368.0;
-const TIMELINE_EDGE_CARD_WIDTH: f32 = 58.0;
 
 fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
     let short_date = calendar_day_short_date(&day);
@@ -3996,8 +4171,7 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
     };
     let is_today = day.is_today;
     let day_ym: String = day.date.chars().take(7).collect();
-    let is_cross_month_start =
-        day.day_num == 1 && !day_ym.is_empty() && day_ym != s.calendar_month.get();
+    let is_cross_month_start = day.day_num == 1 && !day_ym.is_empty();
     let cross_month_tag = if is_cross_month_start {
         month_short_cn(&day_ym)
     } else {
@@ -4283,7 +4457,23 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             .on_press(move || {
                                                 let base = calendar_displayed_month(s);
                                                 if let Some(prev) = shift_month_str(&base, -1) {
-                                                    load_home_calendar_month(s, Some(prev), false);
+                                                    if s.calendar_mode.get() == "timeline"
+                                                        && timeline_scroll_to_date(
+                                                            s,
+                                                            &format!("{prev}-01"),
+                                                            false,
+                                                            true,
+                                                        )
+                                                    {
+                                                        s.calendar_timeline_user_scrolled.set(true);
+                                                        load_timeline_prev_month(s);
+                                                    } else {
+                                                        load_home_calendar_month(
+                                                            s,
+                                                            Some(prev),
+                                                            false,
+                                                        );
+                                                    }
                                                 }
                                             })
                                             .child(
@@ -4304,7 +4494,11 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         } else {
                                             s.calendar_month_label.get()
                                         };
-                                        if s.calendar_loading.get() && !label.is_empty() {
+                                        let syncing = s.calendar_loading.get()
+                                            || (s.calendar_mode.get() == "timeline"
+                                                && (s.calendar_timeline_loading_prev.get()
+                                                    || s.calendar_timeline_loading_next.get()));
+                                        if syncing && !label.is_empty() {
                                             format!("{label} · 同步中")
                                         } else if !label.is_empty() {
                                             label
@@ -4332,7 +4526,23 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             .on_press(move || {
                                                 let base = calendar_displayed_month(s);
                                                 if let Some(next) = shift_month_str(&base, 1) {
-                                                    load_home_calendar_month(s, Some(next), false);
+                                                    if s.calendar_mode.get() == "timeline"
+                                                        && timeline_scroll_to_date(
+                                                            s,
+                                                            &format!("{next}-01"),
+                                                            false,
+                                                            true,
+                                                        )
+                                                    {
+                                                        s.calendar_timeline_user_scrolled.set(true);
+                                                        load_timeline_next_month(s);
+                                                    } else {
+                                                        load_home_calendar_month(
+                                                            s,
+                                                            Some(next),
+                                                            false,
+                                                        );
+                                                    }
                                                 }
                                             })
                                             .child(
@@ -4369,6 +4579,15 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             .on_press(move || {
                                                 let today = s.calendar_today_date.get();
                                                 let cur_month = s.calendar_month.get();
+                                                if s.calendar_mode.get() == "timeline"
+                                                    && !today.is_empty()
+                                                    && timeline_scroll_to_date(
+                                                        s, &today, true, true,
+                                                    )
+                                                {
+                                                    s.calendar_selected_date.set(today);
+                                                    return;
+                                                }
                                                 s.calendar_timeline_visible_month.set(String::new());
                                                 if !today.is_empty()
                                                     && !cur_month.is_empty()
@@ -4392,37 +4611,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                     .text_color(rgb(ACCENT_DARK)),
                                             )
                                     },
-                                ))
-                                .child(when(
-                                    move || {
-                                        s.calendar_mode.get() == "timeline"
-                                            && calendar_timeline_columns(s).1
-                                    },
-                                    move || {
-                                        view()
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x0f172a0e))
-                                            .active(|style| style.opacity(0.75))
-                                            .on_press(move || {
-                                                s.calendar_timeline_full
-                                                    .set(!s.calendar_timeline_full.get());
-                                            })
-                                            .child(
-                                                text(move || {
-                                                    if s.calendar_timeline_full.get() {
-                                                        "本周起"
-                                                    } else {
-                                                        "看全月"
-                                                    }
-                                                })
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(MUTED)),
-                                            )
-                                    },
-                                ))
+                                )),
                         ),
                 )
                 .child(when(
@@ -4598,7 +4787,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                     move || {
                         view()
                             .child(when(
-                                move || calendar_timeline_columns(s).0.is_empty(),
+                                move || calendar_timeline_columns(s).is_empty(),
                                 move || {
                                     glass_surface(
                                         view()
@@ -4615,34 +4804,28 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                 },
                             ))
                             .child(when(
-                                move || !calendar_timeline_columns(s).0.is_empty(),
+                                move || !calendar_timeline_columns(s).is_empty(),
                                 move || {
                                     scroll()
+                                        .element_ref(&s.calendar_timeline_scroll_ref)
                                         .horizontal()
                                         .scrollbar(false)
                                         .w_full()
                                         .h(px(TIMELINE_COLUMN_HEIGHT + 8.0))
                                         .on_scroll(move |ev: &ScrollEvent| {
-                                            let cols = calendar_timeline_columns(s).0;
+                                            let offset_x = ev.offset.x.0.max(0.0);
+                                            if (offset_x - s.calendar_timeline_scroll_x.get()).abs()
+                                                > 2.0
+                                            {
+                                                s.calendar_timeline_user_scrolled.set(true);
+                                            }
+                                            s.calendar_timeline_scroll_x.set(offset_x);
+
+                                            let cols = calendar_timeline_columns(s);
                                             if !cols.is_empty() {
-                                                let has_prev_btn =
-                                                    shift_month_str(&s.calendar_month.get(), -1)
-                                                        .map(|m| {
-                                                            is_month_within_calendar_bounds(s, &m)
-                                                        })
-                                                        .unwrap_or(false);
-                                                let prefix = 18.0
-                                                    + if has_prev_btn {
-                                                        TIMELINE_EDGE_CARD_WIDTH
-                                                            + TIMELINE_COLUMN_GAP
-                                                    } else {
-                                                        0.0
-                                                    };
                                                 let step =
                                                     TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP;
-                                                let idx = (((ev.offset.x.0 - prefix).max(0.0))
-                                                    / step)
-                                                    .floor()
+                                                let idx = ((offset_x + 40.0) / step).floor()
                                                     as usize;
                                                 let vis_col = cols
                                                     .get(idx)
@@ -4658,13 +4841,20 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                     }
                                                 }
                                             }
+
+                                            // Bidirectional auto-load when approaching either end.
+                                            if offset_x <= 420.0
+                                                && !s.calendar_timeline_loading_prev.get()
+                                            {
+                                                load_timeline_prev_month(s);
+                                            }
                                             let content_w = ev.content_size.width.0;
                                             let view_w = ev.size.width.0;
-                                            let offset_x = ev.offset.x.0;
                                             if content_w > 0.0
-                                                && offset_x + view_w + 360.0 >= content_w
+                                                && offset_x + view_w + 420.0 >= content_w
+                                                && !s.calendar_timeline_loading_next.get()
                                             {
-                                                load_timeline_next_month(s, false);
+                                                load_timeline_next_month(s);
                                             }
                                         })
                                         .child(
@@ -4673,67 +4863,8 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 .items_stretch()
                                                 .gap(px(TIMELINE_COLUMN_GAP))
                                                 .px(px(18.0))
-                                                .child(when(
-                                                    move || {
-                                                        shift_month_str(
-                                                            &s.calendar_month.get(),
-                                                            -1,
-                                                        )
-                                                        .map(|m| {
-                                                            is_month_within_calendar_bounds(s, &m)
-                                                        })
-                                                        .unwrap_or(false)
-                                                    },
-                                                    move || {
-                                                        view()
-                                                            .w(px(TIMELINE_EDGE_CARD_WIDTH))
-                                                            .h(px(TIMELINE_COLUMN_HEIGHT))
-                                                            .flex_shrink_0()
-                                                            .rounded(px(16.0))
-                                                            .bg(rgba(0xffffffb8))
-                                                            .border_1()
-                                                            .border_color(rgba(0x0f172a14))
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .gap(px(4.0))
-                                                            .active(|style| style.opacity(0.72))
-                                                            .on_press(move || {
-                                                                if let Some(prev) = shift_month_str(
-                                                                    &s.calendar_month.get(),
-                                                                    -1,
-                                                                ) {
-                                                                    load_home_calendar_month(
-                                                                        s,
-                                                                        Some(prev),
-                                                                        false,
-                                                                    );
-                                                                }
-                                                            })
-                                                            .child(
-                                                                text("‹")
-                                                                    .text_size(px(18.0))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(rgb(ACCENT_DARK)),
-                                                            )
-                                                            .child(
-                                                                text(move || {
-                                                                    shift_month_str(
-                                                                        &s.calendar_month.get(),
-                                                                        -1,
-                                                                    )
-                                                                    .map(|m| month_short_cn(&m))
-                                                                    .unwrap_or_else(|| {
-                                                                        String::from("上月")
-                                                                    })
-                                                                })
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(TEXT)),
-                                                            )
-                                                    },
-                                                ))
                                                 .child(each(
-                                                    move || calendar_timeline_columns(s).0,
+                                                    move || calendar_timeline_columns(s),
                                                     |day| {
                                                         let titles: String = day
                                                             .items
@@ -4751,54 +4882,6 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                     },
                                                     move |day, _| {
                                                         calendar_timeline_column(s, day.get())
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    move || {
-                                                        calendar_timeline_next_month(s).is_some()
-                                                    },
-                                                    move || {
-                                                        view()
-                                                            .w(px(TIMELINE_EDGE_CARD_WIDTH))
-                                                            .h(px(TIMELINE_COLUMN_HEIGHT))
-                                                            .flex_shrink_0()
-                                                            .rounded(px(16.0))
-                                                            .bg(rgba(0xffffffb8))
-                                                            .border_1()
-                                                            .border_color(rgba(0x0f172a14))
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .gap(px(4.0))
-                                                            .active(|style| style.opacity(0.72))
-                                                            .on_press(move || {
-                                                                load_timeline_next_month(s, true);
-                                                            })
-                                                            .child(
-                                                                text(move || {
-                                                                    if s.calendar_timeline_loading_more
-                                                                        .get()
-                                                                    {
-                                                                        String::from("…")
-                                                                    } else {
-                                                                        String::from("›")
-                                                                    }
-                                                                })
-                                                                .text_size(px(18.0))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(rgb(ACCENT_DARK)),
-                                                            )
-                                                            .child(
-                                                                text(move || {
-                                                                    calendar_timeline_next_month(s)
-                                                                        .map(|m| month_short_cn(&m))
-                                                                        .unwrap_or_else(|| {
-                                                                            String::from("下月")
-                                                                        })
-                                                                })
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(TEXT)),
-                                                            )
                                                     },
                                                 )),
                                         )
@@ -10429,15 +10512,17 @@ mod calendar_tests {
             (String::from("2027-04"), apr),
         ];
 
-        // Starting from 2027-01 with !timeline_full trims Jan before Mon Jan 11 and appends all of Feb.
-        let (cols, has_earlier) = build_timeline_columns("2027-01", jan.clone(), &cache, false);
-        assert!(has_earlier);
-        assert_eq!(cols.first().unwrap().date, "2027-01-11");
+        // Starting from 2027-01 stitches BOTH backward (Dec 2026) and forward (Feb 2027) across the year boundary!
+        let cols = build_timeline_columns("2027-01", jan, &cache);
+        assert_eq!(cols.first().unwrap().date, "2026-12-01");
         assert_eq!(cols.last().unwrap().date, "2027-02-28");
-        assert_eq!(cols.len(), 21 + 28);
+        assert_eq!(cols.len(), 31 + 31 + 28);
+        // Today (2027-01-15) sits at index 31 + 14 = 45; leading by 1 day aligns scroll to index 44.
+        let today_x = timeline_x_for_date(&cols, "2027-01-15", true).expect("today x");
+        assert_eq!(today_x, 44.0 * (TIMELINE_COLUMN_WIDTH + TIMELINE_COLUMN_GAP));
 
-        // Starting from 2026-12 stitches Dec -> Jan -> Feb across the year boundary!
-        let (cross_year, _) = build_timeline_columns("2026-12", dec, &cache, true);
+        // Gap at 2027-03 stops forward stitching cleanly at 2027-02.
+        let cross_year = build_timeline_columns("2026-12", dec, &cache);
         assert_eq!(cross_year.first().unwrap().date, "2026-12-01");
         assert_eq!(cross_year.last().unwrap().date, "2027-02-28");
         assert_eq!(cross_year.len(), 31 + 31 + 28);

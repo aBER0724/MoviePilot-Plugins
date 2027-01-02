@@ -106,6 +106,16 @@ function buildMockMonthCalendar(year, monthNum, firstWeekday, daysInMonth, today
 }
 
 const calendarByMonth = {
+  '2026-02': buildMockMonthCalendar(2026, 2, 7, 28, '2026-04-17', {
+    25: [
+      { title: '二月经典', year: '2026', type: '电影', media_source: 'themoviedb', media_id: '200101', number_of_seasons: null, poster: 'https://example.com/feb.jpg', backdrop: null, overview: '二月佳作。', vote: 8.3, release_date: '2026-02-25', episode_label: '' },
+    ],
+  }),
+  '2026-03': buildMockMonthCalendar(2026, 3, 7, 31, '2026-04-17', {
+    30: [
+      { title: '三月旧番', year: '2026', type: '电视剧', media_source: 'themoviedb', media_id: '300101', number_of_seasons: 1, poster: 'https://example.com/mar.jpg', backdrop: null, overview: '三月完结热剧。', vote: 8.6, release_date: '2026-03-30', episode_label: 'S1E12' },
+    ],
+  }),
   '2026-04': buildMockMonthCalendar(2026, 4, 3, 30, '2026-04-17', {
     17: [
       { title: '葬送的芙莉莲', year: '2023', type: '电视剧', media_source: 'themoviedb', media_id: '209867', number_of_seasons: 2, poster: 'https://example.com/frieren.jpg', backdrop: null, overview: '勇者一行人的旅途余韵。', vote: 8.9, release_date: '2026-04-17', episode_label: 'S1E08', my_subscribed: true },
@@ -578,18 +588,22 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03'), '月历点击日期查看当日排期')
   await press('19')
   await waitFor(() => pageText().includes('4月19日 · 周日') && pageText().includes('当天无更新'), '月历点击无更新日期显示当天无更新')
-  // Switch to Timeline view -> horizontal columns with 4月17日 (今天), 4月18日, 4月19日 (当天无更新),
-  // AND auto-prefetches + stitches next month (5月1日, 5月2日, 五月新番) seamlessly across the month boundary!
+  // Switch to Timeline view -> auto-prefetches BOTH prev month (3月) AND next month (5月),
+  // stitches 3月+4月+5月 (92 columns) seamlessly, and auto-scrolls to Today (4月16/17日)!
   await press('时间轴')
   await waitFor(
-    () => pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新') && pageText().includes('5月1日') && pageText().includes('5月2日') && pageText().includes('五月新番'),
-    '放送日历时间轴跨月无缝滚动视图',
+    () => pageText().includes('3月30日') && pageText().includes('三月旧番') && pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新') && pageText().includes('5月1日') && pageText().includes('5月2日') && pageText().includes('五月新番'),
+    '放送日历时间轴双向自动跨月无缝滚动视图',
   )
-  // Verify every timeline column card (populated and empty) shares the exact same uniform height (368px)
+  // Verify uniform column height (368px), 92 continuous columns, and initial scrollTo positioned at Today
+  let timelineScrollNode = null
   {
     const colHeights = new Set()
     let colCount = 0
     for (const n of flatten(page.data.root)) {
+      if (n.k === 'scroll' && n.h && Array.isArray(n.f) && Math.abs(n.f[3] - 376) < 2) {
+        timelineScrollNode = n
+      }
       if (Array.isArray(n.f) && n.f.length === 4) {
         const [, , w, h] = n.f
         if (Math.abs(w - 164) < 1 && h > 50) {
@@ -598,10 +612,27 @@ async function scrollNearBottom(stage) {
         }
       }
     }
-    assert(colCount >= 40, '时间轴跨月列数应包含 4月剩余+5月整月: ' + colCount)
+    assert.strictEqual(colCount, 31 + 30 + 31, '时间轴双向预加载应连续拼接 3月+4月+5月 共 92 列: ' + colCount)
     assert.deepStrictEqual([...colHeights], [368], '时间轴每日列卡片高度必须统一为 368px: ' + JSON.stringify([...colHeights]))
+    assert(timelineScrollNode && Array.isArray(timelineScrollNode.so), '时间轴应通过 scrollTo 自动定位到今天')
+    // Today (4月17日) is index 31 + 16 = 47; leading by 1 day -> index 46 -> 46 * 174 = 8004px
+    assert(Math.abs(timelineScrollNode.so[0] - 46 * 174) < 2, '时间轴初始 scrollTo 应定位到今天(约8004px): ' + JSON.stringify(timelineScrollNode.so))
   }
-  // Switch month to May -> fetches ?month=2026-05
+  // Simulate dragging near left edge (x=120) -> auto-loads Feb (2026-02) AND compensates scroll-left rightward!
+  app.scroll(timelineScrollNode.id, 120, 0)
+  await waitFor(
+    () => pageText().includes('2月25日') && pageText().includes('二月经典'),
+    '时间轴向左滑近边缘自动加载更早月份(2026-02)',
+  )
+  {
+    const updatedScroll = flatten(page.data.root).find(n => n.id === timelineScrollNode.id)
+    // 120 + 28 * 174 = 4992px
+    assert(updatedScroll && Array.isArray(updatedScroll.so) && Math.abs(updatedScroll.so[0] - (120 + 28 * 174)) < 2, '左插2月后应补偿 scroll-left 偏移避免跳动: ' + JSON.stringify(updatedScroll && updatedScroll.so))
+  }
+  // Return to Today, then test header › smooth jump to May
+  await press('今天')
+  await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '时间轴点击今天回到4月')
+  // Switch month to May -> smoothly scrolls to May (already stitched & requested ?month=2026-05)
   await press('›')
   await waitFor(() => pageText().includes('2026年5月') && pageText().includes('5月2日') && pageText().includes('五月新番'), '放送日历切换下月')
   assert(requests.some(r => r.path === '/api/media/calendar' && r.url.includes('month=2026-05')), '未请求 month=2026-05')
