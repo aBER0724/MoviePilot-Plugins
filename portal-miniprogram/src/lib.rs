@@ -2566,12 +2566,12 @@ fn glass_dark_card<T: Styled>(el: T) -> T {
 }
 
 fn choice_chip(
+    is_dk: bool,
     label: String,
     selected: Signal<String>,
     value: String,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let is_dk = dark();
     let p = palette(is_dk);
     let border_value = value.clone();
     let bg_value = value.clone();
@@ -8070,8 +8070,14 @@ fn subs_segment_button(
     label: impl Fn() -> String + 'static,
     badge_count: impl Fn() -> i64 + Clone + 'static,
 ) -> impl IntoElement {
-    let p = pal(s);
-    let inner_r = inner_radius(RAD_MD, SP_1);
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let inner_r = inner_radius(RAD_PILL, SP_1);
+    let active_bg = if dk {
+        p.accent_soft
+    } else {
+        p.surface_elevated
+    };
     let badge_show = badge_count.clone();
     view()
         .flex_1()
@@ -8091,7 +8097,7 @@ fn subs_segment_button(
         })
         .bg(move || {
             if s.subs_tab.get() == tab_value {
-                rgba(p.surface_elevated)
+                rgba(active_bg)
             } else {
                 rgba(0x00000000)
             }
@@ -9205,6 +9211,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                                                 let item = server.get();
                                                 let name = item.name.clone();
                                                 choice_chip(
+                                                    dk,
                                                     item.name.clone(),
                                                     s.selected_server,
                                                     item.name.clone(),
@@ -9229,6 +9236,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                                     .px(px(PAGE_X))
                                     .py(px(SP_1))
                                     .child(choice_chip(
+                                        dk,
                                         tr(l, "最近入库", "Recently Added").to_string(),
                                         s.selected_library,
                                         String::from("latest"),
@@ -9245,6 +9253,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                                             let server = s.selected_server.get();
                                             let name = item.name.clone();
                                             choice_chip(
+                                                dk,
                                                 name.clone(),
                                                 s.selected_library,
                                                 item.id.clone(),

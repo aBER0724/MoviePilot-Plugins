@@ -296,8 +296,7 @@ pub fn rating_inline(is_dark: bool, vote: f64) -> View {
 
 // ---------- Choice Controls: Segmented Control & Chips (Tip 020) ----------
 
-/// Track container for segmented controls.
-/// Outer radius `RAD_MD (12)`, padding `SP_1 (4)` -> concentric inner item radius `RAD_SM (8)`.
+/// Track container for segmented controls (concentric pill-in-pill).
 pub fn segment_track(is_dark: bool) -> View {
     let p = palette(is_dark);
     view()
@@ -305,13 +304,13 @@ pub fn segment_track(is_dark: bool) -> View {
         .items_center()
         .p(px(SP_1))
         .gap(px(SP_1))
-        .rounded(px(RAD_MD))
+        .rounded(px(RAD_PILL))
         .border_1()
         .border_color(rgba(p.border_subtle))
         .bg(rgba(p.surface_subtle))
 }
 
-/// Single option inside `segment_track`. Concentric radius = `inner_radius(RAD_MD, SP_1) = RAD_SM (8)`.
+/// Single option inside `segment_track`. Concentric pill radius = `inner_radius(RAD_PILL, SP_1) = RAD_PILL`.
 pub fn segment_item(
     is_dark: bool,
     label: impl Into<String>,
@@ -321,7 +320,12 @@ pub fn segment_item(
     on_press: impl Fn() + 'static,
 ) -> View {
     let p = palette(is_dark);
-    let inner_r = inner_radius(RAD_MD, SP_1);
+    let inner_r = inner_radius(RAD_PILL, SP_1);
+    let active_bg = if is_dark {
+        p.accent_soft
+    } else {
+        p.surface_elevated
+    };
     let mut item = view()
         .h(px(36.0))
         .px(px(SP_3))
@@ -340,7 +344,7 @@ pub fn segment_item(
         })
         .bg(move || {
             if active() {
-                rgba(p.surface_elevated)
+                rgba(active_bg)
             } else {
                 rgba(0x00000000)
             }

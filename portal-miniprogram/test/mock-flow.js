@@ -913,9 +913,17 @@ async function scrollNearBottom(stage) {
   findSearchIconButton()
 
   // Switch Appearance -> Dark Mode
+  {
+    const dockLight = flatten(page.data.root).find(n => n.dk)
+    assert(dockLight && dockLight.dk.dark === false, '浅色模式下 Dock 滑块应为浅色主题')
+  }
   await press('深色')
   await waitFor(() => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === '/assets/icons/kb-rotate-cw-line-dark.png'), '切换深色模式后图标应自动切换暗色变体')
   assert(navBarColors.some(c => c.backgroundColor === '#0B111C' && c.frontColor === '#ffffff'), '切换深色模式应同步微信导航栏为深色')
+  {
+    const dockDark = flatten(page.data.root).find(n => n.dk)
+    assert(dockDark && dockDark.dk.dark === true, '深色模式下 Dock 滑块 dk.dark 必须为 true，避免弹出刺眼白色浅色高亮')
+  }
   assertSaneFrames('profile-dark-mode')
 
   // Switch Language -> English

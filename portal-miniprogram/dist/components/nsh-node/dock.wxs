@@ -20,9 +20,9 @@ function pillStyle(x, sx, sy, lifted, dark, transition) {
   var shadow
   if (lifted) {
     if (dark) {
-      bg = 'linear-gradient(180deg, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.16) 55%, rgba(255,255,255,0.24) 100%)'
-      border = '1px solid rgba(255,255,255,0.58)'
-      shadow = '0 10px 26px rgba(0,0,0,0.44), inset 0 1.5px 1px rgba(255,255,255,0.64), inset 0 -1.5px 3px rgba(255,255,255,0.14)'
+      bg = 'linear-gradient(180deg, rgba(52,211,153,0.30) 0%, rgba(16,185,129,0.16) 55%, rgba(52,211,153,0.22) 100%)'
+      border = '1px solid rgba(52,211,153,0.52)'
+      shadow = '0 10px 26px rgba(0,0,0,0.50), 0 2px 10px rgba(16,185,129,0.18), inset 0 1px 1px rgba(255,255,255,0.20), inset 0 -1.5px 3px rgba(52,211,153,0.16)'
     } else {
       bg = 'linear-gradient(180deg, rgba(255,255,255,0.84) 0%, rgba(255,255,255,0.46) 52%, rgba(209,250,229,0.54) 100%)'
       border = '1px solid rgba(255,255,255,0.96)'
@@ -30,9 +30,9 @@ function pillStyle(x, sx, sy, lifted, dark, transition) {
     }
   } else {
     if (dark) {
-      bg = 'rgba(255,255,255,0.14)'
-      border = '1px solid rgba(255,255,255,0.22)'
-      shadow = '0 1px 3px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.24)'
+      bg = 'rgba(52,211,153,0.18)'
+      border = '1px solid rgba(52,211,153,0.32)'
+      shadow = '0 1px 4px rgba(0,0,0,0.34), inset 0 1px 0 rgba(255,255,255,0.12)'
     } else {
       bg = 'rgba(16,185,129,0.13)'
       border = '1px solid rgba(16,185,129,0.22)'
@@ -75,7 +75,7 @@ function onStart(e, ins) {
   if (pill) {
     pill.setStyle(pillStyle(idx * slotW, 1.07, 1.14, true, dk.dark, PILL_LIFT))
   }
-  setGlint(ins, 1)
+  setGlint(ins, dk.dark ? 0.32 : 1)
 }
 
 function onMove(e, ins) {
@@ -121,7 +121,7 @@ function onEnd(e, ins) {
   if (pill) {
     pill.setStyle(pillStyle(targetIdx * slotW, 1, 1, false, dk.dark, PILL_SPRING))
   }
-  setGlint(ins, 0.25)
+  setGlint(ins, dk.dark ? 0.10 : 0.25)
   ins.callMethod('onDockSelect', { index: targetIdx })
 }
 
@@ -135,7 +135,7 @@ function onCancel(e, ins) {
   if (pill) {
     pill.setStyle(pillStyle(dk.active * slotW, 1, 1, false, dk.dark, PILL_SPRING))
   }
-  setGlint(ins, 0.25)
+  setGlint(ins, dk.dark ? 0.10 : 0.25)
 }
 
 function onPropChange(newVal, oldVal, ins, instance) {
@@ -147,7 +147,7 @@ function onPropChange(newVal, oldVal, ins, instance) {
   var slotW = newVal.w / 4
   var transition = oldVal ? PILL_SPRING : PILL_NONE
   pill.setStyle(pillStyle(newVal.active * slotW, 1, 1, false, newVal.dark, transition))
-  setGlint(ins, 0.25)
+  setGlint(ins, newVal.dark ? 0.10 : 0.25)
 }
 
 module.exports = {

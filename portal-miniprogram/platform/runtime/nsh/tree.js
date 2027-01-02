@@ -390,10 +390,17 @@ class Tree {
       if (!isDockTrack(n)) return false
       this.dockId = id
       const pill = n.c[0]
+      const parent = this.nodes.get(this.parents.get(id))
+      const parentStyle = (parent && parent.s) || ''
+      const pillStyle = pill.s || ''
+      const isDark =
+        pillStyle.indexOf('52,211,153') >= 0 ||
+        pillStyle.indexOf('255,255,255') >= 0 ||
+        parentStyle.indexOf('20,31,46') >= 0
       const w = n.f[2] || 0
       const dk = {
-        active: parseDockActive(pill.s, w / 4),
-        dark: pill.s.indexOf('255,255,255') >= 0,
+        active: parseDockActive(pillStyle, w / 4),
+        dark: isDark,
         left: this.absX(id),
         w,
         h: n.f[3] || 0,
