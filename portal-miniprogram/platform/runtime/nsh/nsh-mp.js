@@ -449,6 +449,30 @@ function start(page, host = wxHost(), path = WASM_PATH) {
       storage_write(op, keyPtr, keyLen, valuePtr, valueLen) {
         const key = read(keyPtr, keyLen)
         const value = read(valuePtr, valueLen)
+        // Transient host bridge for copying external URLs without extending the WASM ABI.
+        if (op === 0 && key === '__nsh_clipboard__') {
+          try {
+            const payload = JSON.parse(value || '{}')
+            const data = typeof payload.text === 'string' ? payload.text : ''
+            const toast = typeof payload.toast === 'string' && payload.toast ? payload.toast : '已复制链接'
+            if (data && typeof wx !== 'undefined' && typeof wx.setClipboardData === 'function') {
+              wx.setClipboardData({
+                data,
+                success() {
+                  if (typeof wx.showToast === 'function') {
+                    wx.showToast({ title: toast, icon: 'none', duration: 2200 })
+                  }
+                },
+                fail() {
+                  if (typeof wx.showToast === 'function') {
+                    wx.showToast({ title: '复制失败，请重试', icon: 'none', duration: 2000 })
+                  }
+                },
+              })
+            }
+          } catch (_) {}
+          return
+        }
         if (op === 2) storage = {}
         else if (op === 1) delete storage[key]
         else storage[key] = value

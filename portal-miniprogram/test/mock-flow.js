@@ -10,6 +10,8 @@ let storage = {}
 let requests = []
 let errors = []
 let logs = []
+let copiedLinks = []
+let toasts = []
 
 const user = { username: 'aBER', server: '家里 Emby' }
 // Pre-seed seen history watermark = 500 so newer history items (501, 502) trigger unseen new-arrival badge/banner
@@ -169,6 +171,13 @@ global.wx = {
   },
   getStorageSync(key) { return storage[key] },
   setStorageSync(key, val) { storage[key] = val },
+  setClipboardData(opts) {
+    copiedLinks.push(opts.data)
+    if (opts && typeof opts.success === 'function') opts.success({})
+  },
+  showToast(opts) {
+    toasts.push(opts && opts.title ? opts.title : '')
+  },
   request(opts) {
     const url = new URL(opts.url)
     const p = url.pathname.replace('/api/v1/plugin/WechatSubscribe/portal', '')
@@ -231,7 +240,7 @@ global.wx = {
           media_id: mediaId,
           tmdb_id: Number(mediaId) || 209867,
           imdb_id: 'tt22248376',
-          douban_id: '',
+          douban_id: '35295405',
           poster: 'https://example.com/detail.jpg',
           backdrop: 'https://example.com/backdrop.jpg',
           vote: 8.9,
@@ -539,7 +548,22 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('葬送的芙莉莲'), '切回周五日历剧集')
   await pressContaining('葬送的芙莉莲')
   await waitFor(() => pageText().includes('葬送のフリーレン') && pageText().includes('Madhouse') && pageText().includes('主创团队') && pageText().includes('演员阵容') && pageText().includes('详细信息'), '日历进入详情页完整信息')
-  assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
+  assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376 ↗') && pageText().includes('豆瓣 35295405 ↗') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
+  // Tap IMDb, Douban, and TMDB chips to verify copy-link bridge + toast
+  await pressContaining('IMDb tt22248376')
+  await pressContaining('豆瓣 35295405')
+  await pressContaining('TMDB #209867')
+  assert.deepStrictEqual(
+    copiedLinks,
+    [
+      'https://www.imdb.com/title/tt22248376/',
+      'https://movie.douban.com/subject/35295405/',
+      'https://www.themoviedb.org/tv/209867',
+    ],
+    `点击外部 ID 应复制对应完整链接，实际为: ${JSON.stringify(copiedLinks)}`
+  )
+  assert(toasts.some(t => t.includes('IMDb')) && toasts.some(t => t.includes('豆瓣')) && toasts.some(t => t.includes('TMDB')), '复制链接后应弹出对应 Toast 提示')
+  assert(!JSON.stringify(storage).includes('__nsh_clipboard__'), '临时剪贴板指令不应写入持久化 storage')
   assert(pageText().includes('斋藤圭一郎') && pageText().includes('Director') && pageText().includes('种崎敦美') && pageText().includes('芙莉莲'), '主创团队与演员阵容未渲染')
   assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('linear-gradient(')), '详情页 Hero 背景应使用原生 CSS linear-gradient 平滑渐变')
   const detailGlassNodes = flatten(page.data.root).filter(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur('))

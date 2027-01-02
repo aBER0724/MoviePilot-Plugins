@@ -3583,6 +3583,46 @@ fn detail_hero_icon_button(
 
 
 
+fn copy_external_link(url: &str, toast: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "text": trimmed,
+        "toast": toast,
+    })
+    .to_string();
+    let _ = Storage::set_item("__nsh_clipboard__", payload);
+}
+
+fn imdb_external_url(imdb_id: &str) -> String {
+    format!("https://www.imdb.com/title/{}/", imdb_id.trim())
+}
+
+fn douban_external_url(douban_id: &str) -> String {
+    format!("https://movie.douban.com/subject/{}/", douban_id.trim())
+}
+
+fn tmdb_external_url(tmdb_id: i64, media_type: &str) -> String {
+    let kind = if media_type == "电视剧" || media_type.eq_ignore_ascii_case("tv") {
+        "tv"
+    } else {
+        "movie"
+    };
+    format!("https://www.themoviedb.org/{kind}/{tmdb_id}")
+}
+
+fn effective_tmdb_id(info: &ResolvedDetail) -> Option<i64> {
+    if let Some(tid) = info.tmdb_id.filter(|v| *v > 0) {
+        return Some(tid);
+    }
+    if info.media_source.eq_ignore_ascii_case("tmdb") {
+        return info.media_id.trim().parse::<i64>().ok().filter(|v| *v > 0);
+    }
+    None
+}
+
 fn detail_spec_row(label: &'static str, value: String) -> impl IntoElement {
     view()
         .flex_row()
@@ -4332,6 +4372,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                 || !info.tagline.trim().is_empty()
                                 || info.vote.is_some_and(|v| v > 0.0)
                                 || !info.imdb_id.trim().is_empty()
+                                || !info.douban_id.trim().is_empty()
                                 || !info.genres.is_empty()
                         },
                         move || {
@@ -4451,17 +4492,33 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     .px(px(8.0))
                                                     .py(px(3.0))
                                                     .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(rgba(0xfbbf2438))
                                                     .bg(rgba(0xfbbf2426))
+                                                    .on_press(move || {
+                                                        let info = resolve_detail(s);
+                                                        if let Some(tid) = effective_tmdb_id(&info) {
+                                                            copy_external_link(
+                                                                &tmdb_external_url(tid, &info.media_type),
+                                                                "已复制 TMDB 链接，粘贴到浏览器打开",
+                                                            );
+                                                        }
+                                                    })
                                                     .child(
                                                         text(move || {
                                                             let info = resolve_detail(s);
                                                             let score = vote_short(info.vote);
+                                                            let suffix = if effective_tmdb_id(&info).is_some() {
+                                                                " ↗"
+                                                            } else {
+                                                                ""
+                                                            };
                                                             if let Some(cnt) =
                                                                 info.vote_count.filter(|c| *c > 0)
                                                             {
-                                                                format!("TMDB {score} · {cnt} 评")
+                                                                format!("TMDB {score} · {cnt} 评{suffix}")
                                                             } else {
-                                                                format!("TMDB {score}")
+                                                                format!("TMDB {score}{suffix}")
                                                             }
                                                         })
                                                         .text_size(px(11.0))
@@ -4477,11 +4534,22 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     .px(px(8.0))
                                                     .py(px(3.0))
                                                     .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(rgba(0xf59e0b44))
                                                     .bg(rgba(0xf59e0b26))
+                                                    .on_press(move || {
+                                                        let imdb_id = resolve_detail(s).imdb_id;
+                                                        if !imdb_id.trim().is_empty() {
+                                                            copy_external_link(
+                                                                &imdb_external_url(&imdb_id),
+                                                                "已复制 IMDb 链接，粘贴到浏览器打开",
+                                                            );
+                                                        }
+                                                    })
                                                     .child(
                                                         text(move || {
                                                             format!(
-                                                                "IMDb {}",
+                                                                "IMDb {} ↗",
                                                                 resolve_detail(s).imdb_id
                                                             )
                                                         })
@@ -4498,11 +4566,22 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     .px(px(8.0))
                                                     .py(px(3.0))
                                                     .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(rgba(0x10b98144))
                                                     .bg(rgba(0x10b98126))
+                                                    .on_press(move || {
+                                                        let douban_id = resolve_detail(s).douban_id;
+                                                        if !douban_id.trim().is_empty() {
+                                                            copy_external_link(
+                                                                &douban_external_url(&douban_id),
+                                                                "已复制豆瓣链接，粘贴到浏览器打开",
+                                                            );
+                                                        }
+                                                    })
                                                     .child(
                                                         text(move || {
                                                             format!(
-                                                                "豆瓣 {}",
+                                                                "豆瓣 {} ↗",
                                                                 resolve_detail(s).douban_id
                                                             )
                                                         })
@@ -5356,6 +5435,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                 || info.runtime.is_some_and(|v| v > 0)
                                 || !info.status.trim().is_empty()
                                 || !info.imdb_id.trim().is_empty()
+                                || !info.douban_id.trim().is_empty()
                                 || info.tmdb_id.is_some()
                         },
                         move || {
@@ -5426,19 +5506,6 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         if !info.status.trim().is_empty() {
                                             rows.push(("播出状态", info.status));
                                         }
-                                        let mut ext_ids: Vec<String> = Vec::new();
-                                        if let Some(tid) = info.tmdb_id.filter(|v| *v > 0) {
-                                            ext_ids.push(format!("TMDB #{tid}"));
-                                        }
-                                        if !info.imdb_id.trim().is_empty() {
-                                            ext_ids.push(format!("IMDb {}", info.imdb_id));
-                                        }
-                                        if !info.douban_id.trim().is_empty() {
-                                            ext_ids.push(format!("豆瓣 {}", info.douban_id));
-                                        }
-                                        if !ext_ids.is_empty() {
-                                            rows.push(("外部编号", ext_ids.join(" · ")));
-                                        }
                                         rows
                                     },
                                     |(k, v)| format!("spec|{k}|{v}"),
@@ -5447,6 +5514,159 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         detail_spec_row(k, v)
                                     },
                                 ))
+                                .child(isolated(when(
+                                    move || {
+                                        let info = resolve_detail(s);
+                                        effective_tmdb_id(&info).is_some()
+                                            || !info.imdb_id.trim().is_empty()
+                                            || !info.douban_id.trim().is_empty()
+                                    },
+                                    move || {
+                                        view()
+                                            .flex_row()
+                                            .items_start()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .py(px(7.0))
+                                            .border_t_1()
+                                            .border_t_color(rgba(0xffffff12))
+                                            .child(
+                                                text("外部链接")
+                                                    .flex_shrink_0()
+                                                    .pt(px(2.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgba(0xffffff80)),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .justify_end()
+                                                    .gap(px(6.0))
+                                                    .child(when(
+                                                        move || {
+                                                            effective_tmdb_id(&resolve_detail(s))
+                                                                .is_some()
+                                                        },
+                                                        move || {
+                                                            view()
+                                                                .px(px(8.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .border_1()
+                                                                .border_color(rgba(0xfbbf2438))
+                                                                .bg(rgba(0xfbbf241e))
+                                                                .on_press(move || {
+                                                                    let info = resolve_detail(s);
+                                                                    if let Some(tid) =
+                                                                        effective_tmdb_id(&info)
+                                                                    {
+                                                                        copy_external_link(
+                                                                            &tmdb_external_url(
+                                                                                tid,
+                                                                                &info.media_type,
+                                                                            ),
+                                                                            "已复制 TMDB 链接，粘贴到浏览器打开",
+                                                                        );
+                                                                    }
+                                                                })
+                                                                .child(
+                                                                    text(move || {
+                                                                        let tid = effective_tmdb_id(
+                                                                            &resolve_detail(s),
+                                                                        )
+                                                                        .unwrap_or_default();
+                                                                        format!("TMDB #{tid} ↗")
+                                                                    })
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0xfcd34d)),
+                                                                )
+                                                        },
+                                                    ))
+                                                    .child(when(
+                                                        move || {
+                                                            !resolve_detail(s)
+                                                                .imdb_id
+                                                                .trim()
+                                                                .is_empty()
+                                                        },
+                                                        move || {
+                                                            view()
+                                                                .px(px(8.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .border_1()
+                                                                .border_color(rgba(0xf59e0b44))
+                                                                .bg(rgba(0xf59e0b1e))
+                                                                .on_press(move || {
+                                                                    let imdb_id =
+                                                                        resolve_detail(s).imdb_id;
+                                                                    if !imdb_id.trim().is_empty() {
+                                                                        copy_external_link(
+                                                                            &imdb_external_url(
+                                                                                &imdb_id,
+                                                                            ),
+                                                                            "已复制 IMDb 链接，粘贴到浏览器打开",
+                                                                        );
+                                                                    }
+                                                                })
+                                                                .child(
+                                                                    text(move || {
+                                                                        format!(
+                                                                            "IMDb {} ↗",
+                                                                            resolve_detail(s)
+                                                                                .imdb_id
+                                                                        )
+                                                                    })
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0xfde68a)),
+                                                                )
+                                                        },
+                                                    ))
+                                                    .child(when(
+                                                        move || {
+                                                            !resolve_detail(s)
+                                                                .douban_id
+                                                                .trim()
+                                                                .is_empty()
+                                                        },
+                                                        move || {
+                                                            view()
+                                                                .px(px(8.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .border_1()
+                                                                .border_color(rgba(0x10b98144))
+                                                                .bg(rgba(0x10b9811e))
+                                                                .on_press(move || {
+                                                                    let douban_id =
+                                                                        resolve_detail(s).douban_id;
+                                                                    if !douban_id.trim().is_empty() {
+                                                                        copy_external_link(
+                                                                            &douban_external_url(
+                                                                                &douban_id,
+                                                                            ),
+                                                                            "已复制豆瓣链接，粘贴到浏览器打开",
+                                                                        );
+                                                                    }
+                                                                })
+                                                                .child(
+                                                                    text(move || {
+                                                                        format!(
+                                                                            "豆瓣 {} ↗",
+                                                                            resolve_detail(s)
+                                                                                .douban_id
+                                                                        )
+                                                                    })
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0x6ee7b7)),
+                                                                )
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                )))
                         },
                     )),
             ),
