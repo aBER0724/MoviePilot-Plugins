@@ -52,6 +52,11 @@ pub struct User {
     pub username: String,
     pub server: String,
     pub wechat_linked: bool,
+    pub emby_bound: bool,
+    pub emby_source: String,
+    pub can_unbind_emby: bool,
+    pub avatar: Option<String>,
+    pub emby_servers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -411,6 +416,26 @@ pub async fn logout(token: &str) -> Result<Value, ApiError> {
 
 pub async fn me(token: &str) -> Result<User, ApiError> {
     request(Some(token), "/api/me", "GET", None).await
+}
+
+pub async fn bind_emby(
+    token: &str,
+    username: &str,
+    password: &str,
+    server: Option<&str>,
+) -> Result<User, ApiError> {
+    let mut payload = json!({
+        "username": username,
+        "password": password,
+    });
+    if let Some(srv) = server.map(str::trim).filter(|value| !value.is_empty()) {
+        payload["server"] = json!(srv);
+    }
+    request(Some(token), "/api/me/emby/bind", "POST", Some(payload)).await
+}
+
+pub async fn unbind_emby(token: &str) -> Result<User, ApiError> {
+    request(Some(token), "/api/me/emby/unbind", "POST", Some(json!({}))).await
 }
 
 pub async fn fetch_subscriptions(

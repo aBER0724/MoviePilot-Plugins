@@ -14,7 +14,15 @@ let copiedLinks = []
 let toasts = []
 let navBarColors = []
 
-const user = { username: 'aBER', server: '家里 Emby' }
+let user = {
+  username: 'aBER',
+  server: '家里 Emby',
+  emby_bound: true,
+  emby_source: 'wizarr',
+  can_unbind_emby: true,
+  avatar: null,
+  emby_servers: ['家里 Emby', '备用 Emby'],
+}
 // Pre-seed seen history watermark = 500 so newer history items (501, 502) trigger unseen new-arrival badge/banner
 storage.__nsh_app_storage__ = JSON.stringify({ emby_portal_subs_history_seen: '500' })
 const allHistorySubs = [
@@ -246,6 +254,33 @@ global.wx = {
       return respond(opts, 200, { success: true, data: { unlinked: true } })
     }
     if (p === '/api/me') return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: 'ok' })
+    if (p === '/api/me/emby/bind') {
+      if (payload && payload.username === 'aber_new' && payload.password === 'goodpass') {
+        user = {
+          username: 'AberEmby',
+          server: payload.server || '家里 Emby',
+          emby_bound: true,
+          emby_source: 'manual',
+          can_unbind_emby: true,
+          avatar: 'https://example.com/emby-avatar.jpg',
+          emby_servers: ['家里 Emby', '备用 Emby'],
+        }
+        return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: '已绑定 Emby 账号 AberEmby' })
+      }
+      return respond(opts, 422, { success: false, data: null, message: 'Emby 用户名或密码错误，请检查后重试' })
+    }
+    if (p === '/api/me/emby/unbind') {
+      user = {
+        username: '已授权用户',
+        server: '',
+        emby_bound: false,
+        emby_source: '',
+        can_unbind_emby: false,
+        avatar: null,
+        emby_servers: ['家里 Emby', '备用 Emby'],
+      }
+      return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: '已解除 Emby 账号绑定' })
+    }
     if (p === '/api/subscriptions/history') {
       const pageNum = Number(url.searchParams.get('page') || '1')
       const countNum = Number(url.searchParams.get('count') || '20')
@@ -476,7 +511,7 @@ function assertSaneFrames(stage, { expectPoster = false } = {}) {
           assert(w >= 10 && w <= 40 && h >= 10 && h <= 40, `${stage}: 图标尺寸异常 ${w}x${h} src=${n.im.src}`)
           assert(fs.existsSync(path.join(project, n.im.src)), `${stage}: 图标文件缺失 ${n.im.src}`)
         } else {
-          assert(w >= 40 && w <= 420 && h >= 60 && h <= 420, `${stage}: 图片尺寸异常 ${w}x${h} src=${n.im.src}`)
+          assert(w >= 40 && w <= 420 && h >= 40 && h <= 420, `${stage}: 图片尺寸异常 ${w}x${h} src=${n.im.src}`)
           if (w >= 95) posterImages++
         }
       }
@@ -932,11 +967,39 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('热门影视') && pageText().includes('放送日历'), '搜索页返回上一页首页')
   console.log('SUCCESS search & subscribe')
 
-  // 6. Profile: Dark Mode toggle, Chinese/English i18n toggle, inline Sign Out confirmation, WeChat unlink & failover
+  // 6. Profile: Emby account bind/unbind with real avatar, Dark Mode toggle, Chinese/English i18n toggle, Sign Out
   await press('我的')
-  await waitFor(() => pageText().includes('退出登录') && pageText().includes('我的订阅') && pageText().includes('22') && pageText().includes('显示与语言'), '我的页面与显示设置')
+  await waitFor(() => pageText().includes('退出登录') && pageText().includes('我的订阅') && pageText().includes('22') && pageText().includes('Emby 账号绑定'), '我的页面与 Emby 绑定卡片')
   assertDockSliderAt(3, 'profile')
   findSearchIconButton()
+
+  // Unbind Emby account -> falls back to allowlist profile
+  await press('解除绑定')
+  await waitFor(() => pageText().includes('确认解除') && pageText().includes('取消'), '解除 Emby 绑定应弹出内联确认')
+  await press('确认解除')
+  await waitFor(() => pageText().includes('已授权用户') && pageText().includes('白名单授权') && pageText().includes('绑定 Emby 账号'), '解绑 Emby 后应恢复为白名单授权并显示绑定入口')
+
+  // Open Emby bind form, verify masked password input, wrong password error, then successful bind with avatar
+  await press('绑定 Emby 账号')
+  await waitFor(() => pageText().includes('验证并绑定') && pageText().includes('备用 Emby'), '展开 Emby 账号验证表单及服务器选择')
+  await press('备用 Emby')
+  const profileInputs = flatten(page.data.root).filter(n => n.k === 'input')
+  assert.strictEqual(profileInputs.length, 2, `Emby 绑定表单应包含用户名和密码两个输入框，实际: ${profileInputs.length}`)
+  assert.strictEqual(profileInputs[1].in && profileInputs[1].in.pw, true, 'Emby 密码框必须启用 masked/password 隐藏输入')
+  app.text(profileInputs[0].id, 'onChangeText', 'aber_new')
+  app.text(profileInputs[1].id, 'onChangeText', 'badpass')
+  await sleep(20)
+  await press('验证并绑定')
+  await waitFor(() => pageText().includes('Emby 用户名或密码错误'), '密码错误应在表单下方提示且不退出登录')
+  app.text(profileInputs[1].id, 'onChangeText', 'goodpass')
+  await sleep(20)
+  await press('验证并绑定')
+  await waitFor(() => pageText().includes('AberEmby') && pageText().includes('备用 Emby') && pageText().includes('Emby 账号验证绑定') && !pageText().includes('验证并绑定'), '验证通过后应同步真实用户名、服务器、验证方式并收起表单')
+  assert(
+    flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === 'https://example.com/emby-avatar.jpg'),
+    '绑定成功后「我的」页头像应渲染真实 Emby 头像图片',
+  )
+  assertSaneFrames('profile-emby-bound')
 
   // Switch Appearance -> Dark Mode
   {

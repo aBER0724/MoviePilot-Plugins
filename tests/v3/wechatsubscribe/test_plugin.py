@@ -1269,7 +1269,13 @@ def test_portal_login_session_and_logout(monkeypatch) -> None:
     )
     assert response.status_code == 200
     payload = json.loads(response.body)
-    assert payload["data"]["user"] == {"username": "alice", "server": "Emby"}
+    assert payload["data"]["user"] == {
+        "username": "alice",
+        "server": "Emby",
+        "emby_bound": True,
+        "emby_source": "wizarr",
+        "can_unbind_emby": True,
+    }
     token = payload["data"]["token"]
     headers = {"authorization": f"Bearer {token}"}
 
@@ -2896,3 +2902,177 @@ def test_portal_trending_showing_douban_poster_variants(monkeypatch) -> None:
     assert decoded[0] == "https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg"
     assert decoded[1] == "https://image.tmdb.org/t/p/w500/tmdb_rel.jpg"
     assert decoded[2] == "https://img2.doubanio.com/p3.jpg"
+
+
+def test_portal_emby_bind_unbind_and_wizarr_protection(monkeypatch) -> None:
+    """白名单用户可通过 Emby 账号密码验证绑定/解绑，绝不保存密码且不受 Wizarr 同步覆盖。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, store = _portal_plugin(monkeypatch, identities={})
+    plugin._openids = {"openid-wl"}
+    plugin._emby_auto_authorize = True
+
+    class _FakeConf:
+        def __init__(self, name: str, stype: str, host: str, apikey: str) -> None:
+            self.name = name
+            self.type = stype
+            self.enabled = True
+            self.config = {"host": host, "apikey": apikey}
+
+    class _FakeHelper:
+        def get_configs(self):
+            return {
+                "HomeEmby": _FakeConf("HomeEmby", "emby", "http://emby.local:8096", "secret-key-1"),
+                "BackupEmby": _FakeConf("BackupEmby", "emby", "https://emby2.local", "secret-key-2"),
+            }
+
+    monkeypatch.setattr(plugin_module, "MediaServerHelper", lambda: _FakeHelper())
+
+    auth_calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict) -> None:
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class _FakeRequestUtils:
+        def __init__(self, headers=None, timeout=None, **_kwargs) -> None:
+            self.headers = headers or {}
+            self.timeout = timeout
+
+        def post_res(self, url: str, json=None, allow_redirects=False):
+            auth_calls.append((url, dict(self.headers), dict(json or {})))
+            if (json or {}).get("Username") == "aber" and (json or {}).get("Pw") == "s3cr3t!":
+                return _FakeResp(
+                    200,
+                    {
+                        "User": {
+                            "Name": "AberReal",
+                            "Id": "u-42",
+                            "PrimaryImageTag": "tag-999",
+                        },
+                        "AccessToken": "emby-temp-token-must-not-be-saved",
+                    },
+                )
+            return _FakeResp(401, {"Message": "Invalid username or password"})
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _FakeRequestUtils)
+
+    # 1) 白名单用户登录，初始未绑定 Emby，且 payload 带出可选服务器列表
+    token = _portal_token(plugin, openid="openid-wl")
+    headers = {"authorization": f"Bearer {token}"}
+    me0 = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=headers)))
+    assert me0.status_code == 200
+    me0_data = json.loads(me0.body)["data"]
+    assert me0_data["username"] == "已授权用户"
+    assert me0_data.get("emby_bound") is None
+    assert me0_data["emby_servers"] == ["HomeEmby", "BackupEmby"]
+
+    # 2) 错误密码返回 422（不与门户会话失效 401 混淆）
+    bad = asyncio.run(
+        plugin.api_portal_emby_bind(
+            _PortalRequest(
+                "POST",
+                headers=headers,
+                body={"username": "aber", "password": "wrong", "server": "HomeEmby"},
+            )
+        )
+    )
+    assert bad.status_code == 422
+    assert "用户名或密码错误" in json.loads(bad.body)["message"]
+
+    # 3) 正确账号密码验证并绑定，返回真实 Emby 用户名、服务器与签名代理头像
+    ok = asyncio.run(
+        plugin.api_portal_emby_bind(
+            _PortalRequest(
+                "POST",
+                headers=headers,
+                body={"username": "aber", "password": "s3cr3t!", "server": "HomeEmby"},
+            )
+        )
+    )
+    assert ok.status_code == 200
+    bound = json.loads(ok.body)["data"]
+    assert bound["username"] == "AberReal"
+    assert bound["server"] == "HomeEmby"
+    assert bound["emby_bound"] is True
+    assert bound["emby_source"] == "manual"
+    assert bound["can_unbind_emby"] is True
+    assert bound["avatar"].startswith("/api/v1/plugin/WechatSubscribe/portal/image?u=")
+
+    # 解码签名头像 URL，确认不包含 API Key 且指向正确 Emby 头像地址
+    u_param = parse_qs(urlparse(bound["avatar"]).query)["u"][0]
+    raw_avatar = base64.urlsafe_b64decode(
+        (u_param + "=" * (-len(u_param) % 4)).encode("ascii")
+    ).decode("utf-8")
+    assert raw_avatar == "http://emby.local:8096/emby/Users/u-42/Images/Primary?tag=tag-999&maxHeight=200&quality=90"
+    assert "secret-key-1" not in raw_avatar
+
+    # 确认密码与 Emby AccessToken 绝未落盘
+    serialized_store = json.dumps(store, ensure_ascii=False)
+    assert "s3cr3t!" not in serialized_store
+    assert "emby-temp-token-must-not-be-saved" not in serialized_store
+
+    # 4) 后续 /portal/api/me 立即返回最新身份与头像
+    me1 = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=headers)))
+    assert me1.status_code == 200
+    me1_data = json.loads(me1.body)["data"]
+    assert me1_data["username"] == "AberReal"
+    assert me1_data["server"] == "HomeEmby"
+    assert me1_data["avatar"] == bound["avatar"]
+
+    # 5) Wizarr 同步时即使 Emby 用户不在 Wizarr 列表中，手动绑定记录也不会被删除或覆盖
+    monkeypatch.setattr(plugin, "_wizarr_get", lambda _path: ({"invitations": []}, None))
+    plugin._sync_emby_identities(
+        users=[{"id": "w-1", "username": "other-user", "server": "HomeEmby"}],
+    )
+    assert store["emby_identities"]["openid-wl"]["username"] == "AberReal"
+    assert store["emby_identities"]["openid-wl"]["source"] == "manual"
+
+    # 6) 白名单用户解绑后平滑回退到白名单身份，会话保持有效
+    unbind = asyncio.run(
+        plugin.api_portal_emby_unbind(_PortalRequest("POST", headers=headers, body={}))
+    )
+    assert unbind.status_code == 200
+    after_unbind = json.loads(unbind.body)["data"]
+    assert after_unbind["username"] == "已授权用户"
+    assert after_unbind.get("emby_bound") is None
+    assert after_unbind.get("avatar") is None
+    assert "openid-wl" not in store.get("emby_identities", {})
+
+    # 7) 非白名单用户仅靠 Emby 授权时，不允许直接解绑以防自锁，但可更换账号
+    store["emby_identities"] = {
+        "openid-emby-only": {
+            "openid": "openid-emby-only",
+            "username": "old_user",
+            "server": "HomeEmby",
+            "source": "wizarr",
+        }
+    }
+    token2 = _portal_token(plugin, openid="openid-emby-only")
+    headers2 = {"authorization": f"Bearer {token2}"}
+    me2 = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=headers2)))
+    me2_data = json.loads(me2.body)["data"]
+    assert me2_data["emby_bound"] is True
+    assert me2_data.get("can_unbind_emby") is None
+
+    blocked_unbind = asyncio.run(
+        plugin.api_portal_emby_unbind(_PortalRequest("POST", headers=headers2, body={}))
+    )
+    assert blocked_unbind.status_code == 400
+    assert "无法直接解绑" in json.loads(blocked_unbind.body)["message"]
+
+    rebind = asyncio.run(
+        plugin.api_portal_emby_bind(
+            _PortalRequest(
+                "POST",
+                headers=headers2,
+                body={"username": "aber", "password": "s3cr3t!", "server": "HomeEmby"},
+            )
+        )
+    )
+    assert rebind.status_code == 200
+    assert json.loads(rebind.body)["data"]["username"] == "AberReal"

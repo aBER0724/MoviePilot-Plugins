@@ -10744,8 +10744,30 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
 // ---------- Profile screen ----------
 
 fn is_real_emby_user(user: &User) -> bool {
+    if user.emby_bound {
+        return true;
+    }
     let name = user.username.trim();
     !name.is_empty() && name != "已授权用户"
+}
+
+fn current_user_avatar_url(s: State) -> Option<String> {
+    s.user
+        .get()
+        .and_then(|user| api::image_url(user.avatar.as_deref()))
+}
+
+fn available_emby_servers(s: State) -> Vec<String> {
+    if let Some(user) = s.user.get() {
+        if !user.emby_servers.is_empty() {
+            return user.emby_servers;
+        }
+    }
+    s.emby_servers
+        .get()
+        .into_iter()
+        .map(|server| server.name)
+        .collect()
 }
 
 fn resolved_server_name(s: State) -> String {
@@ -10755,15 +10777,444 @@ fn resolved_server_name(s: State) -> String {
             return server.to_owned();
         }
     }
-    let servers = s.emby_servers.get();
+    let servers = available_emby_servers(s);
     if !servers.is_empty() {
-        return servers
-            .into_iter()
-            .map(|server| server.name)
-            .collect::<Vec<_>>()
-            .join(" / ");
+        return servers.join(" / ");
     }
     String::new()
+}
+
+fn emby_account_card(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
+    let form_open = signal(false);
+    let confirming_unbind = signal(false);
+    let busy = signal(false);
+    let emby_username = signal(String::new());
+    let emby_password = signal(String::new());
+    let selected_srv = signal(String::new());
+    let error = signal(String::new());
+
+
+    let open_bind_form = move || {
+        if busy.get() {
+            return;
+        }
+        let servers = available_emby_servers(s);
+        let current_srv = s
+            .user
+            .get()
+            .map(|u| u.server.trim().to_owned())
+            .unwrap_or_default();
+        if !current_srv.is_empty() && (servers.is_empty() || servers.iter().any(|n| n == &current_srv)) {
+            selected_srv.set(current_srv);
+        } else if let Some(first) = servers.first() {
+            selected_srv.set(first.clone());
+        } else {
+            selected_srv.set(String::new());
+        }
+        emby_username.set(String::new());
+        emby_password.set(String::new());
+        error.set(String::new());
+        confirming_unbind.set(false);
+        form_open.set(true);
+    };
+
+    let close_bind_form = move || {
+        if busy.get() {
+            return;
+        }
+        emby_password.set(String::new());
+        error.set(String::new());
+        form_open.set(false);
+    };
+
+    let submit_bind = move || {
+        if busy.get() {
+            return;
+        }
+        let username = emby_username.get().trim().to_owned();
+        let password = emby_password.get();
+        if username.is_empty() {
+            error.set(tr(l, "请输入 Emby 用户名", "Please enter your Emby username").to_owned());
+            return;
+        }
+        let token = s.token.get();
+        if token.is_empty() {
+            return;
+        }
+        let srv = selected_srv.get().trim().to_owned();
+        busy.set(true);
+        error.set(String::new());
+        spawn_app(async move {
+            let srv_opt = if srv.is_empty() { None } else { Some(srv.as_str()) };
+            match api::bind_emby(&token, &username, &password, srv_opt).await {
+                Ok(updated) => {
+                    let display_name = updated.username.clone();
+                    s.user.set(Some(updated));
+                    emby_username.try_set(String::new());
+                    emby_password.try_set(String::new());
+                    form_open.try_set(false);
+                    confirming_unbind.try_set(false);
+                    error.try_set(String::new());
+                    let msg = match l {
+                        Locale::Zh => format!("已绑定 Emby 账号 {display_name}"),
+                        Locale::En => format!("Linked Emby account {display_name}"),
+                    };
+                    show_toast(s, ToastTone::Success, msg);
+                }
+                Err(err) if err.unauthorized => {
+                    handle_unauthorized(s, err);
+                }
+                Err(err) => {
+                    error.try_set(err.message.clone());
+                    show_toast(s, ToastTone::Error, err.message);
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+        .gap(px(SP_3))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_2))
+                        .child(kubai_icon_filled(IconName::User, 16.0, IconTone::Accent, dk))
+                        .child(
+                            text(tr(l, "Emby 账号绑定", "Emby Account"))
+                                .text_size(px(TEXT_BASE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text_primary)),
+                        ),
+                )
+                .child(when(
+                    move || s.user.get().as_ref().is_some_and(is_real_emby_user),
+                    move || status_badge(dk, tr(l, "已绑定", "Linked"), BadgeTone::Accent),
+                ))
+                .child(when(
+                    move || !s.user.get().as_ref().is_some_and(is_real_emby_user),
+                    move || status_badge(dk, tr(l, "未绑定", "Not Linked"), BadgeTone::Neutral),
+                )),
+        )
+        .child(when(
+            move || !form_open.get(),
+            move || {
+                view()
+                    .gap(px(SP_3))
+                    .child(
+                        text(move || {
+                            if let Some(user) = s.user.get().filter(is_real_emby_user) {
+                                let srv = user.server.trim();
+                                match (l, srv.is_empty()) {
+                                    (Locale::Zh, false) => {
+                                        format!("当前已绑定 {}（{}），已同步个人用户名与头像。", user.username, srv)
+                                    }
+                                    (Locale::Zh, true) => {
+                                        format!("当前已绑定 Emby 账号 {}。", user.username)
+                                    }
+                                    (Locale::En, false) => {
+                                        format!("Linked as {} ({}). Profile name and avatar synced.", user.username, srv)
+                                    }
+                                    (Locale::En, true) => {
+                                        format!("Linked as Emby user {}.", user.username)
+                                    }
+                                }
+                            } else {
+                                tr(
+                                    l,
+                                    "输入你的 Emby 用户名与密码实时验证身份，同步真实用户名和头像（密码不会被保存）。",
+                                    "Verify your Emby username and password to sync your real username and avatar. Password is never stored.",
+                                )
+                                .to_owned()
+                            }
+                        })
+                        .text_size(px(TEXT_SM))
+                        .line_height(px(18.0))
+                        .text_color(rgb(p.text_muted)),
+                    )
+                    .child(when(
+                        move || !s.user.get().as_ref().is_some_and(is_real_emby_user),
+                        move || {
+                            action_button(
+                                dk,
+                                tr(l, "绑定 Emby 账号", "Link Emby Account"),
+                                None,
+                                ButtonVariant::Primary,
+                                true,
+                                open_bind_form,
+                            )
+                            .w_full()
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            s.user.get().as_ref().is_some_and(is_real_emby_user)
+                                && !confirming_unbind.get()
+                        },
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_2))
+                                .child(
+                                    action_button(
+                                        dk,
+                                        tr(l, "更换账号", "Switch Account"),
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        true,
+                                        open_bind_form,
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(when(
+                                    move || s.user.get().is_some_and(|u| u.can_unbind_emby),
+                                    move || {
+                                        action_button(
+                                            dk,
+                                            tr(l, "解除绑定", "Unlink"),
+                                            None,
+                                            ButtonVariant::Danger,
+                                            true,
+                                            move || {
+                                                if !busy.get() {
+                                                    error.set(String::new());
+                                                    confirming_unbind.set(true);
+                                                }
+                                            },
+                                        )
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || confirming_unbind.get(),
+                        move || {
+                            confirm_panel(
+                                dk,
+                                tr(
+                                    l,
+                                    "解除后将恢复为白名单授权身份，不影响已添加的个人订阅。",
+                                    "Unlinking returns your profile to allowlist mode without removing your subscriptions.",
+                                ),
+                                tr(l, "确认解除", "Unlink"),
+                                tr(l, "取消", "Cancel"),
+                                busy.get(),
+                                move || {
+                                    if !busy.get() {
+                                        confirming_unbind.set(false);
+                                        error.set(String::new());
+                                    }
+                                },
+                                move || {
+                                    if busy.get() {
+                                        return;
+                                    }
+                                    let token = s.token.get();
+                                    if token.is_empty() {
+                                        return;
+                                    }
+                                    busy.set(true);
+                                    error.set(String::new());
+                                    spawn_app(async move {
+                                        match api::unbind_emby(&token).await {
+                                            Ok(updated) => {
+                                                s.user.set(Some(updated));
+                                                confirming_unbind.try_set(false);
+                                                error.try_set(String::new());
+                                                show_toast(
+                                                    s,
+                                                    ToastTone::Success,
+                                                    tr(l, "已解除 Emby 账号绑定", "Emby account unlinked"),
+                                                );
+                                            }
+                                            Err(err) if err.unauthorized => {
+                                                handle_unauthorized(s, err);
+                                            }
+                                            Err(err) => {
+                                                error.try_set(err.message.clone());
+                                                show_toast(s, ToastTone::Error, err.message);
+                                            }
+                                        }
+                                        busy.try_set(false);
+                                    });
+                                },
+                            )
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || form_open.get(),
+            move || {
+                view()
+                    .gap(px(SP_3))
+                    .child(when(
+                        move || available_emby_servers(s).len() > 1,
+                        move || {
+                            view()
+                                .gap(px(SP_2))
+                                .child(
+                                    text(tr(l, "选择 Emby 服务器", "Emby Server"))
+                                        .text_size(px(TEXT_XS))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_muted)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(SP_2))
+                                        .child(each(
+                                            move || available_emby_servers(s),
+                                            |name| name.clone(),
+                                            move |name, _| {
+                                                view()
+                                                    .h(px(32.0))
+                                                    .px(px(SP_3))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(RAD_PILL))
+                                                    .border_1()
+                                                    .border_color(rgba(p.border_strong))
+                                                    .bg(rgba(p.surface_elevated))
+                                                    .style_when(
+                                                        move || selected_srv.get() == name.get(),
+                                                        move |st| {
+                                                            st.border_color(rgba(p.accent_border))
+                                                                .bg(rgba(p.accent_soft))
+                                                        },
+                                                    )
+                                                    .on_press(move || {
+                                                        selected_srv.set(name.get());
+                                                    })
+                                                    .child(
+                                                        text(move || name.get())
+                                                            .text_size(px(TEXT_SM))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(p.text_primary)),
+                                                    )
+                                            },
+                                        )),
+                                )
+                        },
+                    ))
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(emby_username)
+                                .on_change(move |val: &str| {
+                                    emby_username.set(val.to_owned());
+                                })
+                                .placeholder(tr(l, "Emby 用户名", "Emby username"))
+                                .max_length(128u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_BASE))
+                                .w_full()
+                                .h(px(SP_11))
+                                .px(px(SP_4)),
+                        ),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(emby_password)
+                                .on_change(move |val: &str| {
+                                    emby_password.set(val.to_owned());
+                                })
+                                .masked(true)
+                                .placeholder(tr(
+                                    l,
+                                    "Emby 密码（无密码可留空）",
+                                    "Emby password (blank if none)",
+                                ))
+                                .max_length(256u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_BASE))
+                                .w_full()
+                                .h(px(SP_11))
+                                .px(px(SP_4)),
+                        ),
+                    )
+                    .child(
+                        text(tr(
+                            l,
+                            "密码仅用于向 Emby 服务器实时校验，不会被保存。",
+                            "Verified directly against Emby; your password is never saved.",
+                        ))
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(16.0))
+                        .text_color(rgb(p.text_muted)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SP_2))
+                            .child(action_button(
+                                dk,
+                                tr(l, "取消", "Cancel"),
+                                None,
+                                ButtonVariant::Secondary,
+                                true,
+                                close_bind_form,
+                            ))
+                            .child(when(
+                                move || !busy.get(),
+                                move || {
+                                    action_button(
+                                        dk,
+                                        tr(l, "验证并绑定", "Verify & Link"),
+                                        Some(IconName::Check),
+                                        ButtonVariant::Primary,
+                                        true,
+                                        submit_bind,
+                                    )
+                                    .flex_1()
+                                },
+                            ))
+                            .child(when(
+                                move || busy.get(),
+                                move || {
+                                    action_button(
+                                        dk,
+                                        tr(l, "正在验证…", "Verifying…"),
+                                        None,
+                                        ButtonVariant::Primary,
+                                        true,
+                                        move || {},
+                                    )
+                                    .flex_1()
+                                    .opacity(0.65)
+                                },
+                            )),
+                    )
+            },
+        ))
+        .child(when(
+            move || !error.get().is_empty(),
+            move || {
+                text(move || error.get())
+                    .text_size(px(TEXT_SM))
+                    .line_height(px(18.0))
+                    .text_color(rgb(p.danger_text))
+            },
+        ))
 }
 
 fn profile_stat_card(
@@ -11072,6 +11523,7 @@ fn profile_screen(s: State) -> impl IntoElement {
                                     .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
+                                    .overflow_hidden()
                                     .rounded(px(RAD_PILL))
                                     .border_1()
                                     .border_color(rgba(p.accent_border))
@@ -11079,21 +11531,35 @@ fn profile_screen(s: State) -> impl IntoElement {
                                     .gradient_from(rgba(p.accent_grad_from))
                                     .gradient_to(rgba(p.accent_grad_to))
                                     .shadow_sm()
-                                    .child(
-                                        text(move || {
-                                            s.user
-                                                .get()
-                                                .and_then(|u| {
-                                                    u.username.trim().chars().next().map(|ch| {
-                                                        ch.to_uppercase().collect::<String>()
+                                    .child(each(
+                                        move || current_user_avatar_url(s).into_iter().collect::<Vec<_>>(),
+                                        |url| url.clone(),
+                                        move |url, _| {
+                                            image(url.get())
+                                                .w(px(56.0))
+                                                .h(px(56.0))
+                                                .object_fit(ResizeMode::Cover)
+                                                .rounded(px(RAD_PILL))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || current_user_avatar_url(s).is_none(),
+                                        move || {
+                                            text(move || {
+                                                s.user
+                                                    .get()
+                                                    .and_then(|u| {
+                                                        u.username.trim().chars().next().map(|ch| {
+                                                            ch.to_uppercase().collect::<String>()
+                                                        })
                                                     })
-                                                })
-                                                .unwrap_or_else(|| String::from("E"))
-                                        })
-                                        .text_size(px(TEXT_2XL))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(p.text_on_accent)),
-                                    ),
+                                                    .unwrap_or_else(|| String::from("E"))
+                                            })
+                                            .text_size(px(TEXT_2XL))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(p.text_on_accent))
+                                        },
+                                    )),
                             )
                             .child(
                                 view()
@@ -11172,8 +11638,8 @@ fn profile_screen(s: State) -> impl IntoElement {
                                             } else {
                                                 tr(
                                                     l,
-                                                    "在公众号发送 /emby 可绑定个人 Emby 账号",
-                                                    "Send /emby in WeChat to link your Emby account",
+                                                    "尚未绑定 Emby 账号，可在下方验证绑定",
+                                                    "Emby not linked yet — verify below to link",
                                                 )
                                                 .to_owned()
                                             }
@@ -11193,6 +11659,7 @@ fn profile_screen(s: State) -> impl IntoElement {
                             move || switch_main_tab(s, Tab::Subscriptions),
                         )),
                     )
+                    .child(emby_account_card(s))
                     .child(profile_preferences_card(s))
                     .child(
                         surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
@@ -11233,12 +11700,15 @@ fn profile_screen(s: State) -> impl IntoElement {
                             .child(profile_info_row(
                                 s,
                                 tr(l, "授权方式", "Authorization"),
-                                move || {
-                                    if s.user.get().as_ref().is_some_and(is_real_emby_user) {
-                                        tr(l, "Emby 账号关联", "Emby Account").to_owned()
-                                    } else {
-                                        tr(l, "公众号白名单", "WeChat Allowlist").to_owned()
+                                move || match s.user.get() {
+                                    Some(user) if is_real_emby_user(&user) => {
+                                        if user.emby_source == "manual" {
+                                            tr(l, "Emby 账号验证绑定", "Emby Verified").to_owned()
+                                        } else {
+                                            tr(l, "Emby 账号关联", "Emby Account").to_owned()
+                                        }
                                     }
+                                    _ => tr(l, "公众号白名单", "WeChat Allowlist").to_owned(),
                                 },
                                 move || false,
                             ))
@@ -11340,6 +11810,37 @@ fn profile_screen(s: State) -> impl IntoElement {
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
+
+    #[test]
+    fn user_emby_binding_deserializes_with_safe_defaults() {
+        let legacy: User =
+            serde_json::from_str(r#"{"username":"已授权用户","server":""}"#).expect("legacy user");
+        assert!(!is_real_emby_user(&legacy));
+        assert!(!legacy.emby_bound);
+        assert!(!legacy.can_unbind_emby);
+        assert!(legacy.avatar.is_none());
+        assert!(legacy.emby_servers.is_empty());
+
+        let bound: User = serde_json::from_str(
+            r#"{
+                "username":"AberReal",
+                "server":"HomeEmby",
+                "emby_bound":true,
+                "emby_source":"manual",
+                "can_unbind_emby":true,
+                "avatar":"/api/v1/plugin/WechatSubscribe/portal/image?u=abc&s=def",
+                "emby_servers":["HomeEmby","BackupEmby"]
+            }"#,
+        )
+        .expect("bound user");
+        assert!(is_real_emby_user(&bound));
+        assert!(bound.can_unbind_emby);
+        assert_eq!(bound.emby_source, "manual");
+        assert_eq!(bound.emby_servers, vec!["HomeEmby", "BackupEmby"]);
+        assert!(api::image_url(bound.avatar.as_deref())
+            .expect("avatar url")
+            .ends_with("/portal/image?u=abc&s=def"));
+    }
 
     #[test]
     fn legacy_mm_dd_week_payload_expands_to_full_month_and_filters_old_years() {
