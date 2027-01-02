@@ -3,7 +3,11 @@
 //! files WeChat DevTools reads (`app.json`, `project.config.json`), named
 //! from the app's `nsh.json`.
 
-use std::{fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context as _;
 use serde_json::json;
@@ -113,10 +117,7 @@ pub(crate) fn write(
     let appid = appid.map(str::to_owned).or(kept);
     for (path, text) in RUNTIME {
         let file = out.join(path);
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(&file, text)?;
+        write_if_changed(&file, text.as_bytes())?;
     }
     let app_json = json!({
         "pages": ["pages/index/index"],
@@ -131,7 +132,7 @@ pub(crate) fn write(
         "sitemapLocation": "sitemap.json",
         "style": "v2",
     });
-    fs::write(out.join("app.json"), pretty(&app_json))?;
+    write_if_changed(&out.join("app.json"), pretty(&app_json).as_bytes())?;
     let theme_json = json!({
         "light": {
             "navBgColor": "#F4F7FA",
@@ -144,10 +145,10 @@ pub(crate) fn write(
             "bgColor": "#0B111C"
         }
     });
-    fs::write(out.join("theme.json"), pretty(&theme_json))?;
-    fs::write(
-        out.join("sitemap.json"),
-        pretty(&json!({ "rules": [{ "action": "allow", "page": "*" }] })),
+    write_if_changed(&out.join("theme.json"), pretty(&theme_json).as_bytes())?;
+    write_if_changed(
+        &out.join("sitemap.json"),
+        pretty(&json!({ "rules": [{ "action": "allow", "page": "*" }] })).as_bytes(),
     )?;
     let project = json!({
         "description": format!("{} ({}), a Native Shell app", config.name, config.id),
@@ -159,13 +160,15 @@ pub(crate) fn write(
         "setting": { "es6": false, "enhance": false, "minified": true, "urlCheck": false },
         "packOptions": { "ignore": [], "include": [] },
     });
-    fs::write(out.join("project.config.json"), pretty(&project))?;
+    write_if_changed(&out.join("project.config.json"), pretty(&project).as_bytes())?;
     if let Some(assets) = assets {
         copy_assets(assets, &out.join("assets"))?;
     }
     // Brotli-compressed: `WXWebAssembly` loads `.wasm.br` files (base
     // library 2.14.0 and later), which count at their compressed size.
-    let _ = fs::remove_file(out.join("nsh/app.wasm"));
+    if out.join("nsh/app.wasm").exists() {
+        let _ = fs::remove_file(out.join("nsh/app.wasm"));
+    }
     let wasm = fs::read(module).with_context(|| format!("reading {}", module.display()))?;
     let mut compressed = Vec::new();
     let params = brotli::enc::BrotliEncoderParams {
@@ -174,7 +177,7 @@ pub(crate) fn write(
         ..Default::default()
     };
     brotli::BrotliCompress(&mut wasm.as_slice(), &mut compressed, &params)?;
-    fs::write(out.join("nsh/app.wasm.br"), &compressed)?;
+    write_if_changed(&out.join("nsh/app.wasm.br"), &compressed)?;
     let size = compressed.len() as u64;
     println!(
         "• the app's module is {:.2} MB ({:.2} MB uncompressed)",
@@ -193,8 +196,24 @@ pub(crate) fn write(
 /// The app's files (`asset:/…`, which images show from `/assets/…`), but
 /// fonts: a Mini Program loads fonts by URL (`wx.loadFontFace`), and the
 /// text engine measures with the system's (the README's "Status").
+/// Writes `bytes` only when `path` is missing or differs in content.
+/// Avoids flooding WeChat DevTools' macOS file watcher with spurious bursts of
+/// `unlink`/`change` events that can poison its in-memory `ReactiveCache`.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
 fn copy_assets(from: &Path, to: &Path) -> anyhow::Result<()> {
-    let _ = fs::remove_dir_all(to);
+    let mut expected: HashSet<PathBuf> = HashSet::new();
     let mut stack = vec![from.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -210,11 +229,36 @@ fn copy_assets(from: &Path, to: &Path) -> anyhow::Result<()> {
             if font {
                 continue;
             }
-            let target = to.join(path.strip_prefix(from)?);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+            let rel = path.strip_prefix(from)?.to_path_buf();
+            expected.insert(rel.clone());
+            let target = to.join(&rel);
+            let bytes = fs::read(&path)?;
+            write_if_changed(&target, &bytes)?;
+        }
+    }
+    // Remove only obsolete files instead of `remove_dir_all`, keeping unchanged
+    // assets stable for WeChat DevTools' incremental compiler cache.
+    if to.is_dir() {
+        let mut clean_stack = vec![to.to_path_buf()];
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        while let Some(dir) = clean_stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    dirs.push(path.clone());
+                    clean_stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(to) {
+                    if !expected.contains(rel) {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
             }
-            fs::copy(&path, &target)?;
+        }
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none()) {
+                let _ = fs::remove_dir(&dir);
+            }
         }
     }
     Ok(())
