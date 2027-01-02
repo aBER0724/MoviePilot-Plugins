@@ -19,7 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import Request
@@ -2614,6 +2614,30 @@ class WechatSubscribe(_PluginBase):
         self._portal_secret_cache = secret
         return secret
 
+    @staticmethod
+    def _unwrap_portal_image_source(text: str) -> str:
+        """解包宿主内部图片代理路径（如 /api/v1/system/img/0?imgurl=...）并补齐协议。"""
+        current = text.strip()
+        if not current:
+            return ""
+        if current.startswith("//"):
+            current = f"https:{current}"
+        parsed = urlparse(current)
+        if "/system/img" in (parsed.path or "") and parsed.query:
+            query_map = parse_qs(parsed.query)
+            nested = (
+                query_map.get("imgurl")
+                or query_map.get("url")
+                or []
+            )
+            if nested and str(nested[0]).strip():
+                inner = str(nested[0]).strip()
+                if inner.startswith("//"):
+                    inner = f"https:{inner}"
+                if inner.startswith(("http://", "https://")):
+                    return inner
+        return current
+
     def _portal_image_url(self, url: Any) -> Optional[str]:
         """将远程图片地址转换为带签名的门户图片代理地址。"""
         if url is None:
@@ -2623,6 +2647,7 @@ class WechatSubscribe(_PluginBase):
             return None
         if text.startswith(f"{self.PORTAL_API_PREFIX}/portal/image"):
             return text
+        text = self._unwrap_portal_image_source(text)
         if not text.startswith(("http://", "https://")):
             return text
         payload = (
@@ -2684,13 +2709,25 @@ class WechatSubscribe(_PluginBase):
         fetch_target = self._portal_append_image_api_key(target)
         content = b""
         content_type = "image/jpeg"
-        for candidate_url, req_headers in self._portal_image_fetch_candidates(fetch_target):
+        last_status = 0
+        for candidate_url, req_headers, req_proxies in self._portal_image_fetch_candidates(
+            fetch_target
+        ):
+            req_kwargs: Dict[str, Any] = {
+                "headers": req_headers,
+                "ua": req_headers.get("User-Agent"),
+                "timeout": 12,
+            }
+            if req_proxies is not None:
+                req_kwargs["proxies"] = req_proxies
             try:
-                res = RequestUtils(headers=req_headers, timeout=12).get_res(candidate_url)
+                res = RequestUtils(**req_kwargs).get_res(candidate_url)
             except Exception as err:
                 logger.debug(f"门户图片代理请求失败：{parsed.netloc} {err}")
                 continue
-            if res is None or int(getattr(res, "status_code", 0) or 0) != 200:
+            status_code = int(getattr(res, "status_code", 0) or 0) if res is not None else 0
+            last_status = status_code
+            if res is None or status_code != 200:
                 continue
             body = getattr(res, "content", b"")
             if isinstance(body, str):
@@ -2715,6 +2752,9 @@ class WechatSubscribe(_PluginBase):
             content_type = parsed_type if parsed_type.startswith("image/") else "image/jpeg"
             break
         if not content:
+            logger.warning(
+                f"门户图片代理上游拉取失败：host={parsed.netloc} last_status={last_status}"
+            )
             return Response(status_code=404)
         if len(content) <= 2 * 1024 * 1024:
             with self._lock:
@@ -2739,9 +2779,23 @@ class WechatSubscribe(_PluginBase):
             headers={"Cache-Control": "public, max-age=604800, immutable"},
         )
 
-    @staticmethod
-    def _portal_image_fetch_candidates(target: str) -> List[Tuple[str, Dict[str, str]]]:
-        """按图片域名生成带防盗链 Referer 与浏览器 UA 的请求候选列表。"""
+    @classmethod
+    def _portal_system_proxy(cls) -> Optional[Dict[str, str]]:
+        """读取宿主 MoviePilot 配置的代理字典（用于海外图床回退）。"""
+        try:
+            from app.sdk.config import settings
+        except Exception:
+            return None
+        proxy = cls._normalize_proxy(getattr(settings, "PROXY", None))
+        if not proxy:
+            return None
+        return {"http": proxy, "https": proxy}
+
+    @classmethod
+    def _portal_image_fetch_candidates(
+        cls, target: str
+    ) -> List[Tuple[str, Dict[str, str], Optional[Dict[str, str]]]]:
+        """按图片域名生成带防盗链 Referer、浏览器 UA 与代理策略的请求候选列表。"""
         parsed = urlparse(target)
         host = (parsed.hostname or "").lower()
         base_headers: Dict[str, str] = {
@@ -2752,33 +2806,72 @@ class WechatSubscribe(_PluginBase):
             ),
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
-        if host == "doubanio.com" or host.endswith(".doubanio.com") or host == "douban.com" or host.endswith(".douban.com"):
-            candidates: List[Tuple[str, Dict[str, str]]] = [
-                (target, {**base_headers, "Referer": "https://movie.douban.com/"}),
-                (target, {**base_headers, "Referer": "https://m.douban.com/"}),
+        # 显式空代理绕过容器环境变量 HTTPS_PROXY，避免豆瓣拦截海外代理节点返回 403/418
+        direct_proxies: Dict[str, str] = {"http": "", "https": ""}
+        sys_proxies = cls._portal_system_proxy()
+        if (
+            host == "doubanio.com"
+            or host.endswith(".doubanio.com")
+            or host == "douban.com"
+            or host.endswith(".douban.com")
+        ):
+            movie_ref = {**base_headers, "Referer": "https://movie.douban.com/"}
+            mobile_ref = {**base_headers, "Referer": "https://m.douban.com/"}
+            candidates: List[Tuple[str, Dict[str, str], Optional[Dict[str, str]]]] = [
+                (target, movie_ref, direct_proxies),
+                (target, mobile_ref, direct_proxies),
             ]
             # 豆瓣部分镜像节点对 .webp 或特定子域返回 403/418，依次尝试 .jpg 与备用镜像节点
             alt_urls: List[str] = []
             if target.lower().endswith(".webp"):
                 alt_urls.append(target[:-5] + ".jpg")
             if host.startswith("img") and host.endswith(".doubanio.com"):
-                for mirror in ("img2.doubanio.com", "img9.doubanio.com", "img1.doubanio.com"):
+                added_mirrors = 0
+                for mirror in (
+                    "img2.doubanio.com",
+                    "img9.doubanio.com",
+                    "img1.doubanio.com",
+                    "img3.doubanio.com",
+                ):
                     if mirror != host:
                         mirrored = parsed._replace(netloc=mirror).geturl()
                         alt_urls.append(mirrored)
                         if mirrored.lower().endswith(".webp"):
                             alt_urls.append(mirrored[:-5] + ".jpg")
-                        break
+                        added_mirrors += 1
+                        if added_mirrors >= 2:
+                            break
             for alt_url in alt_urls:
-                candidates.append(
-                    (alt_url, {**base_headers, "Referer": "https://movie.douban.com/"})
-                )
+                candidates.append((alt_url, movie_ref, direct_proxies))
+            # 海外宿主机直连受限时再尝试系统代理兜底
+            if sys_proxies:
+                candidates.append((target, movie_ref, sys_proxies))
             return candidates
         if host.endswith(".hdslb.com") or host == "hdslb.com":
-            return [(target, {**base_headers, "Referer": "https://www.bilibili.com/"})]
+            return [
+                (
+                    target,
+                    {**base_headers, "Referer": "https://www.bilibili.com/"},
+                    direct_proxies,
+                )
+            ]
         if host.endswith(".bgm.tv") or host == "bgm.tv" or host.endswith(".bangumi.tv"):
-            return [(target, {**base_headers, "Referer": "https://bgm.tv/"})]
-        return [(target, base_headers)]
+            return [
+                (
+                    target,
+                    {**base_headers, "Referer": "https://bgm.tv/"},
+                    sys_proxies,
+                )
+            ]
+        if host == "image.tmdb.org" or host.endswith(".tmdb.org"):
+            tmdb_candidates: List[
+                Tuple[str, Dict[str, str], Optional[Dict[str, str]]]
+            ] = []
+            if sys_proxies:
+                tmdb_candidates.append((target, base_headers, sys_proxies))
+            tmdb_candidates.append((target, base_headers, None))
+            return tmdb_candidates
+        return [(target, base_headers, None)]
 
     def _portal_media_server_configs_raw(self) -> Dict[str, Any]:
         """带短 TTL 缓存读取媒体服务器配置，避免海量海报代理重复查询宿主配置。"""
@@ -3459,6 +3552,18 @@ class WechatSubscribe(_PluginBase):
             else str(self._enum_value(data.get("type")) or "未知")
         )
         source = self._media_source(data.get("media_source"))
+        media_id = str(data.get("media_id") or "").strip()
+        if not media_id:
+            if data.get("tmdb_id") not in (None, "") or data.get("tmdbid") not in (None, ""):
+                media_id = str(
+                    data.get("tmdb_id") if data.get("tmdb_id") not in (None, "") else data.get("tmdbid")
+                ).strip()
+                source = source or MediaSource.TMDB
+            elif data.get("douban_id") not in (None, "") or data.get("doubanid") not in (None, ""):
+                media_id = str(
+                    data.get("douban_id") if data.get("douban_id") not in (None, "") else data.get("doubanid")
+                ).strip()
+                source = source or MediaSource.Douban
         return {
             "id": data.get("id"),
             "name": str(data.get("name") or data.get("keyword") or "").strip(),
@@ -3475,7 +3580,7 @@ class WechatSubscribe(_PluginBase):
             "total_episode": data.get("total_episode"),
             "lack_episode": data.get("lack_episode"),
             "media_source": source.value if source is not None else None,
-            "media_id": str(data.get("media_id") or "").strip() or None,
+            "media_id": media_id or None,
             "my_subscribed": False,
         }
 
@@ -3596,6 +3701,18 @@ class WechatSubscribe(_PluginBase):
             else str(self._enum_value(data.get("type")) or "未知")
         )
         source = self._media_source(data.get("media_source"))
+        media_id = str(data.get("media_id") or "").strip()
+        if not media_id:
+            if data.get("tmdb_id") not in (None, "") or data.get("tmdbid") not in (None, ""):
+                media_id = str(
+                    data.get("tmdb_id") if data.get("tmdb_id") not in (None, "") else data.get("tmdbid")
+                ).strip()
+                source = source or MediaSource.TMDB
+            elif data.get("douban_id") not in (None, "") or data.get("doubanid") not in (None, ""):
+                media_id = str(
+                    data.get("douban_id") if data.get("douban_id") not in (None, "") else data.get("doubanid")
+                ).strip()
+                source = source or MediaSource.Douban
         return {
             "id": data.get("id"),
             "name": str(data.get("name") or data.get("keyword") or "").strip(),
@@ -3612,7 +3729,7 @@ class WechatSubscribe(_PluginBase):
             "total_episode": data.get("total_episode"),
             "lack_episode": 0,
             "media_source": source.value if source is not None else None,
-            "media_id": str(data.get("media_id") or "").strip() or None,
+            "media_id": media_id or None,
             "my_subscribed": False,
         }
 
@@ -3956,9 +4073,8 @@ class WechatSubscribe(_PluginBase):
         text = str(raw).strip()
         if not text:
             return None
-        if text.startswith("//"):
-            text = f"https:{text}"
-        elif text.startswith("/") and not text.startswith("/api/"):
+        text = self._unwrap_portal_image_source(text)
+        if text.startswith("/") and not text.startswith("/api/"):
             text = f"https://image.tmdb.org/t/p/{size}{text}"
         if "/original/" in text and size:
             text = text.replace("/original/", f"/{size}/")

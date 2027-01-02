@@ -75,6 +75,7 @@ pub struct Subscription {
 pub struct SubscriptionsData {
     pub items: Vec<Subscription>,
     pub total: i64,
+    pub scope: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

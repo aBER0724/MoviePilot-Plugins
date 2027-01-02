@@ -106,6 +106,7 @@ struct State {
 
     subs: Signal<Vec<Subscription>>,
     subs_scope: Signal<String>,
+    subs_scope_unsupported: Signal<bool>,
     subs_req_seq: Signal<u64>,
     subs_history_req_seq: Signal<u64>,
     my_subs_total: Signal<i64>,
@@ -203,6 +204,7 @@ impl State {
             detail_sub_ok: signal(true),
             subs: signal(Vec::<Subscription>::new()),
             subs_scope: signal(String::from("mine")),
+            subs_scope_unsupported: signal(false),
             subs_req_seq: signal(0_u64),
             subs_history_req_seq: signal(0_u64),
             my_subs_total: signal(0_i64),
@@ -396,6 +398,7 @@ fn clear_session(s: State) {
     s.detail_sub_ok.set(true);
     s.subs.set(Vec::new());
     s.subs_scope.set(String::from("mine"));
+    s.subs_scope_unsupported.set(false);
     s.subs_req_seq.set(s.subs_req_seq.get().wrapping_add(1));
     s.subs_history_req_seq
         .set(s.subs_history_req_seq.get().wrapping_add(1));
@@ -907,6 +910,8 @@ async fn load_subscriptions_inner(s: State, token: &str) {
             if s.subs_req_seq.get() != seq || s.subs_scope.get() != req_scope {
                 return;
             }
+            let scope_unsupported = req_scope == "mine" && data.scope.trim() != "mine";
+            s.subs_scope_unsupported.set(scope_unsupported);
             let loaded = data.items.len() as i64;
             let total = data.total.max(loaded);
             s.subs.set(data.items);
@@ -5739,6 +5744,25 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         .child(subs_scope_button(s, "all", "全部")),
                 ),
         )
+        .child(isolated(when(
+            move || s.subs_scope_unsupported.get() && s.subs_scope.get() == "mine",
+            move || {
+                view()
+                    .mx(px(18.0))
+                    .mb(px(8.0))
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(rgba(0xf59e0b55))
+                    .bg(rgba(0xf59e0b1a))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .child(
+                        text("服务端插件版本过旧，暂未启用个人订阅隔离（当前为全站订阅）。请在 MoviePilot 将「公众号订阅」升级至 v1.0.9+。")
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xb45309)),
+                    )
+            },
+        )))
         .child(isolated(when(
             move || s.subs_tab.get() == "active",
             move || error_banner(s.subs_error, move || load_subscriptions(s)),

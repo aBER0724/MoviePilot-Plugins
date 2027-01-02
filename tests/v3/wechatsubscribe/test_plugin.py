@@ -2337,12 +2337,16 @@ def test_portal_image_proxy_douban_referer_and_fallback(monkeypatch) -> None:
             self.content = content
             self.headers = {"Content-Type": ctype}
 
+    req_metas: List[Dict[str, Any]] = []
+
     class _DoubanHttp:
         def __init__(self, headers: Dict[str, str] | None = None, **kwargs: Any) -> None:
             self._headers = headers or {}
+            self._kwargs = dict(kwargs)
 
         def get_res(self, url: str) -> _Resp:
             attempts.append((url, dict(self._headers)))
+            req_metas.append(dict(self._kwargs))
             # 前两次 .webp 请求模拟豆瓣 403，回退到 .jpg 后成功
             if url.endswith(".webp"):
                 return _Resp(403)
@@ -2359,12 +2363,14 @@ def test_portal_image_proxy_douban_referer_and_fallback(monkeypatch) -> None:
     assert resp.body == b"douban-jpg-bytes"
     assert attempts[0][1].get("Referer") == "https://movie.douban.com/"
     assert "Mozilla/5.0" in attempts[0][1].get("User-Agent", "")
+    assert "Mozilla/5.0" in str(req_metas[0].get("ua") or "")
+    assert req_metas[0].get("proxies") == {"http": "", "https": ""}
     assert attempts[1][1].get("Referer") == "https://m.douban.com/"
     assert attempts[2][0].endswith(".jpg")
 
 
 def test_portal_trending_showing_douban_poster_variants(monkeypatch) -> None:
-    """正在热映接口兼容豆瓣 pic/cover_url/协议相对路径 与 TMDB 相对路径海报。"""
+    """正在热映接口兼容豆瓣 pic/cover_url/协议相对路径、宿主代理图解包与 TMDB 相对路径海报。"""
     import app.plugins.wechatsubscribe as plugin_module
 
     plugin, _store = _portal_plugin(monkeypatch)
@@ -2384,6 +2390,11 @@ def test_portal_trending_showing_douban_poster_variants(monkeypatch) -> None:
                     "tmdb_id": "2002",
                     "poster_path": "/tmdb_rel.jpg",
                 },
+                {
+                    "title": "片丙",
+                    "douban_id": "3003",
+                    "poster_path": "/api/v1/system/img/0?imgurl=https%3A%2F%2Fimg2.doubanio.com%2Fp3.jpg",
+                },
             ]
 
     monkeypatch.setattr(plugin_module, "RecommendChain", lambda: _Recommend())
@@ -2394,13 +2405,14 @@ def test_portal_trending_showing_douban_poster_variants(monkeypatch) -> None:
     )
     assert resp.status_code == 200
     items = json.loads(resp.body)["data"]["items"]
-    assert len(items) == 2
+    assert len(items) == 3
     for item in items:
         assert item["poster"] and item["poster"].startswith("/api/v1/plugin/WechatSubscribe/portal/image?u=")
-    # 验证协议相对路径已补齐 https:，TMDB 相对路径已补齐完整域名前缀
+    # 验证协议相对路径已补齐 https:，TMDB 相对路径已补齐域名前缀，宿主内部图片代理已解包
     decoded = []
     for item in items:
         u = parse_qs(urlparse(item["poster"]).query)["u"][0]
         decoded.append(base64.urlsafe_b64decode((u + "=" * (-len(u) % 4)).encode("ascii")).decode("utf-8"))
     assert decoded[0] == "https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg"
     assert decoded[1] == "https://image.tmdb.org/t/p/w500/tmdb_rel.jpg"
+    assert decoded[2] == "https://img2.doubanio.com/p3.jpg"
