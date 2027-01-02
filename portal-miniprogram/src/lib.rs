@@ -566,6 +566,44 @@ fn parse_ymd(raw: &str) -> Option<(i64, i64, i64)> {
     }
 }
 
+fn parse_md(raw: &str) -> Option<(i64, i64)> {
+    let trimmed = raw.trim();
+    if let Some((_, m, d)) = parse_ymd(trimmed) {
+        return Some((m, d));
+    }
+    let mut parts = trimmed.split('-');
+    let m = parts.next()?.parse::<i64>().ok()?;
+    let d = parts.next()?.parse::<i64>().ok()?;
+    if parts.next().is_none() && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        Some((m, d))
+    } else {
+        None
+    }
+}
+
+fn calc_iso_weekday(year: i64, month: i64, day: i64) -> i64 {
+    let t = [0_i64, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    let dow0 = (y + y / 4 - y / 100 + y / 400 + t[(month - 1) as usize] + day).rem_euclid(7);
+    if dow0 == 0 {
+        7
+    } else {
+        dow0
+    }
+}
+
+fn infer_year_for_md_weekday(month: i64, day: i64, weekday: i64) -> i64 {
+    let target_wd = weekday.clamp(1, 7);
+    for candidate in [2026_i64, 2027, 2025, 2028, 2029, 2030, 2024] {
+        if day <= days_in_month_calc(candidate, month)
+            && calc_iso_weekday(candidate, month, day) == target_wd
+        {
+            return candidate;
+        }
+    }
+    2026
+}
+
 fn days_in_month_calc(year: i64, month: i64) -> i64 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -617,14 +655,41 @@ fn normalize_calendar_payload(
     let labels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
     let shorts = ["一", "二", "三", "四", "五", "六", "日"];
 
+    // 推断参考年份：兼容 v1.0.10（YYYY-MM-DD / year）以及 v1.0.9（仅 MM-DD + weekday）
+    let legacy_ref = data
+        .days
+        .iter()
+        .find(|d| d.is_today && (parse_ymd(&d.date).is_some() || parse_md(&d.date).is_some()))
+        .or_else(|| {
+            data.days
+                .iter()
+                .find(|d| parse_ymd(&d.date).is_some() || parse_md(&d.date).is_some())
+        });
+    let inferred_legacy_ymd = legacy_ref.and_then(|rd| {
+        if let Some((y, m, d)) = parse_ymd(&rd.date) {
+            Some((y, m, d, rd.weekday.clamp(1, 7)))
+        } else if let Some((m, d)) = parse_md(&rd.date) {
+            let wd = rd.weekday.clamp(1, 7);
+            let y = infer_year_for_md_weekday(m, d, wd);
+            Some((y, m, d, wd))
+        } else {
+            None
+        }
+    });
+
     let ref_year = if data.year > 0 {
         data.year
+    } else if let Some((y, _, _)) = data
+        .month_days
+        .iter()
+        .chain(data.days.iter())
+        .find_map(|d| parse_ymd(&d.date))
+    {
+        y
+    } else if let Some((y, _, _, _)) = inferred_legacy_ymd {
+        y
     } else {
-        data.month_days
-            .iter()
-            .chain(data.days.iter())
-            .find_map(|d| parse_ymd(&d.date).map(|(y, _, _)| y))
-            .unwrap_or(0)
+        0
     };
 
     for d in &mut data.days {
@@ -675,56 +740,43 @@ fn normalize_calendar_payload(
         );
     }
 
-    // 兼容旧版服务端（仅返回 7 天 days）：按当日日期自动补全完整整月格子
-    let ref_day = data
-        .days
-        .iter()
-        .find(|d| d.is_today && parse_ymd(&d.date).is_some())
-        .or_else(|| data.days.iter().find(|d| parse_ymd(&d.date).is_some()));
-
-    if let Some(rd) = ref_day {
-        if let Some((y, m, day_num)) = parse_ymd(&rd.date) {
-            let ref_wd = rd.weekday.clamp(1, 7);
-            let first_wd = ((ref_wd - 1) - (day_num - 1)).rem_euclid(7) + 1;
-            let total_days = days_in_month_calc(y, m);
-            let today_date = data
+    // 兼容旧版服务端（仅返回 7 天 days，且 date 可能是 MM-DD）：自动补全完整整月格子（28-31天）
+    if let Some((y, m, day_num, ref_wd)) = inferred_legacy_ymd {
+        let first_wd = ((ref_wd - 1) - (day_num - 1)).rem_euclid(7) + 1;
+        let total_days = days_in_month_calc(y, m);
+        let today_date = format!("{y:04}-{m:02}-{day_num:02}");
+        let mut month_days: Vec<CalendarDay> = Vec::with_capacity(total_days as usize);
+        for d in 1..=total_days {
+            let wd = ((first_wd - 1) + (d - 1)) % 7 + 1;
+            let date_str = format!("{y:04}-{m:02}-{d:02}");
+            let short_md = format!("{m:02}-{d:02}");
+            let items = data
                 .days
                 .iter()
-                .find(|d| d.is_today)
-                .map(|d| d.date.clone())
-                .unwrap_or_else(|| rd.date.clone());
-            let mut month_days: Vec<CalendarDay> = Vec::with_capacity(total_days as usize);
-            for d in 1..=total_days {
-                let wd = ((first_wd - 1) + (d - 1)) % 7 + 1;
-                let date_str = format!("{y:04}-{m:02}-{d:02}");
-                let items = data
-                    .days
-                    .iter()
-                    .find(|orig| orig.date == date_str)
-                    .map(|orig| orig.items.clone())
-                    .unwrap_or_default();
-                month_days.push(CalendarDay {
-                    weekday: wd,
-                    label: String::from(labels[(wd - 1) as usize]),
-                    short_label: String::from(shorts[(wd - 1) as usize]),
-                    date: date_str.clone(),
-                    short_date: format!("{m:02}-{d:02}"),
-                    day_num: d,
-                    is_today: date_str == today_date,
-                    items,
-                });
-            }
-            let month = format!("{y:04}-{m:02}");
-            let month_label = format!("{y}年{m}月");
-            return (
-                data.days,
-                month_days,
-                month,
-                month_label,
-                today_date,
-                first_wd,
-            );
+                .find(|orig| orig.date.trim() == date_str || orig.date.trim() == short_md)
+                .map(|orig| orig.items.clone())
+                .unwrap_or_default();
+            month_days.push(CalendarDay {
+                weekday: wd,
+                label: String::from(labels[(wd - 1) as usize]),
+                short_label: String::from(shorts[(wd - 1) as usize]),
+                date: date_str.clone(),
+                short_date: short_md,
+                day_num: d,
+                is_today: date_str == today_date,
+                items,
+            });
         }
+        let month = format!("{y:04}-{m:02}");
+        let month_label = format!("{y}年{m}月");
+        return (
+            data.days,
+            month_days,
+            month,
+            month_label,
+            today_date,
+            first_wd,
+        );
     }
 
     (
@@ -3129,14 +3181,8 @@ fn calendar_selected_day(s: State) -> Option<CalendarDay> {
 }
 
 fn calendar_day_short_date(day: &CalendarDay) -> String {
-    if let Some((_, m, d)) = parse_ymd(&day.date) {
+    if let Some((m, d)) = parse_md(&day.date).or_else(|| parse_md(&day.short_date)) {
         return format!("{m}月{d}日");
-    }
-    let sd = day.short_date.trim();
-    if sd.len() == 5 && sd.as_bytes()[2] == b'-' {
-        if let (Ok(m), Ok(d)) = (sd[0..2].parse::<i64>(), sd[3..5].parse::<i64>()) {
-            return format!("{m}月{d}日");
-        }
     }
     if day.day_num > 0 {
         return format!("{}日", day.day_num);
@@ -9601,4 +9647,43 @@ fn profile_screen(s: State) -> impl IntoElement {
                     ),
             ),
         )
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_mm_dd_week_payload_expands_to_full_month_and_filters_old_years() {
+        let json = r#"{
+            "today_weekday": 6,
+            "days": [
+                {"weekday": 1, "label": "周一", "short_label": "一", "date": "12-28", "day_num": "28", "is_today": false, "items": []},
+                {"weekday": 5, "label": "周五", "short_label": "五", "date": "01-01", "day_num": "01", "is_today": false, "items": []},
+                {
+                    "weekday": 6, "label": "周六", "short_label": "六", "date": "01-02", "day_num": "02", "is_today": true,
+                    "items": [
+                        {"title": "忍者乱太郎", "year": "1993", "type": "电视剧", "release_date": "1993-04-10"},
+                        {"title": "假面骑士", "year": "1971", "type": "电视剧", "release_date": "1971-04-03"},
+                        {"title": "无限挑战", "year": "2005", "type": "电视剧", "release_date": "2005-04-23"},
+                        {"title": "跨年新剧", "year": "2026", "type": "电视剧", "release_date": "2026-12-20"}
+                    ]
+                },
+                {"weekday": 7, "label": "周日", "short_label": "日", "date": "01-03", "day_num": "03", "is_today": false, "items": []}
+            ]
+        }"#;
+        let data: CalendarData = serde_json::from_str(json).expect("parse legacy calendar");
+        let (_days, month_days, month, month_label, today_date, first_wd) =
+            normalize_calendar_payload(data);
+        assert_eq!(month, "2027-01");
+        assert_eq!(month_label, "2027年1月");
+        assert_eq!(today_date, "2027-01-02");
+        assert_eq!(first_wd, 5);
+        assert_eq!(month_days.len(), 31);
+        let day2 = month_days.iter().find(|d| d.day_num == 2).expect("day 2");
+        assert!(day2.is_today);
+        assert_eq!(calendar_day_short_date(day2), "1月2日");
+        let titles: Vec<&str> = day2.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["跨年新剧"]);
+    }
 }
