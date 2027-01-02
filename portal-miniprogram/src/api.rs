@@ -15,6 +15,7 @@ pub const SUBS_VIEW_KEY: &str = "emby_portal_subs_view";
 pub const SEARCH_HISTORY_KEY: &str = "emby_portal_search_history";
 pub const SUBS_HISTORY_SEEN_KEY: &str = "emby_portal_subs_history_seen";
 pub const CALENDAR_MODE_KEY: &str = "emby_portal_cal_mode";
+pub const CALENDAR_ONLY_MY_SUBS_KEY: &str = "emby_portal_cal_only_my_subs";
 
 fn deserialize_i64_or_str<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where

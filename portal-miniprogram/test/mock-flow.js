@@ -601,6 +601,22 @@ async function scrollNearBottom(stage) {
   assertDockSliderAt(0, 'home')
   assertSaneFrames('home-rails', { expectPoster: true })
 
+  // Month Grid: test "我的订阅" filter pill toggles between all shows and only my_subscribed shows
+  await press('我的订阅')
+  await waitFor(
+    () => pageText().includes('葬送的芙莉莲') && !pageText().includes('鬼灭之'),
+    '开启「我的订阅」筛选后月历仅保留自己订阅的作品',
+  )
+  await press('18')
+  await waitFor(
+    () => pageText().includes('4月18日 · 周六') && pageText().includes('当天暂无我的订阅更新'),
+    '开启「我的订阅」筛选后非本人订阅日期显示空状态',
+  )
+  await press('我的订阅')
+  await waitFor(
+    () => pageText().includes('4月18日 · 周六') && pageText().includes('鬼灭之刃') && pageText().includes('S4E03'),
+    '关闭「我的订阅」筛选后恢复全部日历排期',
+  )
   // Month Grid: tap day 18 cell -> selected day shows 4月18日 & 鬼灭之刃 & S4E03; tap empty day 19 -> 当天无更新
   assert(!pageText().includes('天有更'), '不应显示冗余的 X天有更 文案')
   await pressContaining('18鬼灭之')
@@ -648,9 +664,19 @@ async function scrollNearBottom(stage) {
     // 120 + 28 * 180 = 5160px
     assert(updatedScroll && Array.isArray(updatedScroll.so) && Math.abs(updatedScroll.so[0] - (120 + 28 * 180)) < 2, '左插2月后应补偿 scroll-left 偏移避免跳动: ' + JSON.stringify(updatedScroll && updatedScroll.so))
   }
-  // Return to Today, then test header Kubai chevron-right smooth jump to May
+  // Return to Today, test "我的订阅" filter inside Timeline view, then test chevron-right jump to May
   await press('今天')
   await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '时间轴点击今天回到4月')
+  await press('我的订阅')
+  await waitFor(
+    () => pageText().includes('葬送的芙莉莲') && !pageText().includes('鬼灭之刃') && !pageText().includes('五月新番') && pageText().includes('暂无我的订阅'),
+    '时间轴开启「我的订阅」筛选后仅显示自己订阅的作品',
+  )
+  await press('我的订阅')
+  await waitFor(
+    () => pageText().includes('鬼灭之刃') && pageText().includes('五月新番'),
+    '时间轴关闭「我的订阅」筛选后恢复全部排期',
+  )
   // Switch month to May -> smoothly scrolls to May (already stitched & requested ?month=2026-05)
   app.event(findIconButton('/assets/icons/kb-chevron-right-line-light.png').id, 'onPress')
   await sleep(25)

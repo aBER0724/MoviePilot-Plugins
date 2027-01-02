@@ -73,6 +73,7 @@ struct State {
     calendar_first_weekday: Signal<i64>,
     calendar_selected_date: Signal<String>,
     calendar_mode: Signal<String>,
+    calendar_only_my_subs: Signal<bool>,
     calendar_month_cache: Signal<Vec<(String, Vec<CalendarDay>)>>,
     calendar_timeline_attempted: Signal<Vec<String>>,
     calendar_timeline_loading_prev: Signal<bool>,
@@ -204,6 +205,11 @@ impl State {
                 Storage::get_item(CALENDAR_MODE_KEY)
                     .filter(|v| v == "calendar" || v == "timeline")
                     .unwrap_or_else(|| String::from("calendar")),
+            ),
+            calendar_only_my_subs: signal(
+                Storage::get_item(CALENDAR_ONLY_MY_SUBS_KEY)
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
             ),
             calendar_month_cache: signal(Vec::<(String, Vec<CalendarDay>)>::new()),
             calendar_timeline_attempted: signal(Vec::<String>::new()),
@@ -1157,6 +1163,11 @@ fn ensure_timeline_adjacent_months(s: State) {
     }
 }
 
+fn toggle_calendar_only_my_subs(s: State) {
+    let next = !s.calendar_only_my_subs.get();
+    s.calendar_only_my_subs.set(next);
+    let _ = Storage::set_item(CALENDAR_ONLY_MY_SUBS_KEY, if next { "1" } else { "0" });
+}
 fn set_calendar_mode(s: State, mode: &'static str) {
     let value = if mode == "timeline" {
         "timeline"
@@ -3766,13 +3777,49 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
         )
 }
 
+fn filter_calendar_days_with(
+    days: Vec<CalendarDay>,
+    only_my_subs: bool,
+    predicate: impl Fn(&Candidate) -> bool,
+) -> Vec<CalendarDay> {
+    if !only_my_subs {
+        return days;
+    }
+    days.into_iter()
+        .map(|mut d| {
+            d.items.retain(|it| predicate(it));
+            d
+        })
+        .collect()
+}
+
+fn filter_calendar_days_for_state(s: State, days: Vec<CalendarDay>) -> Vec<CalendarDay> {
+    filter_calendar_days_with(days, s.calendar_only_my_subs.get(), |it| {
+        is_candidate_subscribed(s, it)
+    })
+}
+
+fn filter_calendar_cache_for_state(
+    s: State,
+    cache: Vec<(String, Vec<CalendarDay>)>,
+) -> Vec<(String, Vec<CalendarDay>)> {
+    if !s.calendar_only_my_subs.get() {
+        return cache;
+    }
+    cache
+        .into_iter()
+        .map(|(ym, days)| (ym, filter_calendar_days_for_state(s, days)))
+        .collect()
+}
+
 fn calendar_effective_days(s: State) -> Vec<CalendarDay> {
     let monthly = s.calendar_month_days.get();
-    if !monthly.is_empty() {
+    let raw = if !monthly.is_empty() {
         monthly
     } else {
         s.calendar_days.get()
-    }
+    };
+    filter_calendar_days_for_state(s, raw)
 }
 
 fn calendar_selected_day(s: State) -> Option<CalendarDay> {
@@ -3907,15 +3954,15 @@ fn build_month_weeks_with_adjacent(
 }
 
 fn calendar_month_weeks(s: State) -> Vec<Vec<CalendarGridCell>> {
-    let monthly = s.calendar_month_days.get();
+    let monthly = filter_calendar_days_for_state(s, s.calendar_month_days.get());
     if monthly.is_empty() {
-        let weekly = s.calendar_days.get();
+        let weekly = filter_calendar_days_for_state(s, s.calendar_days.get());
         if weekly.is_empty() {
             return Vec::new();
         }
         return vec![weekly.into_iter().map(CalendarGridCell::Current).collect()];
     }
-    let cache = s.calendar_month_cache.get();
+    let cache = filter_calendar_cache_for_state(s, s.calendar_month_cache.get());
     build_month_weeks_with_adjacent(
         monthly,
         s.calendar_first_weekday.get(),
@@ -3991,7 +4038,7 @@ fn build_timeline_columns(
 fn calendar_timeline_columns(s: State) -> Vec<CalendarDay> {
     let days = calendar_effective_days(s);
     let anchor_month = s.calendar_month.get();
-    let cache = s.calendar_month_cache.get();
+    let cache = filter_calendar_cache_for_state(s, s.calendar_month_cache.get());
     build_timeline_columns(&anchor_month, days, &cache)
 }
 
@@ -4567,9 +4614,14 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
         );
 
     if visible_items.is_empty() {
+        let empty_tl = if s.calendar_only_my_subs.get() {
+            tr(l, "暂无我的订阅", "No subscribed releases")
+        } else {
+            tr(l, "当天无更新", "No releases")
+        };
         col = col.child(
             view().flex_1().items_center().justify_center().child(
-                text(tr(l, "当天无更新", "No releases"))
+                text(empty_tl)
                     .text_size(px(TEXT_SM))
                     .text_color(rgb(p.text_muted)),
             ),
@@ -4746,6 +4798,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             tr(l, "本周排期", "Schedule").to_string()
                                         }
                                     })
+                                    .number_of_lines(1u32)
                                     .text_size(px(TEXT_BASE))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(p.text_primary)),
@@ -4788,6 +4841,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                             view()
                                 .flex_row()
                                 .items_center()
+                                .flex_shrink_0()
                                 .gap(px(SP_2))
                                 .child(when(
                                     move || {
@@ -4845,7 +4899,68 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                     .text_color(rgb(p.accent_text)),
                                             )
                                     },
-                                )),
+                                ))
+                                .child(
+                                    view()
+                                        .h(px(36.0))
+                                        .px(px(SP_3))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(SP_1))
+                                        .rounded(px(RAD_PILL))
+                                        .border_1()
+                                        .border_color(move || {
+                                            if s.calendar_only_my_subs.get() {
+                                                rgba(p.accent_border)
+                                            } else {
+                                                rgba(p.border_subtle)
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if s.calendar_only_my_subs.get() {
+                                                rgba(p.accent_soft)
+                                            } else {
+                                                rgba(p.surface_subtle)
+                                            }
+                                        })
+                                        .active(|style| style.opacity(0.75))
+                                        .on_press(move || toggle_calendar_only_my_subs(s))
+                                        .child(when(
+                                            move || s.calendar_only_my_subs.get(),
+                                            move || {
+                                                kubai_icon_filled(
+                                                    IconName::Bookmark,
+                                                    14.0,
+                                                    IconTone::Accent,
+                                                    dk,
+                                                )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || !s.calendar_only_my_subs.get(),
+                                            move || {
+                                                kubai_icon(
+                                                    IconName::Bookmark,
+                                                    14.0,
+                                                    IconTone::Muted,
+                                                    dk,
+                                                )
+                                            },
+                                        ))
+                                        .child(
+                                            text(tr(l, "我的订阅", "My Subs"))
+                                                .text_size(px(TEXT_SM))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || {
+                                                    if s.calendar_only_my_subs.get() {
+                                                        rgb(p.accent_text)
+                                                    } else {
+                                                        rgb(p.text_secondary)
+                                                    }
+                                                }),
+                                        ),
+                                ),
                         ),
                 )
                 .child(when(
@@ -4889,14 +5004,24 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                     CalendarGridCell::Current(d) => {
                                                         sig.push('|');
                                                         sig.push_str(&d.date);
+                                                        sig.push('#');
+                                                        sig.push_str(&d.items.len().to_string());
                                                         if let Some(first) = d.items.first() {
                                                             sig.push(':');
                                                             sig.push_str(&first.title);
                                                         }
                                                     }
-                                                    CalendarGridCell::Adjacent { date, .. } => {
+                                                    CalendarGridCell::Adjacent { date, day, .. } => {
                                                         sig.push('|');
                                                         sig.push_str(date);
+                                                        if let Some(ad) = day {
+                                                            sig.push('#');
+                                                            sig.push_str(&ad.items.len().to_string());
+                                                            if let Some(first) = ad.items.first() {
+                                                                sig.push(':');
+                                                                sig.push_str(&first.title);
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4969,9 +5094,19 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         .mx(px(PAGE_X))
                                         .items_center()
                                         .child(
-                                            text(tr(l, "当天无更新", "No releases on this day"))
-                                                .text_size(px(TEXT_SM))
-                                                .text_color(rgb(p.text_muted)),
+                                            text(move || {
+                                                if s.calendar_only_my_subs.get() {
+                                                    tr(
+                                                        l,
+                                                        "当天暂无我的订阅更新",
+                                                        "No updates from your subscriptions",
+                                                    )
+                                                } else {
+                                                    tr(l, "当天无更新", "No releases on this day")
+                                                }
+                                            })
+                                            .text_size(px(TEXT_SM))
+                                            .text_color(rgb(p.text_muted)),
                                         )
                                 },
                             ))
@@ -5094,7 +5229,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 .px(px(PAGE_X))
                                                 .child(each(
                                                     move || calendar_timeline_columns(s),
-                                                    |day| {
+                                                    move |day| {
                                                         let titles: String = day
                                                             .items
                                                             .iter()
@@ -5103,7 +5238,8 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                             .collect::<Vec<_>>()
                                                             .join(",");
                                                         format!(
-                                                            "tl-col-{}-{}-{}",
+                                                            "tl-col-{}-{}-{}-{}",
+                                                            s.calendar_only_my_subs.get(),
                                                             day.date,
                                                             day.items.len(),
                                                             titles
@@ -11386,6 +11522,75 @@ mod calendar_tests {
         assert_eq!(cross_year.len(), 31 + 31 + 28);
     }
 
+    #[test]
+    fn filter_calendar_days_my_subs_preserves_days_and_keeps_only_user_subscriptions() {
+        let mine = Candidate {
+            title: String::from("凡人修仙传"),
+            year: String::from("2020"),
+            media_type: String::from("电视剧"),
+            media_source: String::from("themoviedb"),
+            media_id: String::from("106449"),
+            number_of_seasons: Some(1),
+            poster: None,
+            backdrop: None,
+            overview: String::new(),
+            vote: Some(8.8),
+            release_date: String::from("2027-01-02"),
+            episode_label: String::from("S1E207"),
+            subscribed: true,
+            my_subscribed: true,
+        };
+        let site_only = Candidate {
+            title: String::from("物理魔法使"),
+            media_id: String::from("200001"),
+            episode_label: String::new(),
+            subscribed: true,
+            my_subscribed: false,
+            ..mine.clone()
+        };
+        let unsubscribed = Candidate {
+            title: String::from("路人番剧"),
+            media_id: String::from("300001"),
+            episode_label: String::new(),
+            subscribed: false,
+            my_subscribed: false,
+            ..mine.clone()
+        };
+        let days = vec![
+            CalendarDay {
+                weekday: 6,
+                label: String::from("周六"),
+                short_label: String::from("六"),
+                date: String::from("2027-01-02"),
+                short_date: String::from("01-02"),
+                day_num: 2,
+                is_today: true,
+                items: vec![mine.clone(), site_only.clone(), unsubscribed.clone()],
+            },
+            CalendarDay {
+                weekday: 7,
+                label: String::from("周日"),
+                short_label: String::from("日"),
+                date: String::from("2027-01-03"),
+                short_date: String::from("01-03"),
+                day_num: 3,
+                is_today: false,
+                items: vec![site_only, unsubscribed],
+            },
+        ];
+
+        // Off: preserves all items untouched
+        let all = filter_calendar_days_with(days.clone(), false, |it| it.my_subscribed);
+        assert_eq!(all[0].items.len(), 3);
+        assert_eq!(all[1].items.len(), 2);
+
+        // On: keeps all calendar days intact, retains only my_subscribed items
+        let filtered = filter_calendar_days_with(days, true, |it| it.my_subscribed);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].items.len(), 1);
+        assert_eq!(filtered[0].items[0].title, "凡人修仙传");
+        assert!(filtered[1].items.is_empty());
+    }
     #[test]
     fn effective_tmdb_id_accepts_both_tmdb_and_themoviedb_sources() {
         let mut info = ResolvedDetail {
