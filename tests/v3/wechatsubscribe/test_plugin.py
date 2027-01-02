@@ -1560,6 +1560,52 @@ def test_portal_media_calendar_monthly_and_episodes(monkeypatch) -> None:
     }
     assert "假面骑士" not in all_titles
     assert "无限挑战" not in all_titles
+
+
+def test_portal_trending_localizes_foreign_titles_to_chinese(monkeypatch) -> None:
+    """热门列表遇到外文标题时自动补全中文译名并缓存复用。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _ = _portal_plugin(monkeypatch)
+    recognize_calls: List[Any] = []
+
+    class _FakeRecommend:
+        def tmdb_trending(self, page=1):
+            return [
+                {
+                    "title": "En nombre de",
+                    "year": "2026",
+                    "type": "电影",
+                    "tmdb_id": 777001,
+                    "vote_average": 7.8,
+                },
+                {
+                    "title": "葬送的芙莉莲",
+                    "year": "2023",
+                    "type": "电视剧",
+                    "tmdb_id": 209867,
+                    "vote_average": 8.9,
+                },
+            ]
+
+    class _FakeMedia:
+        def recognize_media(self, **kwargs):
+            recognize_calls.append(kwargs)
+            return SimpleNamespace(title="以他之名", overview="中文剧情简介")
+
+    monkeypatch.setattr(plugin_module, "RecommendChain", _FakeRecommend)
+    monkeypatch.setattr(plugin_module, "MediaChain", _FakeMedia)
+
+    items1 = plugin._fetch_portal_trending("all", 1)
+    assert items1[0]["title"] == "以他之名"
+    assert items1[0]["overview"] == "中文剧情简介"
+    assert items1[1]["title"] == "葬送的芙莉莲"
+    assert len(recognize_calls) == 1
+
+    # 第二次命中 24h 中文标题缓存，不再重复调用 recognize_media
+    items2 = plugin._fetch_portal_trending("all", 1)
+    assert items2[0]["title"] == "以他之名"
+    assert len(recognize_calls) == 1
     token = bind()
     plugin._emby_auto_authorize = False
     assert call("me", token=token)[0] == 401

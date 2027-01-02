@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.10"
+    plugin_version = "1.0.11"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -3734,6 +3734,157 @@ class WechatSubscribe(_PluginBase):
             "my_subscribed": False,
         }
 
+    @staticmethod
+    def _has_cjk(text: str) -> bool:
+        """判断文本是否已包含中文汉字。"""
+        return bool(re.search(r"[\u4e00-\u9fff]", str(text or "")))
+
+    def _remember_cn_title_cache(
+        self,
+        source: Optional[MediaSource],
+        media_id: str,
+        mtype: Optional[MediaType],
+        title: str,
+        overview: str = "",
+    ) -> None:
+        """记录已解析的影视中文标题缓存，供榜单与日历列表复用。"""
+        mid = str(media_id or "").strip()
+        if not mid or not title:
+            return
+        cache_key = (
+            source.value if source is not None else "",
+            mid,
+            mtype.value if mtype is not None else "",
+        )
+        if not hasattr(self, "_portal_cn_title_cache") or not isinstance(
+            self._portal_cn_title_cache, dict
+        ):
+            self._portal_cn_title_cache = {}
+        with self._lock:
+            if len(self._portal_cn_title_cache) >= 600:
+                self._portal_cn_title_cache.clear()
+            self._portal_cn_title_cache[cache_key] = (
+                time.time(),
+                {"title": title, "overview": overview},
+            )
+
+    def _localize_portal_candidates_zh(
+        self, items: List[Dict[str, Any]], max_fetch: int = 8
+    ) -> List[Dict[str, Any]]:
+        """对榜单/日历中尚未返回中文标题的条目补全中文译名（带 24h 缓存与并发限时）。"""
+        if not items:
+            return items
+        if not hasattr(self, "_portal_cn_title_cache") or not isinstance(
+            self._portal_cn_title_cache, dict
+        ):
+            self._portal_cn_title_cache = {}
+        now = time.time()
+        ttl = 86400
+        pending_by_key: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        pending_meta: Dict[Tuple[str, str, str], Tuple[Optional[MediaSource], str, Optional[MediaType]]] = {}
+
+        for item in items:
+            title = str(item.get("title") or "").strip()
+            if not title or self._has_cjk(title):
+                continue
+            mid = str(item.get("media_id") or "").strip()
+            if not mid:
+                continue
+            source = self._media_source(item.get("media_source"))
+            mtype = self._media_type(item.get("type"))
+            cache_key = (
+                source.value if source is not None else "",
+                mid,
+                mtype.value if mtype is not None else "",
+            )
+            cached_entry = None
+            with self._lock:
+                rec = self._portal_cn_title_cache.get(cache_key)
+                if rec and now - rec[0] <= ttl:
+                    cached_entry = rec[1]
+            if cached_entry is not None:
+                cn = str(cached_entry.get("title") or "").strip()
+                if cn and self._has_cjk(cn):
+                    item["title"] = cn
+                ov = str(cached_entry.get("overview") or "").strip()
+                if ov and not str(item.get("overview") or "").strip():
+                    item["overview"] = ov
+                continue
+            if cache_key in pending_by_key:
+                pending_by_key[cache_key].append(item)
+            elif len(pending_by_key) < max_fetch:
+                pending_by_key[cache_key] = [item]
+                pending_meta[cache_key] = (source, mid, mtype)
+
+        if not pending_by_key:
+            return items
+
+        def _resolve_one(
+            key: Tuple[str, str, str],
+        ) -> Tuple[Tuple[str, str, str], str, str]:
+            source, mid, mtype = pending_meta[key]
+            chain = MediaChain()
+            media = None
+            kwargs: Dict[str, Any] = {}
+            if mtype is not None and mtype != MediaType.UNKNOWN:
+                kwargs["mtype"] = mtype
+            if source is not None and mid:
+                kwargs["media_source"] = source
+                kwargs["media_id"] = mid
+            try:
+                media = chain.recognize_media(**kwargs)
+            except TypeError:
+                legacy_kwargs: Dict[str, Any] = {}
+                if mtype is not None and mtype != MediaType.UNKNOWN:
+                    legacy_kwargs["mtype"] = mtype
+                if source == MediaSource.TMDB and mid.isdigit():
+                    legacy_kwargs["tmdbid"] = int(mid)
+                elif source == MediaSource.Douban and mid:
+                    legacy_kwargs["doubanid"] = mid
+                if legacy_kwargs:
+                    try:
+                        media = chain.recognize_media(**legacy_kwargs)
+                    except Exception:
+                        media = None
+            except Exception:
+                media = None
+            if media is None:
+                return key, "", ""
+            data = self._portal_dump(media)
+            if not isinstance(data, dict):
+                return key, "", ""
+            resolved = str(data.get("title") or data.get("cn_name") or "").strip()
+            overview = str(data.get("overview") or "").strip()
+            return key, resolved, overview
+
+        executor = ThreadPoolExecutor(max_workers=min(4, len(pending_by_key)))
+        try:
+            future_map = {
+                executor.submit(_resolve_one, key): key for key in pending_by_key
+            }
+            deadline = time.time() + 3.0
+            for fut, key in future_map.items():
+                remaining = max(0.05, deadline - time.time())
+                try:
+                    _, resolved, overview = fut.result(timeout=remaining)
+                except Exception:
+                    continue
+                with self._lock:
+                    if len(self._portal_cn_title_cache) >= 600:
+                        self._portal_cn_title_cache.clear()
+                    self._portal_cn_title_cache[key] = (
+                        time.time(),
+                        {"title": resolved, "overview": overview},
+                    )
+                if resolved and self._has_cjk(resolved):
+                    for target_item in pending_by_key.get(key, []):
+                        target_item["title"] = resolved
+                        if overview and not str(target_item.get("overview") or "").strip():
+                            target_item["overview"] = overview
+        finally:
+            executor.shutdown(wait=False)
+        return items
+
     def _portal_trending_candidate(
         self, raw: Any, default_type: Optional[MediaType] = None
     ) -> Optional[Dict[str, Any]]:
@@ -3741,7 +3892,14 @@ class WechatSubscribe(_PluginBase):
         data = self._portal_dump(raw)
         if not isinstance(data, dict) or not data:
             return None
-        title = str(data.get("title") or data.get("name") or "").strip()
+        raw_title = str(data.get("title") or data.get("name") or "").strip()
+        cn_title = str(
+            data.get("name_cn") or data.get("cn_name") or data.get("chinese_title") or ""
+        ).strip()
+        if cn_title and (not raw_title or not self._has_cjk(raw_title)):
+            title = cn_title
+        else:
+            title = raw_title
         if not title:
             return None
         mtype = (
@@ -3882,13 +4040,15 @@ class WechatSubscribe(_PluginBase):
                 items.append(candidate)
                 added_this_step += 1
                 if len(items) >= self.PORTAL_TRENDING_LIMIT:
-                    return items
+                    break
+            if len(items) >= self.PORTAL_TRENDING_LIMIT:
+                break
             # 主数据源已拿到有效结果时无需再叠加回退源
             if added_this_step > 0 and not (
                 category == "all" and method_name == "douban_movie_showing"
             ):
                 break
-        return items
+        return self._localize_portal_candidates_zh(items)
 
     async def api_portal_media_trending(self, request: Request) -> Response:
         """返回门户首页热门影视列表（流行趋势 / 热门电影 / 热门剧集 / 正在热映）。"""
@@ -4257,6 +4417,13 @@ class WechatSubscribe(_PluginBase):
                 if not trust_wd and exact_dt is not None and (day_dt - exact_dt).days > 90:
                     continue
                 _push_month_day(day_num, cand, limit=8 if trust_wd else 6)
+
+        all_cal_items: List[Dict[str, Any]] = []
+        for bucket in week_buckets.values():
+            all_cal_items.extend(bucket)
+        for bucket in month_buckets.values():
+            all_cal_items.extend(bucket)
+        self._localize_portal_candidates_zh(all_cal_items, max_fetch=8)
 
         week_days = []
         for wd in range(1, 8):
@@ -5233,6 +5400,14 @@ class WechatSubscribe(_PluginBase):
                 self._fetch_portal_media_detail, title, year, mtype, source, media_id, season
             )
             if detail.get("title"):
+                if self._has_cjk(str(detail.get("title") or "")):
+                    self._remember_cn_title_cache(
+                        self._media_source(detail.get("media_source")) or source,
+                        str(detail.get("media_id") or media_id),
+                        self._media_type(detail.get("type")) or mtype,
+                        str(detail.get("title") or ""),
+                        str(detail.get("overview") or ""),
+                    )
                 with self._lock:
                     if len(self._portal_detail_cache) >= 200:
                         self._portal_detail_cache.clear()

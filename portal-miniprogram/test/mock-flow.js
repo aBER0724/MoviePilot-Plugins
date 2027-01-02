@@ -255,11 +255,12 @@ global.wx = {
       return respond(opts, 200, { success: true, data, message: 'ok' })
     }
     if (p === '/api/media/detail') {
-      const title = url.searchParams.get('title') || '未知影片'
+      const rawTitle = url.searchParams.get('title') || '未知影片'
       const mediaType = url.searchParams.get('type') || '电视剧'
       const mediaId = url.searchParams.get('media_id') || '209867'
       const mediaSource = url.searchParams.get('media_source') || 'themoviedb'
       const reqSeason = Number(url.searchParams.get('season') || '1') || 1
+      const title = mediaId === '335984' ? '银翼杀手2049（中文译名）' : rawTitle
       return respond(opts, 200, {
         success: true,
         data: {
@@ -648,11 +649,11 @@ async function scrollNearBottom(stage) {
   await press('加载更多')
   await waitFor(() => pageText().includes('银翼杀手2049') && pageText().includes('已加载 3 部'), '分类列表加载第2页')
   assert(requests.some(r => r.path === '/api/media/trending' && r.url.includes('page=2')), '未请求 trending page=2')
-  // Open detail from page 2 item, then go back -> page 2 item still present
+  // Open detail from page 2 item (returns localized title), then go back -> grid card updates live!
   await pressContaining('银翼杀手2049')
-  await waitFor(() => pageText().includes('详细信息') && pageText().includes('银翼杀手2049'), '从分类列表进入详情页')
+  await waitFor(() => pageText().includes('详细信息') && pageText().includes('银翼杀手2049（中文译名）'), '从分类列表进入详情页加载中文标题')
   app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
-  await waitFor(() => pageText().includes('已加载 3 部') && pageText().includes('银翼杀手2049'), '详情返回分类列表保留分页内容')
+  await waitFor(() => pageText().includes('已加载 3 部') && pageText().includes('银翼杀手2049（中文译名）'), '详情返回分类网格同步更新中文标题')
   app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
   await waitFor(() => pageText().includes('放送日历'), '分类列表返回首页')
   console.log('SUCCESS category more pagination & back stack')

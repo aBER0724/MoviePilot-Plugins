@@ -22,7 +22,7 @@ const ACCENT_DARK: u32 = 0x047857;
 const ACCENT_SOFT: u32 = 0xd1fae5;
 const AMBER: u32 = 0xd97706;
 const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.10.0";
+const APP_VERSION: &str = "1.11.0";
 const SUBS_PAGE_SIZE: i64 = 20;
 const EMBY_LATEST_STEP: i64 = 24;
 const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
@@ -800,6 +800,15 @@ fn set_calendar_mode(s: State, mode: &'static str) {
 }
 
 fn load_home_calendar_month(s: State, target_month: Option<String>, force_refresh: bool) {
+    load_home_calendar_month_with_date(s, target_month, None, force_refresh);
+}
+
+fn load_home_calendar_month_with_date(
+    s: State,
+    target_month: Option<String>,
+    preferred_date: Option<String>,
+    force_refresh: bool,
+) {
     let token = s.token.get();
     if token.is_empty() {
         return;
@@ -828,10 +837,17 @@ fn load_home_calendar_month(s: State, target_month: Option<String>, force_refres
                 let prev_date = s.calendar_selected_date.get();
                 let prev_month = s.calendar_month.get();
                 let month_changed = !month.is_empty() && month != prev_month;
+                let pref = preferred_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty() && effective.iter().any(|day| day.date == *d))
+                    .map(str::to_string);
                 let keep_prev = !month_changed
                     && !prev_date.is_empty()
                     && effective.iter().any(|d| d.date == prev_date);
-                let target_date = if keep_prev {
+                let target_date = if let Some(d) = pref {
+                    d
+                } else if keep_prev {
                     prev_date
                 } else if let Some(today_day) = effective.iter().find(|d| d.is_today) {
                     today_day.date.clone()
@@ -1083,6 +1099,7 @@ fn fetch_detail_for_current(
                 {
                     s.detail_season.set(first_season);
                 }
+                sync_candidate_from_detail(s, &target, &detail);
                 s.detail_data.set(Some(detail));
                 s.detail_error.set(String::new());
             }
@@ -1099,6 +1116,102 @@ fn fetch_detail_for_current(
         }
         s.detail_loading.set(false);
     });
+}
+
+fn apply_detail_to_candidate(
+    cand: &mut Candidate,
+    target: &DetailTarget,
+    detail: &MediaDetail,
+) -> bool {
+    let id_match = (!target.media_id.trim().is_empty()
+        && cand.media_id.trim() == target.media_id.trim()
+        && (target.media_source.trim().is_empty()
+            || cand.media_source.trim().is_empty()
+            || cand.media_source.trim() == target.media_source.trim()))
+        || (!detail.media_id.trim().is_empty()
+            && cand.media_id.trim() == detail.media_id.trim()
+            && (detail.media_source.trim().is_empty()
+                || cand.media_source.trim().is_empty()
+                || cand.media_source.trim() == detail.media_source.trim()));
+    let title_match = !target.title.trim().is_empty()
+        && cand.title.trim() == target.title.trim()
+        && (target.year.trim().is_empty() || cand.year.trim() == target.year.trim());
+    if !id_match && !title_match {
+        return false;
+    }
+    let mut changed = false;
+    let new_title = detail.title.trim();
+    if !new_title.is_empty() && cand.title.trim() != new_title {
+        cand.title = new_title.to_string();
+        changed = true;
+    }
+    if cand.poster.is_none() && detail.poster.is_some() {
+        cand.poster = detail.poster.clone();
+        changed = true;
+    }
+    if cand.vote.is_none() && detail.vote.is_some() {
+        cand.vote = detail.vote;
+        changed = true;
+    }
+    if cand.year.trim().is_empty() && !detail.year.trim().is_empty() {
+        cand.year = detail.year.clone();
+        changed = true;
+    }
+    if cand.overview.trim().is_empty() && !detail.overview.trim().is_empty() {
+        cand.overview = detail.overview.clone();
+        changed = true;
+    }
+    changed
+}
+
+fn sync_candidate_list_from_detail(
+    sig: Signal<Vec<Candidate>>,
+    target: &DetailTarget,
+    detail: &MediaDetail,
+) {
+    let mut list = sig.get();
+    let mut any_changed = false;
+    for cand in &mut list {
+        if apply_detail_to_candidate(cand, target, detail) {
+            any_changed = true;
+        }
+    }
+    if any_changed {
+        sig.set(list);
+    }
+}
+
+fn sync_calendar_days_from_detail(
+    sig: Signal<Vec<CalendarDay>>,
+    target: &DetailTarget,
+    detail: &MediaDetail,
+) {
+    let mut days = sig.get();
+    let mut any_changed = false;
+    for day in &mut days {
+        for cand in &mut day.items {
+            if apply_detail_to_candidate(cand, target, detail) {
+                any_changed = true;
+            }
+        }
+    }
+    if any_changed {
+        sig.set(days);
+    }
+}
+
+fn sync_candidate_from_detail(s: State, target: &DetailTarget, detail: &MediaDetail) {
+    if detail.title.trim().is_empty() {
+        return;
+    }
+    sync_candidate_list_from_detail(s.home_all, target, detail);
+    sync_candidate_list_from_detail(s.home_movie, target, detail);
+    sync_candidate_list_from_detail(s.home_tv, target, detail);
+    sync_candidate_list_from_detail(s.home_showing, target, detail);
+    sync_candidate_list_from_detail(s.more_items, target, detail);
+    sync_candidate_list_from_detail(s.search_results, target, detail);
+    sync_calendar_days_from_detail(s.calendar_days, target, detail);
+    sync_calendar_days_from_detail(s.calendar_month_days, target, detail);
 }
 
 fn open_candidate_detail(s: State, candidate: Candidate) {
@@ -3190,27 +3303,98 @@ fn calendar_day_short_date(day: &CalendarDay) -> String {
     day.label.clone()
 }
 
-fn calendar_month_weeks(s: State) -> Vec<Vec<Option<CalendarDay>>> {
+#[derive(Clone, Debug, PartialEq)]
+enum CalendarGridCell {
+    Current(CalendarDay),
+    Adjacent {
+        month: String,
+        date: String,
+        day_num: i64,
+    },
+}
+
+fn build_month_weeks_with_adjacent(
+    monthly: Vec<CalendarDay>,
+    first_weekday: i64,
+    month_ym: &str,
+) -> Vec<Vec<CalendarGridCell>> {
+    if monthly.is_empty() {
+        return Vec::new();
+    }
+    let lead = (first_weekday.clamp(1, 7) - 1) as usize;
+    let cur_ym = if !month_ym.trim().is_empty() {
+        Some(month_ym.trim().to_string())
+    } else {
+        monthly
+            .first()
+            .and_then(|d| parse_ymd(&d.date))
+            .map(|(y, m, _)| format!("{y:04}-{m:02}"))
+    };
+    let prev_info = cur_ym
+        .as_deref()
+        .and_then(|ym| shift_month_str(ym, -1))
+        .and_then(|prev_ym| {
+            let mut parts = prev_ym.split('-');
+            let py = parts.next()?.parse::<i64>().ok()?;
+            let pm = parts.next()?.parse::<i64>().ok()?;
+            Some((prev_ym, py, pm, days_in_month_calc(py, pm)))
+        });
+    let next_info = cur_ym
+        .as_deref()
+        .and_then(|ym| shift_month_str(ym, 1))
+        .and_then(|next_ym| {
+            let mut parts = next_ym.split('-');
+            let ny = parts.next()?.parse::<i64>().ok()?;
+            let nm = parts.next()?.parse::<i64>().ok()?;
+            Some((next_ym, ny, nm))
+        });
+
+    let mut cells: Vec<CalendarGridCell> = Vec::with_capacity(lead + monthly.len() + 6);
+    if lead > 0 {
+        if let Some((prev_ym, py, pm, prev_total)) = prev_info {
+            let start = prev_total - (lead as i64) + 1;
+            for d in start..=prev_total {
+                cells.push(CalendarGridCell::Adjacent {
+                    month: prev_ym.clone(),
+                    date: format!("{py:04}-{pm:02}-{d:02}"),
+                    day_num: d,
+                });
+            }
+        }
+    }
+    for d in monthly {
+        cells.push(CalendarGridCell::Current(d));
+    }
+    let mut next_d = 1_i64;
+    while cells.len() % 7 != 0 {
+        if let Some((ref next_ym, ny, nm)) = next_info {
+            cells.push(CalendarGridCell::Adjacent {
+                month: next_ym.clone(),
+                date: format!("{ny:04}-{nm:02}-{next_d:02}"),
+                day_num: next_d,
+            });
+        } else {
+            cells.push(CalendarGridCell::Adjacent {
+                month: String::new(),
+                date: String::new(),
+                day_num: next_d,
+            });
+        }
+        next_d += 1;
+    }
+    cells.chunks(7).map(|chunk| chunk.to_vec()).collect()
+}
+
+fn calendar_month_weeks(s: State) -> Vec<Vec<CalendarGridCell>> {
     let monthly = s.calendar_month_days.get();
     if monthly.is_empty() {
         let weekly = s.calendar_days.get();
         if weekly.is_empty() {
             return Vec::new();
         }
-        return vec![weekly.into_iter().map(Some).collect()];
+        return vec![weekly.into_iter().map(CalendarGridCell::Current).collect()];
     }
-    let lead = (s.calendar_first_weekday.get().clamp(1, 7) - 1) as usize;
-    let mut cells: Vec<Option<CalendarDay>> = Vec::with_capacity(lead + monthly.len() + 6);
-    for _ in 0..lead {
-        cells.push(None);
-    }
-    for d in monthly {
-        cells.push(Some(d));
-    }
-    while cells.len() % 7 != 0 {
-        cells.push(None);
-    }
-    cells.chunks(7).map(|chunk| chunk.to_vec()).collect()
+    build_month_weeks_with_adjacent(monthly, s.calendar_first_weekday.get(), &s.calendar_month.get())
 }
 
 fn calendar_timeline_columns(s: State) -> (Vec<CalendarDay>, bool) {
@@ -3233,9 +3417,50 @@ fn calendar_timeline_columns(s: State) -> (Vec<CalendarDay>, bool) {
     (days, false)
 }
 
-fn calendar_cell_view(s: State, cell_opt: Option<CalendarDay>) -> impl IntoElement {
-    let Some(day) = cell_opt else {
-        return view().flex_1().min_w(px(0.0)).h(px(64.0));
+fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement {
+    let day = match cell_data {
+        CalendarGridCell::Current(d) => d,
+        CalendarGridCell::Adjacent {
+            month,
+            date,
+            day_num,
+        } => {
+            let target_month = month.clone();
+            let target_date = date.clone();
+            return view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(64.0))
+                .p(px(3.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgba(0x0f172a08))
+                .bg(rgba(0xf8fafc66))
+                .active(|style| style.opacity(0.72))
+                .on_press(move || {
+                    if !target_month.is_empty() {
+                        load_home_calendar_month_with_date(
+                            s,
+                            Some(target_month.clone()),
+                            if target_date.is_empty() {
+                                None
+                            } else {
+                                Some(target_date.clone())
+                            },
+                            false,
+                        );
+                    }
+                })
+                .child(
+                    view().px(px(2.0)).child(
+                        text(day_num.to_string())
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xcbd5e1)),
+                    ),
+                );
+        }
     };
     let day_date = day.date.clone();
     let day_wd = day.weekday;
@@ -3982,13 +4207,24 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             .collect::<Vec<_>>()
                                     },
                                     |(idx, week)| {
-                                        let first_date = week
-                                            .iter()
-                                            .flatten()
-                                            .next()
-                                            .map(|d| d.date.as_str())
-                                            .unwrap_or("");
-                                        format!("cal-wk-{idx}-{first_date}")
+                                        let mut sig = format!("cal-wk-{idx}");
+                                        for cell in week {
+                                            match cell {
+                                                CalendarGridCell::Current(d) => {
+                                                    sig.push('|');
+                                                    sig.push_str(&d.date);
+                                                    if let Some(first) = d.items.first() {
+                                                        sig.push(':');
+                                                        sig.push_str(&first.title);
+                                                    }
+                                                }
+                                                CalendarGridCell::Adjacent { date, .. } => {
+                                                    sig.push('|');
+                                                    sig.push_str(date);
+                                                }
+                                            }
+                                        }
+                                        sig
                                     },
                                     move |row, _| {
                                         let (_, week) = row.get();
@@ -4134,10 +4370,18 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 .child(each(
                                                     move || calendar_timeline_columns(s).0,
                                                     |day| {
+                                                        let titles: String = day
+                                                            .items
+                                                            .iter()
+                                                            .take(4)
+                                                            .map(|i| i.title.as_str())
+                                                            .collect::<Vec<_>>()
+                                                            .join(",");
                                                         format!(
-                                                            "tl-col-{}-{}",
+                                                            "tl-col-{}-{}-{}",
                                                             day.date,
-                                                            day.items.len()
+                                                            day.items.len(),
+                                                            titles
                                                         )
                                                     },
                                                     move |day, _| {
@@ -9685,5 +9929,56 @@ mod calendar_tests {
         assert_eq!(calendar_day_short_date(day2), "1月2日");
         let titles: Vec<&str> = day2.items.iter().map(|i| i.title.as_str()).collect();
         assert_eq!(titles, vec!["跨年新剧"]);
+
+        // Jan 1, 2027 is Friday -> leading 4 cells must show Dec 28, 29, 30, 31 (no empty blanks)
+        let weeks = build_month_weeks_with_adjacent(month_days, first_wd, &month);
+        assert_eq!(weeks.len(), 5);
+        assert_eq!(weeks[0].len(), 7);
+        assert_eq!(
+            weeks[0][0],
+            CalendarGridCell::Adjacent {
+                month: String::from("2026-12"),
+                date: String::from("2026-12-28"),
+                day_num: 28,
+            }
+        );
+        assert_eq!(
+            weeks[0][3],
+            CalendarGridCell::Adjacent {
+                month: String::from("2026-12"),
+                date: String::from("2026-12-31"),
+                day_num: 31,
+            }
+        );
+        assert!(matches!(weeks[0][4], CalendarGridCell::Current(ref d) if d.day_num == 1));
+    }
+
+    #[test]
+    fn detail_sync_updates_foreign_title_to_chinese_in_grid() {
+        let mut cand = Candidate {
+            title: String::from("En nombre de"),
+            year: String::from("2026"),
+            media_type: String::from("电影"),
+            media_source: String::from("tmdb"),
+            media_id: String::from("777001"),
+            ..Candidate::default()
+        };
+        let target = DetailTarget {
+            title: cand.title.clone(),
+            year: cand.year.clone(),
+            media_type: cand.media_type.clone(),
+            media_source: cand.media_source.clone(),
+            media_id: cand.media_id.clone(),
+            ..DetailTarget::default()
+        };
+        let detail = MediaDetail {
+            title: String::from("以他之名"),
+            year: String::from("2026"),
+            media_source: String::from("tmdb"),
+            media_id: String::from("777001"),
+            ..MediaDetail::default()
+        };
+        assert!(apply_detail_to_candidate(&mut cand, &target, &detail));
+        assert_eq!(cand.title, "以他之名");
     }
 }
