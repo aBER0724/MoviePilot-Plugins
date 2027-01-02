@@ -5485,12 +5485,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             if let Some(day) = calendar_selected_day(s) {
                                                 let sd = calendar_day_short_date_loc(l, &day);
                                                 let wd = weekday_label(l, day.weekday);
-                                                let today_tag = if day.is_today {
-                                                    tr(l, "（今天）", " (Today)")
-                                                } else {
-                                                    ""
-                                                };
-                                                format!("{sd} · {wd}{today_tag}")
+                                                format!("{sd} · {wd}")
                                             } else {
                                                 tr(l, "当日更新", "Releases").to_string()
                                             }
@@ -6464,12 +6459,7 @@ fn calendar_screen(s: State) -> impl IntoElement {
                                         if let Some(day) = calendar_selected_day(s) {
                                             let sd = calendar_day_short_date_loc(l, &day);
                                             let wd = weekday_label(l, day.weekday);
-                                            let today_tag = if day.is_today {
-                                                tr(l, "（今天）", " (Today)")
-                                            } else {
-                                                ""
-                                            };
-                                            format!("{sd} · {wd}{today_tag}")
+                                            format!("{sd} · {wd}")
                                         } else {
                                             tr(l, "当日更新", "Releases").to_string()
                                         }
@@ -6611,12 +6601,7 @@ fn calendar_day_screen(s: State) -> impl IntoElement {
                                 if let Some(day) = resolve_calendar_day_detail(s) {
                                     let sd = calendar_day_short_date_loc(l, &day);
                                     let wd = weekday_label(l, day.weekday);
-                                    let today_tag = if day.is_today {
-                                        tr(l, "（今天）", " (Today)")
-                                    } else {
-                                        ""
-                                    };
-                                    format!("{sd} · {wd}{today_tag}")
+                                    format!("{sd} · {wd}")
                                 } else {
                                     tr(l, "当日排期", "Daily Schedule").to_string()
                                 }
