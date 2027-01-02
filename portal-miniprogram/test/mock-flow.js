@@ -567,12 +567,15 @@ function findIconButton(src) {
   const btn = buttons[0]
   const icon = (btn.c || []).find(c => c.k === 'image' && c.im && c.im.src === src)
   assert(icon, `图标按钮缺少直接子图像节点 (${src})`)
-  assert.deepStrictEqual(btn.bo, [1, 1], `带 1px 边框的图标按钮应上报 border-origin 偏移 [1, 1]，实际: ${JSON.stringify(btn.bo)}`)
-  const cssLeft = icon.f[0] - btn.bo[0]
-  const cssTop = icon.f[1] - btn.bo[1]
-  const outerLeft = btn.bo[0] + cssLeft
+  if (typeof btn.s === 'string' && btn.s.includes('border:1px')) {
+    assert.deepStrictEqual(btn.bo, [1, 1], `带 1px 边框的图标按钮应上报 border-origin 偏移 [1, 1]，实际: ${JSON.stringify(btn.bo)}`)
+  }
+  const [boX, boY] = btn.bo || [0, 0]
+  const cssLeft = icon.f[0] - boX
+  const cssTop = icon.f[1] - boY
+  const outerLeft = boX + cssLeft
   const outerRight = btn.f[2] - (outerLeft + icon.f[2])
-  const outerTop = btn.bo[1] + cssTop
+  const outerTop = boY + cssTop
   const outerBottom = btn.f[3] - (outerTop + icon.f[3])
   assert.strictEqual(outerLeft, outerRight, `图标水平未居中 (${src}): left=${outerLeft}, right=${outerRight}`)
   assert.strictEqual(outerTop, outerBottom, `图标垂直未居中 (${src}): top=${outerTop}, bottom=${outerBottom}`)
@@ -813,7 +816,7 @@ async function scrollNearBottom(stage) {
   // Open dedicated full-screen Calendar subpage via 「完整日历」 pill while keeping Home in Timeline mode underneath!
   await press('完整日历')
   await waitFor(
-    () => pageText().includes('2026年4月 · 共 6 部排期') && pageText().includes('4月17日 · 周五') && !pageText().includes('热门影视'),
+    () => pageText().includes('本月共 6 部排期') && pageText().includes('4月17日 · 周五') && !pageText().includes('热门影视'),
     '点击「完整日历」应推入独立全屏放送日历子页',
   )
   await press('185部')

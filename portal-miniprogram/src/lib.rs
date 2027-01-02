@@ -5066,6 +5066,59 @@ fn calendar_displayed_month(s: State) -> String {
     s.calendar_month.get()
 }
 
+fn month_stepper_pill(
+    dk: bool,
+    show_nav: impl Fn() -> bool + Copy + 'static,
+    label: impl Fn() -> String + 'static,
+    on_prev: impl Fn() + Copy + 'static,
+    on_next: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let p = palette(dk);
+    view()
+        .h(px(36.0))
+        .px(px(SP_1))
+        .flex_row()
+        .items_center()
+        .rounded(px(RAD_PILL))
+        .border_1()
+        .border_color(rgba(p.border_subtle))
+        .bg(rgba(p.surface_subtle))
+        .child(when(show_nav, move || {
+            press_transition(
+                view()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(RAD_PILL))
+                    .items_center()
+                    .justify_center(),
+            )
+            .active(|style| style.scale(0.9).opacity(0.65))
+            .on_press(on_prev)
+            .child(kubai_icon(IconName::ChevronLeft, 14.0, IconTone::Primary, dk))
+        }))
+        .child(
+            text(label)
+                .px(px(SP_1))
+                .number_of_lines(1u32)
+                .text_size(px(TEXT_SM))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(p.text_primary)),
+        )
+        .child(when(show_nav, move || {
+            press_transition(
+                view()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(RAD_PILL))
+                    .items_center()
+                    .justify_center(),
+            )
+            .active(|style| style.scale(0.9).opacity(0.65))
+            .on_press(on_next)
+            .child(kubai_icon(IconName::ChevronRight, 14.0, IconTone::Primary, dk))
+        }))
+}
+
 fn home_calendar_section(s: State) -> impl IntoElement {
     let dk = is_dark(s);
     let p = palette(dk);
@@ -5148,95 +5201,49 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                         .items_center()
                         .justify_between()
                         .px(px(PAGE_X))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(SP_2))
-                                .child(when(
-                                    move || !s.calendar_month.get().is_empty(),
-                                    move || {
-                                        compact_icon_button(
-                                            dk,
-                                            IconName::ChevronLeft,
-                                            IconTone::Primary,
-                                            RAD_PILL,
-                                            move || {
-                                                let base = calendar_displayed_month(s);
-                                                if let Some(prev) = shift_month_str(&base, -1) {
-                                                    if s.calendar_mode.get() == "timeline"
-                                                        && timeline_scroll_to_date(
-                                                            s,
-                                                            &format!("{prev}-01"),
-                                                            true,
-                                                        )
-                                                    {
-                                                        s.calendar_timeline_user_scrolled.set(true);
-                                                        load_timeline_prev_month(s);
-                                                    } else {
-                                                        load_home_calendar_month(
-                                                            s,
-                                                            Some(prev),
-                                                            false,
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                        )
-                                    },
-                                ))
-                                .child(
-                                    text(move || {
-                                        let disp = calendar_displayed_month(s);
-                                        let label = if !disp.is_empty() {
-                                            format_month_label_loc(l, &disp)
-                                        } else {
-                                            s.calendar_month_label.get()
-                                        };
-                                        if !label.is_empty() {
-                                            label
-                                        } else {
-                                            tr(l, "本周排期", "Schedule").to_string()
-                                        }
-                                    })
-                                    .number_of_lines(1u32)
-                                    .text_size(px(TEXT_BASE))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(p.text_primary)),
-                                )
-                                .child(when(
-                                    move || !s.calendar_month.get().is_empty(),
-                                    move || {
-                                        compact_icon_button(
-                                            dk,
-                                            IconName::ChevronRight,
-                                            IconTone::Primary,
-                                            RAD_PILL,
-                                            move || {
-                                                let base = calendar_displayed_month(s);
-                                                if let Some(next) = shift_month_str(&base, 1) {
-                                                    if s.calendar_mode.get() == "timeline"
-                                                        && timeline_scroll_to_date(
-                                                            s,
-                                                            &format!("{next}-01"),
-                                                            true,
-                                                        )
-                                                    {
-                                                        s.calendar_timeline_user_scrolled.set(true);
-                                                        load_timeline_next_month(s);
-                                                    } else {
-                                                        load_home_calendar_month(
-                                                            s,
-                                                            Some(next),
-                                                            false,
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                        )
-                                    },
-                                )),
-                        )
+                        .child(month_stepper_pill(
+                            dk,
+                            move || !s.calendar_month.get().is_empty(),
+                            move || {
+                                let disp = calendar_displayed_month(s);
+                                let label = if !disp.is_empty() {
+                                    format_month_label_loc(l, &disp)
+                                } else {
+                                    s.calendar_month_label.get()
+                                };
+                                if !label.is_empty() {
+                                    label
+                                } else {
+                                    tr(l, "本周排期", "Schedule").to_string()
+                                }
+                            },
+                            move || {
+                                let base = calendar_displayed_month(s);
+                                if let Some(prev) = shift_month_str(&base, -1) {
+                                    if s.calendar_mode.get() == "timeline"
+                                        && timeline_scroll_to_date(s, &format!("{prev}-01"), true)
+                                    {
+                                        s.calendar_timeline_user_scrolled.set(true);
+                                        load_timeline_prev_month(s);
+                                    } else {
+                                        load_home_calendar_month(s, Some(prev), false);
+                                    }
+                                }
+                            },
+                            move || {
+                                let base = calendar_displayed_month(s);
+                                if let Some(next) = shift_month_str(&base, 1) {
+                                    if s.calendar_mode.get() == "timeline"
+                                        && timeline_scroll_to_date(s, &format!("{next}-01"), true)
+                                    {
+                                        s.calendar_timeline_user_scrolled.set(true);
+                                        load_timeline_next_month(s);
+                                    } else {
+                                        load_home_calendar_month(s, Some(next), false);
+                                    }
+                                }
+                            },
+                        ))
                         .child(
                             view()
                                 .flex_row()
@@ -6116,23 +6123,14 @@ fn calendar_screen(s: State) -> impl IntoElement {
                         )
                         .child(
                             text(move || {
-                                let month_str = s.calendar_month.get();
-                                let label = if !month_str.is_empty() {
-                                    format_month_label_loc(l, &month_str)
-                                } else {
-                                    s.calendar_month_label.get()
-                                };
                                 let total_items: usize = calendar_effective_days(s)
                                     .iter()
                                     .map(|d| d.items.len())
                                     .sum();
-                                if label.is_empty() {
-                                    tr(l, "完整月历与每日更新", "Monthly schedule & daily releases")
-                                        .to_string()
-                                } else if l == Locale::En {
-                                    format!("{label} · {total_items} releases")
+                                if l == Locale::En {
+                                    format!("{total_items} releases this month")
                                 } else {
-                                    format!("{label} · 共 {total_items} 部排期")
+                                    format!("本月共 {total_items} 部排期")
                                 }
                             })
                             .number_of_lines(1u32)
@@ -6162,77 +6160,35 @@ fn calendar_screen(s: State) -> impl IntoElement {
                                 .items_center()
                                 .justify_between()
                                 .px(px(PAGE_X))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(SP_2))
-                                        .child(when(
-                                            move || !s.calendar_month.get().is_empty(),
-                                            move || {
-                                                compact_icon_button(
-                                                    dk,
-                                                    IconName::ChevronLeft,
-                                                    IconTone::Primary,
-                                                    RAD_PILL,
-                                                    move || {
-                                                        let base = s.calendar_month.get();
-                                                        if let Some(prev) =
-                                                            shift_month_str(&base, -1)
-                                                        {
-                                                            load_home_calendar_month(
-                                                                s,
-                                                                Some(prev),
-                                                                false,
-                                                            );
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        ))
-                                        .child(
-                                            text(move || {
-                                                let cur = s.calendar_month.get();
-                                                let label = if !cur.is_empty() {
-                                                    format_month_label_loc(l, &cur)
-                                                } else {
-                                                    s.calendar_month_label.get()
-                                                };
-                                                if !label.is_empty() {
-                                                    label
-                                                } else {
-                                                    tr(l, "本月排期", "Schedule").to_string()
-                                                }
-                                            })
-                                            .number_of_lines(1u32)
-                                            .text_size(px(TEXT_BASE))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(p.text_primary)),
-                                        )
-                                        .child(when(
-                                            move || !s.calendar_month.get().is_empty(),
-                                            move || {
-                                                compact_icon_button(
-                                                    dk,
-                                                    IconName::ChevronRight,
-                                                    IconTone::Primary,
-                                                    RAD_PILL,
-                                                    move || {
-                                                        let base = s.calendar_month.get();
-                                                        if let Some(next) =
-                                                            shift_month_str(&base, 1)
-                                                        {
-                                                            load_home_calendar_month(
-                                                                s,
-                                                                Some(next),
-                                                                false,
-                                                            );
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        )),
-                                )
+                                .child(month_stepper_pill(
+                                    dk,
+                                    move || !s.calendar_month.get().is_empty(),
+                                    move || {
+                                        let cur = s.calendar_month.get();
+                                        let label = if !cur.is_empty() {
+                                            format_month_label_loc(l, &cur)
+                                        } else {
+                                            s.calendar_month_label.get()
+                                        };
+                                        if !label.is_empty() {
+                                            label
+                                        } else {
+                                            tr(l, "本月排期", "Schedule").to_string()
+                                        }
+                                    },
+                                    move || {
+                                        let base = s.calendar_month.get();
+                                        if let Some(prev) = shift_month_str(&base, -1) {
+                                            load_home_calendar_month(s, Some(prev), false);
+                                        }
+                                    },
+                                    move || {
+                                        let base = s.calendar_month.get();
+                                        if let Some(next) = shift_month_str(&base, 1) {
+                                            load_home_calendar_month(s, Some(next), false);
+                                        }
+                                    },
+                                ))
                                 .child(
                                     view()
                                         .flex_row()
