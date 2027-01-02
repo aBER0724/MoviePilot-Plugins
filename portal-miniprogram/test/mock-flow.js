@@ -678,9 +678,10 @@ async function scrollNearBottom(stage) {
     () => pageText().includes('4月18日 · 周六') && pageText().includes('鬼灭之刃') && pageText().includes('S4E03-E04'),
     '关闭「我的订阅」筛选后恢复全部日历排期',
   )
-  // Month Grid: tap day 18 cell -> selected day shows 4月18日 & 鬼灭之刃 & S4E03-E04; verify multi-episode badge does NOT overlap score badge on 112x168 poster
+  // Month Grid: calendar cells show update counts ("1部" / "5部") instead of truncated show titles!
   assert(!pageText().includes('天有更'), '不应显示冗余的 X天有更 文案')
-  await pressContaining('18鬼灭之')
+  assert(pressables().some(n => n.text === '171部') && pressables().some(n => n.text === '185部'), '月历格子应展示简洁的更新数量（如 1部 / 5部）而非截断片名')
+  await press('185部')
   await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03-E04'), '月历点击日期查看当日排期')
   {
     const dsCard = pressables().find(n => n.text.includes('鬼灭之刃') && n.text.includes('S4E03-E04'))
@@ -809,8 +810,26 @@ async function scrollNearBottom(stage) {
   app.event(findIconButton('/assets/icons/kb-chevron-left-line-light.png').id, 'onPress')
   await waitFor(() => pageText().includes('热门影视') && pageText().includes('查看全部 5 部') && pageText().includes('4月17日'), '从当日全部子页返回后应保持时间轴视图不变')
   assert(!pageText().includes('4月18日 · 周六'), '返回后不应被强制切回月历模式')
+  // Open dedicated full-screen Calendar subpage via 「完整日历」 pill while keeping Home in Timeline mode underneath!
+  await press('完整日历')
+  await waitFor(
+    () => pageText().includes('2026年4月 · 共 6 部排期') && pageText().includes('4月17日 · 周五（今天）') && !pageText().includes('热门影视'),
+    '点击「完整日历」应推入独立全屏放送日历子页',
+  )
+  await press('185部')
+  await waitFor(
+    () => pageText().includes('4月18日 · 周六') && pageText().includes('共 5 部更新') && pageText().includes('胆大党'),
+    '独立放送日历子页点击日期应在下方三列网格展示当日全部作品',
+  )
+  // Return to Today inside Calendar subpage, then press top-left Back -> Home is STILL in Timeline mode!
+  await press('返回今天')
+  await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('葬送的芙莉莲'), '独立放送日历子页点击返回今天')
+  const calBackBtn = flatten(page.data.root).find(n => n.p && flatten(n).some(c => c.k === 'image' && c.im && c.im.src === '/assets/icons/kb-chevron-left-line-light.png'))
+  assert(calBackBtn, '独立放送日历子页应显示左上角返回按钮')
+  app.event(calBackBtn.id, 'onPress')
+  await waitFor(() => pageText().includes('热门影视') && pageText().includes('查看全部 5 部'), '从独立放送日历子页返回首页后应保持时间轴视图')
   await press('月历')
-  await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('S1E08'), '切回月历视图')
+  await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('S1E08') && pageText().includes('查看全部 1 部'), '切回月历视图并显示当日「查看全部」子页入口')
   await pressContaining('S1E08')
   await waitFor(() => pageText().includes('葬送のフリーレン') && pageText().includes('Madhouse') && pageText().includes('主创团队') && pageText().includes('演员阵容') && pageText().includes('详细信息'), '日历进入详情页完整信息')
   assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376') && pageText().includes('豆瓣 35295405') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
@@ -1171,7 +1190,7 @@ async function scrollNearBottom(stage) {
   await press('English')
   await waitFor(() => pageText().includes('Appearance & Language') && pageText().includes('Sign Out') && pageText().includes('Home') && pageText().includes('Library'), '切换到英文界面')
   await press('Home')
-  await waitFor(() => pageText().includes('Broadcast Calendar') && pageText().includes('Trending') && pageText().includes('Apr 2026'), '首页英文国际化文案与日期')
+  await waitFor(() => pageText().includes('Calendar') && pageText().includes('Full') && pageText().includes('Trending') && pageText().includes('Apr 2026'), '首页英文国际化文案与日期')
   assertSaneFrames('home-dark-en', { expectPoster: true })
   await press('Profile')
   await waitFor(() => pageText().includes('Appearance & Language'), '返回英文个人页')

@@ -31,6 +31,7 @@ enum Tab {
     Profile,
     Search,
     CategoryMore,
+    Calendar,
     CalendarDay,
     Detail,
 }
@@ -1553,6 +1554,13 @@ fn candidate_dedup_key(item: &Candidate) -> String {
     } else {
         format!("{}|{}", item.title.trim(), item.year.trim())
     }
+}
+
+fn open_calendar_screen(s: State) {
+    if calendar_effective_days(s).is_empty() && !s.calendar_loading.get() {
+        load_home_calendar_month(s, None, false);
+    }
+    push_subpage(s, Tab::Calendar);
 }
 
 fn open_calendar_day(s: State, day: CalendarDay) {
@@ -3633,6 +3641,7 @@ fn main_screen(s: State) -> impl IntoElement {
                 || current == Tab::Detail
                 || current == Tab::Search
                 || current == Tab::CategoryMore
+                || current == Tab::Calendar
                 || current == Tab::CalendarDay,
             move || home_screen(s),
         ))
@@ -3665,6 +3674,22 @@ fn main_screen(s: State) -> impl IntoElement {
                             || s.nav_stack.get().contains(&Tab::CategoryMore)
                     },
                     move || category_more_screen(s),
+                )),
+        )
+        .child(
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .style_when(
+                    move || s.tab.get() != Tab::Calendar,
+                    |st| st.invisible(),
+                )
+                .child(when(
+                    move || {
+                        s.tab.get() == Tab::Calendar
+                            || s.nav_stack.get().contains(&Tab::Calendar)
+                    },
+                    move || calendar_screen(s),
                 )),
         )
         .child(
@@ -4385,16 +4410,14 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
         } => {
             let target_month = month.clone();
             let target_date = date.clone();
-            let adj_items = adj_day.as_ref().map(|d| d.items.as_slice()).unwrap_or(&[]);
-            let adj_total = adj_items.len();
-            let adj_first = adj_items.first().cloned();
-            let adj_overflow = adj_total.saturating_sub(1);
+            let adj_total = adj_day.as_ref().map(|d| d.items.len()).unwrap_or(0);
             let mut adj_cell = view()
                 .flex_1()
                 .min_w(px(0.0))
-                .h(px(64.0))
+                .h(px(52.0))
                 .p(px(SP_1))
-                .gap(px(2.0))
+                .justify_between()
+                .items_center()
                 .rounded(px(cell_r))
                 .border_1()
                 .border_color(rgba(p.border_subtle))
@@ -4431,38 +4454,29 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                         .text_color(rgb(p.text_muted)),
                 );
             let mini_r = if pill_r > RAD_XS { RAD_XS } else { pill_r };
-            if let Some(item) = adj_first {
+            if adj_total > 0 {
+                let count_label = if l == Locale::En {
+                    format!("{adj_total}")
+                } else {
+                    format!("{adj_total}部")
+                };
                 adj_cell = adj_cell.child(
                     view()
-                        .w_full()
                         .px(px(SP_1))
                         .py(px(1.5))
                         .rounded(px(mini_r))
                         .bg(rgba(p.surface_muted))
+                        .items_center()
+                        .justify_center()
                         .child(
-                            text(item.title)
+                            text(count_label)
                                 .number_of_lines(1u32)
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text_secondary)),
                         ),
                 );
-                if adj_overflow > 0 {
-                    let more_label = if l == Locale::En {
-                        format!("+{adj_overflow}")
-                    } else {
-                        format!("+{adj_overflow}部")
-                    };
-                    adj_cell = adj_cell.child(
-                        text(more_label)
-                            .number_of_lines(1u32)
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text_muted)),
-                    );
-                }
             }
             return adj_cell;
         }
@@ -4476,13 +4490,6 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
     };
     let is_today = day.is_today;
     let total_items = day.items.len();
-    let first_item = day.items.first().cloned();
-    let second_item = if total_items == 2 {
-        day.items.get(1).cloned()
-    } else {
-        None
-    };
-    let overflow_count = total_items.saturating_sub(1);
     let has_sub = day
         .items
         .iter()
@@ -4497,9 +4504,9 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
     let mut cell = view()
         .flex_1()
         .min_w(px(0.0))
-        .h(px(64.0))
+        .h(px(52.0))
         .p(px(SP_1))
-        .gap(px(2.0))
+        .justify_between()
         .rounded(px(cell_r))
         .border_1()
         .border_color(move || {
@@ -4539,6 +4546,7 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
         })
         .child(
             view()
+                .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -4579,100 +4587,47 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
         );
 
     let mini_r = if pill_r > RAD_XS { RAD_XS } else { pill_r };
-    if let Some(item1) = first_item {
-        let sub1 = is_candidate_subscribed(s, &item1);
-        let d1_bg = day_date.clone();
-        let d1_tx = day_date.clone();
-        cell = cell.child(
-            view()
-                .w_full()
-                .px(px(SP_1))
-                .py(px(1.5))
-                .rounded(px(mini_r))
-                .bg(move || {
-                    if s.calendar_selected_date.get() == d1_bg {
-                        rgba(0xffffff28)
-                    } else if sub1 {
-                        rgba(p.accent_soft_strong)
-                    } else {
-                        rgba(p.surface_muted)
-                    }
-                })
-                .child(
-                    text(item1.title)
-                        .number_of_lines(1u32)
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if s.calendar_selected_date.get() == d1_tx {
-                                rgb(p.text_on_accent)
-                            } else if sub1 {
-                                rgb(p.accent_text)
-                            } else {
-                                rgb(p.text_secondary)
-                            }
-                        }),
-                ),
-        );
-    }
-
-    if let Some(item2) = second_item {
-        let sub2 = is_candidate_subscribed(s, &item2);
-        let d2_bg = day_date.clone();
-        let d2_tx = day_date.clone();
-        cell = cell.child(
-            view()
-                .w_full()
-                .px(px(SP_1))
-                .py(px(1.5))
-                .rounded(px(mini_r))
-                .bg(move || {
-                    if s.calendar_selected_date.get() == d2_bg {
-                        rgba(0xffffff22)
-                    } else if sub2 {
-                        rgba(p.accent_soft_strong)
-                    } else {
-                        rgba(p.surface_muted)
-                    }
-                })
-                .child(
-                    text(item2.title)
-                        .number_of_lines(1u32)
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if s.calendar_selected_date.get() == d2_tx {
-                                rgb(p.text_on_accent)
-                            } else if sub2 {
-                                rgb(p.accent_text)
-                            } else {
-                                rgb(p.text_secondary)
-                            }
-                        }),
-                ),
-        );
-    } else if total_items > 2 {
-        let d_more_tx = day_date.clone();
-        let more_label = if l == Locale::En {
-            format!("+{overflow_count}")
+    if total_items > 0 {
+        let count_label = if l == Locale::En {
+            format!("{total_items}")
         } else {
-            format!("+{overflow_count}部")
+            format!("{total_items}部")
         };
+        let d_bg = day_date.clone();
+        let d_tx = day_date;
         cell = cell.child(
-            text(more_label)
-                .number_of_lines(1u32)
-                .text_size(px(9.0))
-                .line_height(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if s.calendar_selected_date.get() == d_more_tx {
-                        rgb(0xd1fae5)
+            view()
+                .w_full()
+                .px(px(SP_1))
+                .py(px(1.5))
+                .rounded(px(mini_r))
+                .items_center()
+                .justify_center()
+                .bg(move || {
+                    if s.calendar_selected_date.get() == d_bg {
+                        rgba(0xffffff28)
+                    } else if has_sub {
+                        rgba(p.accent_soft_strong)
                     } else {
-                        rgb(p.accent_text)
+                        rgba(p.surface_muted)
                     }
-                }),
+                })
+                .child(
+                    text(count_label)
+                        .number_of_lines(1u32)
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if s.calendar_selected_date.get() == d_tx {
+                                rgb(p.text_on_accent)
+                            } else if has_sub {
+                                rgb(p.accent_text)
+                            } else {
+                                rgb(p.text_secondary)
+                            }
+                        }),
+                ),
         );
     }
 
@@ -5128,10 +5083,44 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                         .justify_between()
                         .px(px(PAGE_X))
                         .child(
-                            text(tr(l, "放送日历", "Broadcast Calendar"))
-                                .text_size(px(TEXT_XL))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(p.text_primary)),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_2))
+                                .child(
+                                    text(tr(l, "放送日历", "Calendar"))
+                                        .text_size(px(TEXT_XL))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(p.text_primary)),
+                                )
+                                .child(
+                                    press_transition(
+                                        view()
+                                            .h(px(26.0))
+                                            .px(px(SP_2))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .rounded(px(RAD_PILL))
+                                            .border_1()
+                                            .border_color(rgba(p.accent_border))
+                                            .bg(rgba(p.accent_soft)),
+                                    )
+                                    .active(|style| style.scale(0.95).opacity(0.82))
+                                    .on_press(move || open_calendar_screen(s))
+                                    .child(
+                                        text(tr(l, "完整日历", "Full"))
+                                            .text_size(px(TEXT_XS))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.accent_text)),
+                                    )
+                                    .child(kubai_icon(
+                                        IconName::ArrowRight,
+                                        11.0,
+                                        IconTone::Accent,
+                                        dk,
+                                    )),
+                                ),
                         )
                         .child(
                             segment_track(dk)
@@ -5510,24 +5499,52 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(p.text_primary)),
                                     )
-                                    .child(
-                                        text(move || {
-                                            let count = calendar_selected_day(s)
-                                                .map(|d| d.items.len())
-                                                .unwrap_or(0);
-                                            if count > 0 {
-                                                if l == Locale::En {
-                                                    format!("{count} titles")
-                                                } else {
-                                                    format!("共 {count} 部")
+                                    .child(when(
+                                        move || {
+                                            calendar_selected_day(s)
+                                                .map(|d| !d.items.is_empty())
+                                                .unwrap_or(false)
+                                        },
+                                        move || {
+                                            press_transition(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(2.0))
+                                                    .px(px(SP_2))
+                                                    .py(px(SP_1))
+                                                    .rounded(px(RAD_PILL))
+                                                    .bg(rgba(p.accent_soft)),
+                                            )
+                                            .active(|style| style.scale(0.95).opacity(0.82))
+                                            .on_press(move || {
+                                                if let Some(day) = calendar_selected_day(s) {
+                                                    open_calendar_day(s, day);
                                                 }
-                                            } else {
-                                                String::new()
-                                            }
-                                        })
-                                        .text_size(px(TEXT_SM))
-                                        .text_color(rgb(p.text_muted)),
-                                    ),
+                                            })
+                                            .child(
+                                                text(move || {
+                                                    let count = calendar_selected_day(s)
+                                                        .map(|d| d.items.len())
+                                                        .unwrap_or(0);
+                                                    if l == Locale::En {
+                                                        format!("View all {count}")
+                                                    } else {
+                                                        format!("查看全部 {count} 部")
+                                                    }
+                                                })
+                                                .text_size(px(TEXT_XS))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.accent_text)),
+                                            )
+                                            .child(kubai_icon(
+                                                IconName::ArrowRight,
+                                                11.0,
+                                                IconTone::Accent,
+                                                dk,
+                                            ))
+                                        },
+                                    )),
                             )
                             .child(when(
                                 move || {
@@ -6069,6 +6086,500 @@ fn category_more_screen(s: State) -> impl IntoElement {
                                 );
                             },
                         )),
+                ),
+        )
+}
+
+fn calendar_screen(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    enter_rise(view().flex_1(), DUR_MD)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(SP_3))
+                .px(px(PAGE_X))
+                .pt(px(SP_4))
+                .pb(px(SP_3))
+                .child(header_kubai_button(s, IconName::ChevronLeft, move || {
+                    pop_subpage(s)
+                }))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(SP_1))
+                        .child(
+                            text(tr(l, "放送日历", "Broadcast Calendar"))
+                                .number_of_lines(1u32)
+                                .text_size(px(TEXT_XL))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(p.text_primary)),
+                        )
+                        .child(
+                            text(move || {
+                                let month_str = s.calendar_month.get();
+                                let label = if !month_str.is_empty() {
+                                    format_month_label_loc(l, &month_str)
+                                } else {
+                                    s.calendar_month_label.get()
+                                };
+                                let total_items: usize = calendar_effective_days(s)
+                                    .iter()
+                                    .map(|d| d.items.len())
+                                    .sum();
+                                if label.is_empty() {
+                                    tr(l, "完整月历与每日更新", "Monthly schedule & daily releases")
+                                        .to_string()
+                                } else if l == Locale::En {
+                                    format!("{label} · {total_items} releases")
+                                } else {
+                                    format!("{label} · 共 {total_items} 部排期")
+                                }
+                            })
+                            .number_of_lines(1u32)
+                            .text_size(px(TEXT_SM))
+                            .text_color(rgb(p.text_muted)),
+                        ),
+                )
+                .child(refresh_icon_button(s, move || {
+                    let cur = s.calendar_month.get();
+                    load_home_calendar_month(
+                        s,
+                        if cur.is_empty() { None } else { Some(cur) },
+                        true,
+                    );
+                })),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .child(
+                    view()
+                        .pb(px(DOCK_CLEARANCE))
+                        .gap(px(SP_3))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(PAGE_X))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(SP_2))
+                                        .child(when(
+                                            move || !s.calendar_month.get().is_empty(),
+                                            move || {
+                                                compact_icon_button(
+                                                    dk,
+                                                    IconName::ChevronLeft,
+                                                    IconTone::Primary,
+                                                    RAD_PILL,
+                                                    move || {
+                                                        let base = s.calendar_month.get();
+                                                        if let Some(prev) =
+                                                            shift_month_str(&base, -1)
+                                                        {
+                                                            load_home_calendar_month(
+                                                                s,
+                                                                Some(prev),
+                                                                false,
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        ))
+                                        .child(
+                                            text(move || {
+                                                let cur = s.calendar_month.get();
+                                                let label = if !cur.is_empty() {
+                                                    format_month_label_loc(l, &cur)
+                                                } else {
+                                                    s.calendar_month_label.get()
+                                                };
+                                                if !label.is_empty() {
+                                                    label
+                                                } else {
+                                                    tr(l, "本月排期", "Schedule").to_string()
+                                                }
+                                            })
+                                            .number_of_lines(1u32)
+                                            .text_size(px(TEXT_BASE))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(p.text_primary)),
+                                        )
+                                        .child(when(
+                                            move || !s.calendar_month.get().is_empty(),
+                                            move || {
+                                                compact_icon_button(
+                                                    dk,
+                                                    IconName::ChevronRight,
+                                                    IconTone::Primary,
+                                                    RAD_PILL,
+                                                    move || {
+                                                        let base = s.calendar_month.get();
+                                                        if let Some(next) =
+                                                            shift_month_str(&base, 1)
+                                                        {
+                                                            load_home_calendar_month(
+                                                                s,
+                                                                Some(next),
+                                                                false,
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .gap(px(SP_2))
+                                        .child(when(
+                                            move || {
+                                                let today = s.calendar_today_date.get();
+                                                if today.is_empty() {
+                                                    return false;
+                                                }
+                                                let cur_month = s.calendar_month.get();
+                                                let sel = s.calendar_selected_date.get();
+                                                (!cur_month.is_empty()
+                                                    && !today.starts_with(&cur_month))
+                                                    || (!sel.is_empty() && sel != today)
+                                            },
+                                            move || {
+                                                enter_fade(
+                                                    view()
+                                                        .h(px(36.0))
+                                                        .px(px(SP_2 + 2.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(RAD_PILL))
+                                                        .border_1()
+                                                        .border_color(rgba(p.accent_border))
+                                                        .bg(rgba(p.accent_soft))
+                                                        .transition()
+                                                        .duration(DUR_FAST)
+                                                        .ease_bezier(
+                                                            EASE_OUT_STRONG[0],
+                                                            EASE_OUT_STRONG[1],
+                                                            EASE_OUT_STRONG[2],
+                                                            EASE_OUT_STRONG[3],
+                                                        )
+                                                        .active(|style| {
+                                                            style.scale(0.95).opacity(0.82)
+                                                        })
+                                                        .on_press(move || {
+                                                            let today =
+                                                                s.calendar_today_date.get();
+                                                            let cur_month = s.calendar_month.get();
+                                                            if !today.is_empty()
+                                                                && !cur_month.is_empty()
+                                                                && !today.starts_with(&cur_month)
+                                                            {
+                                                                let today_ym: String = today
+                                                                    .chars()
+                                                                    .take(7)
+                                                                    .collect();
+                                                                load_home_calendar_month(
+                                                                    s,
+                                                                    Some(today_ym),
+                                                                    false,
+                                                                );
+                                                            } else if !today.is_empty() {
+                                                                s.calendar_selected_date
+                                                                    .set(today);
+                                                            }
+                                                        })
+                                                        .child(
+                                                            text(tr(l, "返回今天", "Today"))
+                                                                .text_size(px(TEXT_SM))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(p.accent_text)),
+                                                        ),
+                                                    DUR_FAST,
+                                                )
+                                            },
+                                        ))
+                                        .child(
+                                            view()
+                                                .h(px(36.0))
+                                                .px(px(SP_3))
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(SP_1))
+                                                .rounded(px(RAD_PILL))
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if s.calendar_only_my_subs.get() {
+                                                        rgba(p.accent_border)
+                                                    } else {
+                                                        rgba(p.border_subtle)
+                                                    }
+                                                })
+                                                .bg(move || {
+                                                    if s.calendar_only_my_subs.get() {
+                                                        rgba(p.accent_soft)
+                                                    } else {
+                                                        rgba(p.surface_subtle)
+                                                    }
+                                                })
+                                                .transition()
+                                                .duration(DUR_FAST)
+                                                .ease_bezier(
+                                                    EASE_OUT_STRONG[0],
+                                                    EASE_OUT_STRONG[1],
+                                                    EASE_OUT_STRONG[2],
+                                                    EASE_OUT_STRONG[3],
+                                                )
+                                                .active(|style| style.scale(0.95).opacity(0.82))
+                                                .on_press(move || toggle_calendar_only_my_subs(s))
+                                                .child(when(
+                                                    move || s.calendar_only_my_subs.get(),
+                                                    move || {
+                                                        kubai_icon_filled(
+                                                            IconName::Bookmark,
+                                                            14.0,
+                                                            IconTone::Accent,
+                                                            dk,
+                                                        )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || !s.calendar_only_my_subs.get(),
+                                                    move || {
+                                                        kubai_icon(
+                                                            IconName::Bookmark,
+                                                            14.0,
+                                                            IconTone::Muted,
+                                                            dk,
+                                                        )
+                                                    },
+                                                ))
+                                                .child(
+                                                    text(tr(l, "我的订阅", "My Subs"))
+                                                        .text_size(px(TEXT_SM))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || {
+                                                            if s.calendar_only_my_subs.get() {
+                                                                rgb(p.accent_text)
+                                                            } else {
+                                                                rgb(p.text_secondary)
+                                                            }
+                                                        }),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            surface_card(dk, SurfaceKind::GlassStrong, RAD_XL, SP_2)
+                                .mx(px(PAGE_X))
+                                .gap(px(SP_1))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(SP_1))
+                                        .pb(px(SP_1))
+                                        .children((1..=7).map(|wd| {
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .items_center()
+                                                .child(
+                                                    text(weekday_short(l, wd))
+                                                        .text_size(px(TEXT_XS))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.text_muted)),
+                                                )
+                                        })),
+                                )
+                                .child(each(
+                                    move || {
+                                        calendar_month_weeks(s)
+                                            .into_iter()
+                                            .enumerate()
+                                            .collect::<Vec<_>>()
+                                    },
+                                    |(idx, week)| {
+                                        let mut sig = format!("cal-page-wk-{idx}");
+                                        for cell in week {
+                                            match cell {
+                                                CalendarGridCell::Current(d) => {
+                                                    sig.push('|');
+                                                    sig.push_str(&d.date);
+                                                    sig.push('#');
+                                                    sig.push_str(&d.items.len().to_string());
+                                                    if let Some(first) = d.items.first() {
+                                                        sig.push(':');
+                                                        sig.push_str(&first.title);
+                                                    }
+                                                }
+                                                CalendarGridCell::Adjacent { date, day, .. } => {
+                                                    sig.push('|');
+                                                    sig.push_str(date);
+                                                    if let Some(ad) = day {
+                                                        sig.push('#');
+                                                        sig.push_str(&ad.items.len().to_string());
+                                                        if let Some(first) = ad.items.first() {
+                                                            sig.push(':');
+                                                            sig.push_str(&first.title);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        sig
+                                    },
+                                    move |row, _| {
+                                        let (_, week) = row.get();
+                                        view()
+                                            .flex_row()
+                                            .gap(px(SP_1))
+                                            .children(
+                                                week.into_iter()
+                                                    .map(|cell| calendar_cell_view(s, cell)),
+                                            )
+                                    },
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(PAGE_X))
+                                .pt(px(SP_1))
+                                .child(
+                                    text(move || {
+                                        if let Some(day) = calendar_selected_day(s) {
+                                            let sd = calendar_day_short_date_loc(l, &day);
+                                            let wd = weekday_label(l, day.weekday);
+                                            let today_tag = if day.is_today {
+                                                tr(l, "（今天）", " (Today)")
+                                            } else {
+                                                ""
+                                            };
+                                            format!("{sd} · {wd}{today_tag}")
+                                        } else {
+                                            tr(l, "当日更新", "Releases").to_string()
+                                        }
+                                    })
+                                    .text_size(px(TEXT_MD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text_primary)),
+                                )
+                                .child(
+                                    text(move || {
+                                        let count = calendar_selected_day(s)
+                                            .map(|d| d.items.len())
+                                            .unwrap_or(0);
+                                        if count > 0 {
+                                            if l == Locale::En {
+                                                format!("{count} releases")
+                                            } else {
+                                                format!("共 {count} 部更新")
+                                            }
+                                        } else {
+                                            String::new()
+                                        }
+                                    })
+                                    .text_size(px(TEXT_SM))
+                                    .text_color(rgb(p.text_muted)),
+                                ),
+                        )
+                        .child(isolated(when(
+                            move || {
+                                calendar_selected_day(s)
+                                    .map(|d| d.items.is_empty())
+                                    .unwrap_or(true)
+                            },
+                            move || {
+                                let only_mine = s.calendar_only_my_subs.get();
+                                let action: Option<(String, Box<dyn Fn() + 'static>)> =
+                                    if only_mine {
+                                        Some((
+                                            tr(l, "查看当日全部", "Show All").to_string(),
+                                            Box::new(move || toggle_calendar_only_my_subs(s)),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                view().px(px(PAGE_X)).child(empty_state_card(
+                                    dk,
+                                    DuotoneIcon::Popcorn,
+                                    if only_mine {
+                                        tr(l, "当天暂无我的订阅更新", "No Subscribed Releases")
+                                    } else {
+                                        tr(l, "当天无更新", "No Releases")
+                                    },
+                                    if only_mine {
+                                        tr(
+                                            l,
+                                            "关闭「我的订阅」可查看当日全站排期。",
+                                            "Turn off My Subs to see all releases for this day.",
+                                        )
+                                    } else {
+                                        tr(
+                                            l,
+                                            "这一天没有安排更新的影视作品。",
+                                            "No scheduled releases on this day.",
+                                        )
+                                    },
+                                    action,
+                                    None,
+                                ))
+                            },
+                        )))
+                        .child(
+                            view()
+                                .px(px(PAGE_X))
+                                .gap(px(SP_4))
+                                .child(each(
+                                    move || {
+                                        let items = calendar_selected_day(s)
+                                            .map(|d| d.items)
+                                            .unwrap_or_default();
+                                        three_col_rows(items)
+                                    },
+                                    |row| three_col_key(row, candidate_key),
+                                    move |row, _| {
+                                        let (first, second, third) = row.get();
+                                        view()
+                                            .flex_row()
+                                            .gap(px(SP_3))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .child(trending_grid_card(s, first)),
+                                            )
+                                            .child(match second {
+                                                Some(item) => view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .child(trending_grid_card(s, item)),
+                                                None => view().flex_1().min_w(px(0.0)),
+                                            })
+                                            .child(match third {
+                                                Some(item) => view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .child(trending_grid_card(s, item)),
+                                                None => view().flex_1().min_w(px(0.0)),
+                                            })
+                                    },
+                                )),
+                        ),
                 ),
         )
 }
