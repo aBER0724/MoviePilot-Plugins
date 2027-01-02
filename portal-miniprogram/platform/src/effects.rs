@@ -89,6 +89,10 @@ pub(crate) fn write(css: &mut String, s: &ViewStyle) {
         }
         if p.has(TransitionProps::SHAPE) {
             props.extend(["border-radius", "border-width"]);
+            // Layout-expanding drawers opt into `transition_all()` so height & sibling `top` glide smoothly.
+            if p.has(TransitionProps::OPACITY) && p.has(TransitionProps::TRANSFORM) {
+                props.extend(["top", "height"]);
+            }
         }
         let _ = write!(
             css,
@@ -101,18 +105,29 @@ pub(crate) fn write(css: &mut String, s: &ViewStyle) {
     }
     if let Some(a) = &s.animation {
         // `@keyframes` in the component's style (`nsh-node/index.wxss`).
-        let name = match a.keyframes {
-            Keyframes::Spin => "nsh-spin",
-            Keyframes::Ping => "nsh-ping",
-            Keyframes::Pulse => "nsh-pulse",
-            Keyframes::Bounce => "nsh-bounce",
+        let (name, fill) = if a.iterations == Some(1) {
+            let n = match a.keyframes {
+                Keyframes::Pulse => "nsh-enter-fade",
+                Keyframes::Ping => "nsh-enter-pop",
+                Keyframes::Bounce => "nsh-enter-drop",
+                Keyframes::Spin => "nsh-enter-rise",
+            };
+            (n, " both")
+        } else {
+            let n = match a.keyframes {
+                Keyframes::Spin => "nsh-spin",
+                Keyframes::Ping => "nsh-ping",
+                Keyframes::Pulse => "nsh-pulse",
+                Keyframes::Bounce => "nsh-bounce",
+            };
+            (n, "")
         };
         let iterations = a
             .iterations
             .map_or("infinite".to_owned(), |n| n.to_string());
         let _ = write!(
             css,
-            "animation:{name} {}ms {} {}ms {iterations};",
+            "animation:{name} {}ms {} {}ms {iterations}{fill};",
             a.duration,
             bezier(a.easing),
             a.delay

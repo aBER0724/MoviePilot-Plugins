@@ -63,6 +63,18 @@ pub const fn inner_radius(outer: f32, padding: f32) -> f32 {
     }
 }
 
+// ---------- Motion Tokens (Tip 011 Easing Curves + Tip 027 Elastic Entrances) ----------
+
+pub const DUR_FAST: f32 = 140.0;
+pub const DUR_TAB: f32 = 190.0;
+pub const DUR_MD: f32 = 240.0;
+pub const DUR_DIALOG: f32 = 280.0;
+
+pub const EASE_OUT_STRONG: [f32; 4] = [0.22, 1.0, 0.36, 1.0];
+pub const EASE_OUT_ELASTIC: [f32; 4] = [0.2, 1.32, 0.35, 1.0];
+pub const EASE_OUT_SOFT: [f32; 4] = [0.0, 0.0, 0.58, 1.0];
+pub const EASE_IN_OUT: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
+
 // ---------- Typography Scale (7 clean steps) ----------
 
 pub const TEXT_XS: f32 = 11.0;

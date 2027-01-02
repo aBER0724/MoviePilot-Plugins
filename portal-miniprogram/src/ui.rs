@@ -11,6 +11,73 @@ use crate::icons::*;
 use crate::tokens::*;
 use nsh_core::element::View;
 use nsh_core::prelude::*;
+use nsh_core::{KeyframeAnimation, Keyframes};
+
+// ---------- Motion Helpers (Tip 011 + Tip 015 + Tip 027) ----------
+
+/// Fast, responsive micro-interaction transition for buttons, chips, segments, and cards.
+pub fn press_transition(el: View) -> View {
+    el.transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+}
+
+/// Smooth collapsible drawer & sibling layout transition (glides height/top with opacity/transform).
+pub fn layout_drawer_transition(el: View) -> View {
+    el.transition_all()
+        .duration(DUR_MD)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+}
+
+/// Smooth opacity-only backdrop fade entrance.
+pub fn enter_fade(el: View, duration_ms: f32) -> View {
+    el.animation(
+        KeyframeAnimation::new(Keyframes::Pulse)
+            .duration(duration_ms)
+            .easing(EASE_OUT_SOFT)
+            .iterations(1),
+    )
+}
+
+/// Centered modal pop-in with gentle elastic settle (Tip 027 preset 2c).
+pub fn enter_pop(el: View) -> View {
+    el.animation(
+        KeyframeAnimation::new(Keyframes::Ping)
+            .duration(DUR_DIALOG)
+            .easing(EASE_OUT_ELASTIC)
+            .iterations(1),
+    )
+}
+
+/// Top-edge drop-in for floating toasts and banners (Tip 027 preset 2i).
+pub fn enter_drop(el: View) -> View {
+    el.animation(
+        KeyframeAnimation::new(Keyframes::Bounce)
+            .duration(DUR_MD)
+            .easing(EASE_OUT_ELASTIC)
+            .iterations(1),
+    )
+}
+
+/// Clean upward rise entrance for pages, tabs, expanding forms, and panel switches (Tip 027 preset 2g/2j).
+pub fn enter_rise(el: View, duration_ms: f32) -> View {
+    el.animation(
+        KeyframeAnimation::new(Keyframes::Spin)
+            .duration(duration_ms)
+            .easing(EASE_OUT_STRONG)
+            .iterations(1),
+    )
+}
 
 // ---------- App Backdrop Canvas ----------
 
@@ -121,17 +188,19 @@ pub fn action_button(
     let rad = if compact { RAD_MD } else { RAD_PILL };
     let font_sz = if compact { TEXT_MD } else { TEXT_BASE };
 
-    let mut base = view()
-        .h(px(h))
-        .px(px(px_pad))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(SP_2))
-        .rounded(px(rad))
-        .border_1()
-        .active(|style| style.opacity(0.76))
-        .on_press(on_press);
+    let mut base = press_transition(
+        view()
+            .h(px(h))
+            .px(px(px_pad))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(SP_2))
+            .rounded(px(rad))
+            .border_1(),
+    )
+    .active(|style| style.scale(0.97).opacity(0.82))
+    .on_press(on_press);
 
     let (text_col, icon_tone) = match variant {
         ButtonVariant::Primary => {
@@ -183,18 +252,20 @@ pub fn icon_button(
     on_press: impl Fn() + 'static,
 ) -> View {
     let p = palette(is_dark);
-    view()
-        .w(px(SP_10))
-        .h(px(SP_10))
-        .items_center()
-        .justify_center()
-        .rounded(px(RAD_PILL))
-        .border_1()
-        .border_color(rgba(p.border_glass))
-        .bg(rgba(p.surface_glass_strong))
-        .shadow_xs()
-        .active(|style| style.opacity(0.72))
-        .on_press(on_press)
+    press_transition(
+        view()
+            .w(px(SP_10))
+            .h(px(SP_10))
+            .items_center()
+            .justify_center()
+            .rounded(px(RAD_PILL))
+            .border_1()
+            .border_color(rgba(p.border_glass))
+            .bg(rgba(p.surface_glass_strong))
+            .shadow_xs(),
+    )
+    .active(|style| style.scale(0.90).opacity(0.78))
+    .on_press(on_press)
         .child(kubai_icon(icon, 18.0, tone, is_dark))
 }
 
@@ -207,17 +278,19 @@ pub fn compact_icon_button(
     on_press: impl Fn() + 'static,
 ) -> View {
     let p = palette(is_dark);
-    view()
-        .w(px(36.0))
-        .h(px(36.0))
-        .items_center()
-        .justify_center()
-        .rounded(px(radius))
-        .border_1()
-        .border_color(rgba(p.border_subtle))
-        .bg(rgba(p.surface_subtle))
-        .active(|style| style.opacity(0.72))
-        .on_press(on_press)
+    press_transition(
+        view()
+            .w(px(36.0))
+            .h(px(36.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(radius))
+            .border_1()
+            .border_color(rgba(p.border_subtle))
+            .bg(rgba(p.surface_subtle)),
+    )
+    .active(|style| style.scale(0.90).opacity(0.78))
+    .on_press(on_press)
         .child(kubai_icon(icon, 16.0, tone, is_dark))
 }
 
@@ -348,8 +421,9 @@ pub fn segment_item(
             } else {
                 rgba(0x00000000)
             }
-        })
-        .active(|style| style.opacity(0.75))
+        });
+    item = press_transition(item)
+        .active(|style| style.scale(0.96).opacity(0.82))
         .on_press(on_press);
     if expand {
         item = item.flex_1();
@@ -411,7 +485,15 @@ pub fn filter_chip(
                 rgba(p.surface_glass)
             }
         })
-        .active(|style| style.opacity(0.75))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.95).opacity(0.82))
         .on_press(on_press)
         .child(
             text(label.into())
@@ -500,7 +582,7 @@ pub fn empty_state_card(
         box_el = box_el.child(actions);
     }
 
-    box_el
+    enter_rise(box_el, DUR_MD)
 }
 
 // ---------- Error Banner ----------
@@ -513,10 +595,12 @@ pub fn error_banner_card(
 ) -> View {
     let p = palette(is_dark);
     let inner_r = inner_radius(RAD_XL, SP_3);
-    styled_surface(view().p(px(SP_3)), is_dark, SurfaceKind::Danger, RAD_XL)
-        .flex_row()
-        .items_center()
-        .gap(px(SP_3))
+    enter_drop(
+        styled_surface(view().p(px(SP_3)), is_dark, SurfaceKind::Danger, RAD_XL)
+            .flex_row()
+            .items_center()
+            .gap(px(SP_3)),
+    )
         .child(kubai_icon(IconName::Alert, 18.0, IconTone::Danger, is_dark))
         .child(
             text(message.into())
@@ -535,7 +619,15 @@ pub fn error_banner_card(
                 .border_1()
                 .border_color(rgba(p.danger_border))
                 .bg(rgba(p.surface_elevated))
-                .active(|style| style.opacity(0.75))
+                .transition()
+                .duration(DUR_FAST)
+                .ease_bezier(
+                    EASE_OUT_STRONG[0],
+                    EASE_OUT_STRONG[1],
+                    EASE_OUT_STRONG[2],
+                    EASE_OUT_STRONG[3],
+                )
+                .active(|style| style.scale(0.95).opacity(0.80))
                 .on_press(on_retry)
                 .child(
                     text(retry_label.into())
@@ -550,7 +642,7 @@ pub fn error_banner_card(
 
 fn skeleton_box(is_dark: bool, w: Option<f32>, h: f32, radius: f32) -> View {
     let p = palette(is_dark);
-    let mut el = view().h(px(h)).rounded(px(radius)).bg(rgba(p.skeleton_bg));
+    let mut el = view().h(px(h)).rounded(px(radius)).bg(rgba(p.skeleton_bg)).animate_pulse();
     if let Some(width) = w {
         el = el.w(px(width));
     } else {
@@ -651,14 +743,17 @@ pub fn confirm_dialog(
         .justify_center()
         .px(px(SP_6))
         .child(
-            view()
-                .absolute()
-                .inset(px(0.0))
-                .bg(rgba(p.scrim_soft))
-                .on_press(on_cancel),
+            enter_fade(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .bg(rgba(p.scrim_soft)),
+                180.0,
+            )
+            .on_press(on_cancel),
         )
         .child(
-            surface_card(is_dark, SurfaceKind::Elevated, RAD_3XL, SP_4)
+            enter_pop(surface_card(is_dark, SurfaceKind::Elevated, RAD_3XL, SP_4))
                 .relative()
                 .w_full()
                 .border_color(rgba(p.border_strong))
@@ -734,8 +829,16 @@ pub fn confirm_dialog(
                                 .border_1()
                                 .border_color(rgba(p.border))
                                 .bg(rgba(p.surface_subtle))
+                                .transition()
+                                .duration(DUR_FAST)
+                                .ease_bezier(
+                                    EASE_OUT_STRONG[0],
+                                    EASE_OUT_STRONG[1],
+                                    EASE_OUT_STRONG[2],
+                                    EASE_OUT_STRONG[3],
+                                )
                                 .style_when(move || busy.get(), |st| st.opacity(0.55))
-                                .active(|style| style.opacity(0.75))
+                                .active(|style| style.scale(0.97).opacity(0.82))
                                 .on_press(on_cancel)
                                 .child(
                                     text(cancel_label.into())
@@ -752,8 +855,16 @@ pub fn confirm_dialog(
                                 .justify_center()
                                 .rounded(px(inner_r))
                                 .bg(rgb(danger_solid))
+                                .transition()
+                                .duration(DUR_FAST)
+                                .ease_bezier(
+                                    EASE_OUT_STRONG[0],
+                                    EASE_OUT_STRONG[1],
+                                    EASE_OUT_STRONG[2],
+                                    EASE_OUT_STRONG[3],
+                                )
                                 .style_when(move || busy.get(), |st| st.opacity(0.55))
-                                .active(|style| style.opacity(0.78))
+                                .active(|style| style.scale(0.97).opacity(0.82))
                                 .on_press(on_confirm)
                                 .child(
                                     text(confirm_label.into())
@@ -790,17 +901,19 @@ pub fn toast_banner(is_dark: bool, tone: ToastTone, message: String) -> View {
         .items_center()
         .pointer_events(PointerEvents::None)
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(SP_2))
-                .px(px(SP_4))
-                .py(px(SP_3))
-                .rounded(px(RAD_PILL))
-                .border_1()
-                .border_color(rgba(p.toast_border))
-                .bg(rgba(p.toast_bg))
-                .shadow_md()
+            enter_drop(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_2))
+                    .px(px(SP_4))
+                    .py(px(SP_3))
+                    .rounded(px(RAD_PILL))
+                    .border_1()
+                    .border_color(rgba(p.toast_border))
+                    .bg(rgba(p.toast_bg))
+                    .shadow_md(),
+            )
                 .child(kubai_icon(icon, 16.0, icon_tone, is_dark))
                 .child(
                     text(message)

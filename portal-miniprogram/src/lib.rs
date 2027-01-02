@@ -2722,7 +2722,15 @@ fn choice_chip(
                 rgba(p.surface_glass_strong)
             }
         })
-        .active(|style| style.opacity(0.75))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.95).opacity(0.82))
         .on_press(on_press)
         .child(
             text(label)
@@ -2759,9 +2767,9 @@ fn login_button(
     } else {
         glass_accent_pill(dk, base)
     };
-    styled
+    press_transition(styled)
         .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
-        .active(|style| style.opacity(0.8))
+        .active(|style| style.scale(0.97).opacity(0.84))
         .on_press(move || {
             if !busy.get() {
                 on_press();
@@ -2782,15 +2790,15 @@ fn login_button(
 fn text_link(s: State, label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
     let dk = is_dark(s);
     let p = palette(dk);
-    glass_secondary_pill(
+    press_transition(glass_secondary_pill(
         dk,
         view()
             .h(px(36.0))
             .px(px(SP_4))
             .items_center()
             .justify_center(),
-    )
-    .active(|style| style.opacity(0.72))
+    ))
+    .active(|style| style.scale(0.95).opacity(0.80))
     .on_press(on_press)
     .child(
         text(label)
@@ -2819,7 +2827,7 @@ fn refresh_icon_button(s: State, on_press: impl Fn() + 'static) -> impl IntoElem
 fn chevron_pill(s: State, label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
     let dk = is_dark(s);
     let p = palette(dk);
-    glass_secondary_pill(
+    press_transition(glass_secondary_pill(
         dk,
         view()
             .h(px(36.0))
@@ -2829,8 +2837,8 @@ fn chevron_pill(s: State, label: &'static str, on_press: impl Fn() + 'static) ->
             .flex_row()
             .items_center()
             .gap(px(SP_1)),
-    )
-    .active(|style| style.opacity(0.72))
+    ))
+    .active(|style| style.scale(0.95).opacity(0.80))
     .on_press(on_press)
     .child(
         text(label)
@@ -3035,16 +3043,16 @@ fn load_more_footer(
             move || has_more.get(),
             move || {
                 let on_press = on_press.clone();
-                glass_accent_pill(
+                press_transition(glass_accent_pill(
                     dk,
                     view()
                         .h(px(SP_11))
                         .w_full()
                         .items_center()
                         .justify_center(),
-                )
+                ))
                 .opacity(move || if busy.get() { 0.6_f32 } else { 1.0_f32 })
-                .active(|style| style.opacity(0.78))
+                .active(|style| style.scale(0.97).opacity(0.82))
                 .on_press(move || {
                     if !busy.get() {
                         on_press();
@@ -3235,7 +3243,7 @@ fn login_screen(s: State) -> impl IntoElement {
                     .justify_end()
                     .gap(px(SP_2))
                     .child(
-                        glass_secondary_pill(
+                        press_transition(glass_secondary_pill(
                             dk,
                             view()
                                 .h(px(36.0))
@@ -3243,8 +3251,8 @@ fn login_screen(s: State) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(SP_1)),
-                        )
-                        .active(|st| st.opacity(0.75))
+                        ))
+                        .active(|st| st.scale(0.94).opacity(0.80))
                         .on_press(move || {
                             let next = if loc(s) == Locale::Zh {
                                 Locale::En
@@ -3313,8 +3321,11 @@ fn login_screen(s: State) -> impl IntoElement {
                     ),
             )
             .child(
-                surface_card(dk, SurfaceKind::GlassStrong, card_radius, card_pad)
-                    .gap(px(SP_3))
+                enter_rise(
+                    surface_card(dk, SurfaceKind::GlassStrong, card_radius, card_pad)
+                        .gap(px(SP_3)),
+                    DUR_DIALOG,
+                )
                     .child(login_button(
                         s,
                         tr(l, "微信一键登录", "Sign in with WeChat"),
@@ -3325,15 +3336,17 @@ fn login_screen(s: State) -> impl IntoElement {
                     .child(when(
                         move || !s.login_error.get().trim().is_empty(),
                         move || {
-                            styled_surface(
-                                view().p(px(SP_3)),
-                                dk,
-                                SurfaceKind::Danger,
-                                inner_r,
+                            enter_drop(
+                                styled_surface(
+                                    view().p(px(SP_3)),
+                                    dk,
+                                    SurfaceKind::Danger,
+                                    inner_r,
+                                )
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_2)),
                             )
-                            .flex_row()
-                            .items_center()
-                            .gap(px(SP_2))
                             .child(kubai_icon(IconName::Alert, 16.0, IconTone::Danger, dk))
                             .child(
                                 text(move || s.login_error.get())
@@ -3363,10 +3376,13 @@ fn login_screen(s: State) -> impl IntoElement {
                     .child(when(
                         move || s.show_bind_code.get(),
                         move || {
-                            view()
-                                .gap(px(SP_3))
-                                .pt(px(SP_2))
-                                .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                            enter_rise(
+                                view()
+                                    .gap(px(SP_3))
+                                    .pt(px(SP_2)),
+                                DUR_MD,
+                            )
+                            .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
                                 .child(
                                     view()
                                         .flex_row()
@@ -3463,7 +3479,19 @@ fn keep_alive_tab<E: IntoElement + 'static>(
     view()
         .absolute()
         .inset(px(0.0))
-        .style_when(move || s.tab.get() != tab, |st| st.invisible())
+        .opacity(1.0_f32)
+        .translate_y(px(0.0))
+        .transition()
+        .duration(DUR_TAB)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .style_when(move || s.tab.get() != tab, |st| {
+            st.invisible().opacity(0.0).translate_y(px(8.0))
+        })
         .child(when(
             move || {
                 if mounted.get() {
@@ -3585,6 +3613,14 @@ fn bottom_nav(s: State) -> impl IntoElement {
         .backdrop_blur(px(16.0))
         .backdrop_saturate(1.6)
         .shadow_md()
+        .transition_colors()
+        .duration(DUR_MD)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
         .p(px(SP_1))
         .child(
             view()
@@ -3626,8 +3662,13 @@ fn bottom_nav(s: State) -> impl IntoElement {
                             relative(idx)
                         })
                         .transition_transform()
-                        .duration(260.0)
-                        .ease_out(),
+                        .duration(DUR_MD)
+                        .ease_bezier(
+                            EASE_OUT_STRONG[0],
+                            EASE_OUT_STRONG[1],
+                            EASE_OUT_STRONG[2],
+                            EASE_OUT_STRONG[3],
+                        ),
                 )
                 .child(nav_item(
                     s,
@@ -3695,14 +3736,17 @@ fn nav_item(
     let active_on = active.clone();
     let active_off = active.clone();
     let is_dk_now = move || app_dark || s.tab.get() == Tab::Detail;
-    view()
-        .relative()
-        .flex_1()
-        .items_center()
-        .gap(px(SP_1))
-        .py(px(SP_2))
-        .rounded(px(RAD_PILL))
-        .on_press(on_press)
+    press_transition(
+        view()
+            .relative()
+            .flex_1()
+            .items_center()
+            .gap(px(SP_1))
+            .py(px(SP_2))
+            .rounded(px(RAD_PILL)),
+    )
+    .active(|st| st.scale(0.92).opacity(0.80))
+    .on_press(on_press)
         .child(
             view()
                 .relative()
@@ -3901,11 +3945,13 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
         poster = poster.child(poster_score_badge(dk, v));
     }
 
-    view()
-        .w(px(112.0))
-        .flex_shrink_0()
-        .gap(px(SP_2))
-        .active(|style| style.opacity(0.82))
+    press_transition(
+        view()
+            .w(px(112.0))
+            .flex_shrink_0()
+            .gap(px(SP_2)),
+    )
+    .active(|style| style.scale(0.97).opacity(0.86))
         .on_press(move || open_candidate_detail(s, cand_for_press.clone()))
         .child(poster)
         .child(
@@ -4225,7 +4271,15 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                 .border_color(rgba(p.border_subtle))
                 .bg(rgba(p.surface_subtle))
                 .opacity(0.58)
-                .active(|style| style.opacity(0.80))
+                .transition()
+                .duration(DUR_FAST)
+                .ease_bezier(
+                    EASE_OUT_STRONG[0],
+                    EASE_OUT_STRONG[1],
+                    EASE_OUT_STRONG[2],
+                    EASE_OUT_STRONG[3],
+                )
+                .active(|style| style.scale(0.94).opacity(0.82))
                 .on_press(move || {
                     if !target_month.is_empty() {
                         load_home_calendar_month_with_date(
@@ -4341,7 +4395,15 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                 rgba(p.surface_subtle)
             }
         })
-        .active(|style| style.opacity(0.8))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.94).opacity(0.84))
         .on_press(move || {
             s.calendar_selected_date.set(date_for_press.clone());
             s.calendar_weekday.set(day_wd);
@@ -4536,7 +4598,15 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
         .bg(rgba(p.surface))
         .border_1()
         .border_color(rgba(p.border_subtle))
-        .active(|style| style.opacity(0.78))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.98).opacity(0.84))
         .on_press(move || open_candidate_detail(s, cand_press.clone()))
         .child(thumb)
         .child(
@@ -4802,7 +4872,15 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
                 .gap(px(SP_1))
                 .rounded(px(inner_r))
                 .bg(rgba(p.accent_soft))
-                .active(|style| style.opacity(0.75))
+                .transition()
+                .duration(DUR_FAST)
+                .ease_bezier(
+                    EASE_OUT_STRONG[0],
+                    EASE_OUT_STRONG[1],
+                    EASE_OUT_STRONG[2],
+                    EASE_OUT_STRONG[3],
+                )
+                .active(|style| style.scale(0.96).opacity(0.82))
                 .on_press(move || {
                     let target_ym: String = day_date_for_more.chars().take(7).collect();
                     if !target_ym.is_empty() && target_ym != s.calendar_month.get() {
@@ -5015,7 +5093,15 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                             .border_1()
                                             .border_color(rgba(p.accent_border))
                                             .bg(rgba(p.accent_soft))
-                                            .active(|style| style.opacity(0.75))
+                                            .transition()
+                                            .duration(DUR_FAST)
+                                            .ease_bezier(
+                                                EASE_OUT_STRONG[0],
+                                                EASE_OUT_STRONG[1],
+                                                EASE_OUT_STRONG[2],
+                                                EASE_OUT_STRONG[3],
+                                            )
+                                            .active(|style| style.scale(0.95).opacity(0.82))
                                             .on_press(move || {
                                                 let today = s.calendar_today_date.get();
                                                 let cur_month = s.calendar_month.get();
@@ -5076,7 +5162,15 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 rgba(p.surface_subtle)
                                             }
                                         })
-                                        .active(|style| style.opacity(0.75))
+                                        .transition()
+                                        .duration(DUR_FAST)
+                                        .ease_bezier(
+                                            EASE_OUT_STRONG[0],
+                                            EASE_OUT_STRONG[1],
+                                            EASE_OUT_STRONG[2],
+                                            EASE_OUT_STRONG[3],
+                                        )
+                                        .active(|style| style.scale(0.95).opacity(0.82))
                                         .on_press(move || toggle_calendar_only_my_subs(s))
                                         .child(when(
                                             move || s.calendar_only_my_subs.get(),
@@ -5591,8 +5685,7 @@ fn category_more_screen(s: State) -> impl IntoElement {
     let dk = is_dark(s);
     let p = palette(dk);
     let l = loc(s);
-    view()
-        .flex_1()
+    enter_rise(view().flex_1(), DUR_MD)
         .child(
             view()
                 .flex_row()
@@ -5783,9 +5876,8 @@ fn trending_grid_card(s: State, candidate: Candidate) -> impl IntoElement {
         poster_wrap = poster_wrap.child(poster_score_badge(dk, v));
     }
 
-    view()
-        .gap(px(SP_2))
-        .active(|style| style.opacity(0.8))
+    press_transition(view().gap(px(SP_2)))
+        .active(|style| style.scale(0.97).opacity(0.86))
         .on_press(move || open_candidate_detail(s, cand_for_press.clone()))
         .child(poster_wrap)
         .child(
@@ -6083,7 +6175,15 @@ fn detail_hero_icon_button(
         .backdrop_blur(px(12.0))
         .backdrop_saturate(1.4)
         .shadow_sm()
-        .active(|style| style.opacity(0.75))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.90).opacity(0.78))
         .on_press(on_press)
         .child(kubai_icon(icon, 18.0, IconTone::OnSolid, true))
 }
@@ -6185,9 +6285,7 @@ fn detail_screen(s: State) -> impl IntoElement {
 
     let l = loc(s);
 
-    view()
-        .flex_1()
-        .bg(rgb(DETAIL_BG))
+    enter_rise(view().flex_1().bg(rgb(DETAIL_BG)), DUR_MD)
         .child(
             scroll().flex_1().child(
                 view()
@@ -6583,7 +6681,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             1.0_f32
                                         }
                                     })
-                                    .active(|style| style.opacity(0.82))
+                                    .transition()
+                                    .duration(DUR_FAST)
+                                    .ease_bezier(
+                                        EASE_OUT_STRONG[0],
+                                        EASE_OUT_STRONG[1],
+                                        EASE_OUT_STRONG[2],
+                                        EASE_OUT_STRONG[3],
+                                    )
+                                    .active(|style| style.scale(0.96).opacity(0.84))
                                     .on_press(move || submit_detail_subscribe(s))
                                     .child(
                                         text(move || {
@@ -6727,7 +6833,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         rgba(0xffffff18)
                                                     }
                                                 })
-                                                .active(|style| style.opacity(0.75))
+                                                .transition()
+                                                .duration(DUR_FAST)
+                                                .ease_bezier(
+                                                    EASE_OUT_STRONG[0],
+                                                    EASE_OUT_STRONG[1],
+                                                    EASE_OUT_STRONG[2],
+                                                    EASE_OUT_STRONG[3],
+                                                )
+                                                .active(|style| style.scale(0.95).opacity(0.82))
                                                 .on_press(move || {
                                                     season_drawer.set(!season_drawer.get());
                                                 })
@@ -6768,7 +6882,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         },
                                     ))
                                     .child(
-                                        glass_dark_pill(
+                                        press_transition(glass_dark_pill(
                                             view()
                                                 .h(px(36.0))
                                                 .px(px(SP_4))
@@ -6776,8 +6890,8 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                 .items_center()
                                                 .justify_center()
                                                 .gap(px(SP_2)),
-                                        )
-                                        .active(|style| style.opacity(0.75))
+                                        ))
+                                        .active(|style| style.scale(0.95).opacity(0.82))
                                         .on_press(move || {
                                             let title = resolve_detail(s).title;
                                             open_in_search(s, title);
@@ -6803,12 +6917,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         && detail_season_numbers(&resolve_detail(s)).len() > 1
                                 },
                                 move || {
-                                    glass_dark_card(
-                                        view()
-                                            .w_full()
-                                            .rounded(px(RAD_XL))
-                                            .p(px(SP_4))
-                                            .gap(px(SP_3)),
+                                    enter_rise(
+                                        glass_dark_card(
+                                            view()
+                                                .w_full()
+                                                .rounded(px(RAD_XL))
+                                                .p(px(SP_4))
+                                                .gap(px(SP_3)),
+                                        ),
+                                        DUR_TAB,
                                     )
                                         .child(
                                             text(tr(
@@ -6862,7 +6979,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                     rgba(0xffffff12)
                                                                 }
                                                             })
-                                                            .active(|style| style.opacity(0.75))
+                                                            .transition()
+                                                            .duration(DUR_FAST)
+                                                            .ease_bezier(
+                                                                EASE_OUT_STRONG[0],
+                                                                EASE_OUT_STRONG[1],
+                                                                EASE_OUT_STRONG[2],
+                                                                EASE_OUT_STRONG[3],
+                                                            )
+                                                            .active(|style| style.scale(0.94).opacity(0.82))
                                                             .on_press(move || {
                                                                 let next = season_switch_req
                                                                     .get()
@@ -6888,12 +7013,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                             .child(when(
                                 move || !s.detail_sub_feedback.get().trim().is_empty(),
                                 move || {
-                                    view()
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(999.0))
-                                        .bg(move || {
-                                            if s.detail_sub_ok.get() {
+                                    enter_rise(
+                                        view()
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(999.0)),
+                                        DUR_TAB,
+                                    )
+                                    .bg(move || {
+                                        if s.detail_sub_ok.get() {
                                                 rgba(0x10b98133)
                                             } else {
                                                 rgba(0xdc262633)
@@ -6971,15 +7099,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         .flex_row()
                                                         .justify_end()
                                                         .child(
-                                                            glass_dark_pill(
+                                                            press_transition(glass_dark_pill(
                                                                 view()
                                                                     .h(px(32.0))
                                                                     .px(px(SP_3))
                                                                     .flex_row()
                                                                     .items_center()
                                                                     .gap(px(SP_1)),
-                                                            )
-                                                            .active(|style| style.opacity(0.7))
+                                                            ))
+                                                            .active(|style| style.scale(0.94).opacity(0.80))
                                                                 .on_press(move || {
                                                                     synopsis_expanded.set(
                                                                         !synopsis_expanded.get(),
@@ -7300,15 +7428,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         .child(when(
                                             move || !resolve_detail(s).seasons.is_empty(),
                                             move || {
-                                                glass_dark_pill(
+                                                press_transition(glass_dark_pill(
                                                     view()
                                                         .h(px(32.0))
                                                         .flex_row()
                                                         .items_center()
                                                         .gap(px(SP_1))
                                                         .px(px(SP_3)),
-                                                )
-                                                .active(|style| style.opacity(0.7))
+                                                ))
+                                                .active(|style| style.scale(0.94).opacity(0.80))
                                                     .on_press(move || {
                                                         all_seasons_expanded.set(
                                                             !all_seasons_expanded.get(),
@@ -7663,7 +7791,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 })
                                                                 .bg(rgba(0xffffff0f))
                                                                 .p(px(10.0))
-                                                                .active(|style| style.opacity(0.75))
+                                                                .transition()
+                                                                .duration(DUR_FAST)
+                                                                .ease_bezier(
+                                                                    EASE_OUT_STRONG[0],
+                                                                    EASE_OUT_STRONG[1],
+                                                                    EASE_OUT_STRONG[2],
+                                                                    EASE_OUT_STRONG[3],
+                                                                )
+                                                                .active(|style| style.scale(0.97).opacity(0.84))
                                                                 .on_press(move || {
                                                                     let next = season_switch_req
                                                                         .get()
@@ -8741,17 +8877,22 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                     && s.subs_history_unseen.get() > 0
                             },
                             move || {
-                                styled_surface(
-                                    view().p(px(SP_3)),
-                                    dk,
-                                    SurfaceKind::GlassTint,
-                                    RAD_LG,
+                                enter_rise(
+                                    press_transition(
+                                        styled_surface(
+                                            view().p(px(SP_3)),
+                                            dk,
+                                            SurfaceKind::GlassTint,
+                                            RAD_LG,
+                                        )
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(SP_3)),
+                                    ),
+                                    DUR_TAB,
                                 )
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(SP_3))
-                                .active(|st| st.opacity(0.78))
+                                .active(|st| st.scale(0.98).opacity(0.84))
                                 .on_press(move || switch_subs_tab(s, "completed"))
                                 .child(kubai_icon(IconName::CheckCircle, 18.0, IconTone::Accent, dk))
                                 .child(
@@ -9139,9 +9280,8 @@ fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
     }
 
     let sub_for_press = sub.clone();
-    view()
-        .gap(px(SP_2))
-        .active(|st| st.opacity(0.8))
+    press_transition(view().gap(px(SP_2)))
+        .active(|st| st.scale(0.97).opacity(0.86))
         .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
         .child(poster_wrap)
         .child(info)
@@ -9323,15 +9463,15 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
     let card_r = RAD_XL;
     let card_pad = SP_3;
     let poster_r = inner_radius(card_r, card_pad);
-    glass_list_card(
+    press_transition(glass_list_card(
         dk,
         view()
             .flex_row()
             .gap(px(SP_3))
             .rounded(px(card_r))
             .p(px(card_pad)),
-    )
-    .active(|st| st.opacity(0.8))
+    ))
+    .active(|st| st.scale(0.98).opacity(0.86))
     .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
     .child(poster_box(dk, sub.poster.as_deref(), 72.0, 108.0, poster_r))
     .child(info)
@@ -9428,7 +9568,15 @@ fn emby_screen(s: State) -> impl IntoElement {
                                     }
                                 })
                                 .shadow_xs()
-                                .active(|style| style.opacity(0.75))
+                                .transition()
+                                .duration(DUR_FAST)
+                                .ease_bezier(
+                                    EASE_OUT_STRONG[0],
+                                    EASE_OUT_STRONG[1],
+                                    EASE_OUT_STRONG[2],
+                                    EASE_OUT_STRONG[3],
+                                )
+                                .active(|style| style.scale(0.90).opacity(0.78))
                                 .on_press(move || {
                                     if s.emby_search_open.get() || s.emby_search_mode.get() {
                                         if s.emby_search_mode.get() {
@@ -9458,191 +9606,242 @@ fn emby_screen(s: State) -> impl IntoElement {
         .child(isolated(when(
             move || !s.selected_server.get().is_empty(),
             move || {
+                let drawer_open = move || s.emby_search_open.get() || s.emby_search_mode.get();
                 view()
-                    .gap(px(SP_2))
                     .pb(px(SP_3))
-                    .child(when(
-                        move || s.emby_search_open.get() || s.emby_search_mode.get(),
-                        move || {
+                    .child(
+                        layout_drawer_transition(
+                            view()
+                                .w_full()
+                                .overflow_hidden()
+                                .h(px(SP_11 + SP_2))
+                                .opacity(1.0_f32)
+                                .translate_y(px(0.0))
+                                .scale(1.0_f32)
+                                .style_when(
+                                    move || !drawer_open(),
+                                    |st| {
+                                        st.h(px(0.0))
+                                            .opacity(0.0)
+                                            .translate_y(px(-10.0))
+                                            .scale(0.98)
+                                    },
+                                ),
+                        )
+                        .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(SP_2))
                                 .px(px(PAGE_X))
-                            .child(
-                                glass_input_surface(
-                                    dk,
-                                    view()
-                                        .flex_1()
-                                        .h(px(SP_11))
-                                        .pl(px(SP_3))
-                                        .pr(px(SP_2))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(SP_2)),
-                                )
-                                .child(kubai_icon(IconName::Search, 16.0, IconTone::Muted, dk))
+                                .pb(px(SP_2))
                                 .child(
-                                    input()
-                                        .value(s.emby_query)
-                                        .on_change(move |text: &str| {
-                                            s.emby_query.set(text.to_owned())
-                                        })
-                                        .on_submit(move |text: &str| {
-                                            run_emby_search(s, text.to_owned())
-                                        })
-                                        .placeholder(tr(
-                                            l,
-                                            "筛选当前 Emby 媒体库…",
-                                            "Search inside Emby library…",
-                                        ))
-                                        .placeholder_color(rgb(p.text_muted))
-                                        .caret_color(rgb(p.accent))
-                                        .text_color(rgb(p.text_primary))
-                                        .text_size(px(TEXT_BASE))
-                                        .flex_1()
-                                        .h(px(SP_11)),
-                                )
-                                .child(when(
-                                    move || {
-                                        !s.emby_query.get().is_empty() || s.emby_search_mode.get()
-                                    },
-                                    move || {
-                                        compact_icon_button(
-                                            dk,
-                                            IconName::Close,
-                                            IconTone::Muted,
-                                            RAD_PILL,
-                                            move || {
-                                                if s.emby_search_mode.get() {
-                                                    clear_emby_search(s);
-                                                } else {
-                                                    s.emby_query.set(String::new());
-                                                }
-                                            },
-                                        )
-                                    },
-                                )),
-                            )
-                            .child(
-                                // Fixed width prevents horizontal jitter on loading (Tip 028)
-                                glass_primary_pill(
-                                    dk,
-                                    view()
-                                        .w(px(76.0))
-                                        .h(px(SP_11))
-                                        .items_center()
-                                        .justify_center(),
-                                )
-                                .opacity(move || {
-                                    if s.emby_loading.get() {
-                                        0.6_f32
-                                    } else {
-                                        1.0_f32
-                                    }
-                                })
-                                .active(|style| style.opacity(0.82))
-                                .on_press(move || {
-                                    let keyword = s.emby_query.get();
-                                    if s.emby_search_mode.get() && keyword.trim().is_empty() {
-                                        clear_emby_search(s);
-                                    } else {
-                                        run_emby_search(s, keyword);
-                                    }
-                                })
-                                .child(
-                                    text(move || {
-                                        if s.emby_loading.get() && s.emby_search_mode.get() {
-                                            tr(l, "查询中", "…").to_string()
-                                        } else {
-                                            tr(l, "搜库", "Find").to_string()
-                                        }
-                                    })
-                                    .text_size(px(TEXT_MD))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text_on_accent)),
-                                ),
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || s.emby_servers.get().len() > 1,
-                        move || {
-                            scroll()
-                                .horizontal()
-                                .scrollbar(false)
-                                .w_full()
-                                .h(px(SP_11))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(SP_2))
-                                        .px(px(PAGE_X))
-                                        .py(px(SP_1))
-                                        .child(each(
-                                            move || s.emby_servers.get(),
-                                            |server| server.name.clone(),
-                                            move |server, _| {
-                                                let item = server.get();
-                                                let name = item.name.clone();
-                                                choice_chip(
-                                                    dk,
-                                                    item.name.clone(),
-                                                    s.selected_server,
-                                                    item.name.clone(),
-                                                    move || select_emby_server(s, name.clone()),
-                                                )
-                                            },
-                                        )),
-                                )
-                        },
-                    ))
-                    .child(
-                        scroll()
-                            .horizontal()
-                            .scrollbar(false)
-                            .w_full()
-                            .h(px(SP_11))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(SP_2))
-                                    .px(px(PAGE_X))
-                                    .py(px(SP_1))
-                                    .child(choice_chip(
+                                    glass_input_surface(
                                         dk,
-                                        tr(l, "最近入库", "Recently Added").to_string(),
-                                        s.selected_library,
-                                        String::from("latest"),
+                                        view()
+                                            .flex_1()
+                                            .h(px(SP_11))
+                                            .pl(px(SP_3))
+                                            .pr(px(SP_2))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(SP_2)),
+                                    )
+                                    .child(kubai_icon(IconName::Search, 16.0, IconTone::Muted, dk))
+                                    .child(when(
+                                        move || drawer_open(),
                                         move || {
-                                            let server = s.selected_server.get();
-                                            apply_emby_library(s, server, String::from("latest"));
+                                            input()
+                                                .value(s.emby_query)
+                                                .on_change(move |text: &str| {
+                                                    s.emby_query.set(text.to_owned())
+                                                })
+                                                .on_submit(move |text: &str| {
+                                                    run_emby_search(s, text.to_owned())
+                                                })
+                                                .placeholder(tr(
+                                                    l,
+                                                    "筛选当前 Emby 媒体库…",
+                                                    "Search inside Emby library…",
+                                                ))
+                                                .placeholder_color(rgb(p.text_muted))
+                                                .caret_color(rgb(p.accent))
+                                                .text_color(rgb(p.text_primary))
+                                                .text_size(px(TEXT_BASE))
+                                                .flex_1()
+                                                .h(px(SP_11))
                                         },
                                     ))
-                                    .child(each(
-                                        move || s.emby_libraries.get(),
-                                        |library| format!("{}|{}", library.id, library.name),
-                                        move |library, _| {
-                                            let item = library.get();
-                                            let server = s.selected_server.get();
-                                            let name = item.name.clone();
-                                            choice_chip(
+                                    .child(when(
+                                        move || !drawer_open(),
+                                        move || {
+                                            text(tr(
+                                                l,
+                                                "筛选当前 Emby 媒体库…",
+                                                "Search inside Emby library…",
+                                            ))
+                                            .number_of_lines(1u32)
+                                            .flex_1()
+                                            .text_size(px(TEXT_BASE))
+                                            .text_color(rgb(p.text_muted))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            drawer_open()
+                                                && (!s.emby_query.get().is_empty()
+                                                    || s.emby_search_mode.get())
+                                        },
+                                        move || {
+                                            compact_icon_button(
                                                 dk,
-                                                name.clone(),
-                                                s.selected_library,
-                                                item.id.clone(),
+                                                IconName::Close,
+                                                IconTone::Muted,
+                                                RAD_PILL,
                                                 move || {
-                                                    apply_emby_library(
-                                                        s,
-                                                        server.clone(),
-                                                        item.id.clone(),
-                                                    );
+                                                    if s.emby_search_mode.get() {
+                                                        clear_emby_search(s);
+                                                    } else {
+                                                        s.emby_query.set(String::new());
+                                                    }
                                                 },
                                             )
                                         },
                                     )),
+                                )
+                                .child(
+                                    // Fixed width prevents horizontal jitter on loading (Tip 028)
+                                    press_transition(glass_primary_pill(
+                                        dk,
+                                        view()
+                                            .w(px(76.0))
+                                            .h(px(SP_11))
+                                            .items_center()
+                                            .justify_center(),
+                                    ))
+                                    .opacity(move || {
+                                        if s.emby_loading.get() {
+                                            0.6_f32
+                                        } else {
+                                            1.0_f32
+                                        }
+                                    })
+                                    .active(|style| style.scale(0.96).opacity(0.82))
+                                    .on_press(move || {
+                                        if !drawer_open() {
+                                            return;
+                                        }
+                                        let keyword = s.emby_query.get();
+                                        if s.emby_search_mode.get() && keyword.trim().is_empty() {
+                                            clear_emby_search(s);
+                                        } else {
+                                            run_emby_search(s, keyword);
+                                        }
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if s.emby_loading.get() && s.emby_search_mode.get() {
+                                                tr(l, "查询中", "…").to_string()
+                                            } else {
+                                                tr(l, "搜库", "Find").to_string()
+                                            }
+                                        })
+                                        .text_size(px(TEXT_MD))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_on_accent)),
+                                    ),
+                                ),
+                        ),
+                    )
+                    .child(
+                        layout_drawer_transition(view().gap(px(SP_2)))
+                            .child(when(
+                                move || s.emby_servers.get().len() > 1,
+                                move || {
+                                    scroll()
+                                        .horizontal()
+                                        .scrollbar(false)
+                                        .w_full()
+                                        .h(px(SP_11))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(SP_2))
+                                                .px(px(PAGE_X))
+                                                .py(px(SP_1))
+                                                .child(each(
+                                                    move || s.emby_servers.get(),
+                                                    |server| server.name.clone(),
+                                                    move |server, _| {
+                                                        let item = server.get();
+                                                        let name = item.name.clone();
+                                                        choice_chip(
+                                                            dk,
+                                                            item.name.clone(),
+                                                            s.selected_server,
+                                                            item.name.clone(),
+                                                            move || {
+                                                                select_emby_server(s, name.clone())
+                                                            },
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                },
+                            ))
+                            .child(
+                                scroll()
+                                    .horizontal()
+                                    .scrollbar(false)
+                                    .w_full()
+                                    .h(px(SP_11))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(SP_2))
+                                            .px(px(PAGE_X))
+                                            .py(px(SP_1))
+                                            .child(choice_chip(
+                                                dk,
+                                                tr(l, "最近入库", "Recently Added").to_string(),
+                                                s.selected_library,
+                                                String::from("latest"),
+                                                move || {
+                                                    let server = s.selected_server.get();
+                                                    apply_emby_library(
+                                                        s,
+                                                        server,
+                                                        String::from("latest"),
+                                                    );
+                                                },
+                                            ))
+                                            .child(each(
+                                                move || s.emby_libraries.get(),
+                                                |library| {
+                                                    format!("{}|{}", library.id, library.name)
+                                                },
+                                                move |library, _| {
+                                                    let item = library.get();
+                                                    let server = s.selected_server.get();
+                                                    let name = item.name.clone();
+                                                    choice_chip(
+                                                        dk,
+                                                        name.clone(),
+                                                        s.selected_library,
+                                                        item.id.clone(),
+                                                        move || {
+                                                            apply_emby_library(
+                                                                s,
+                                                                server.clone(),
+                                                                item.id.clone(),
+                                                            );
+                                                        },
+                                                    )
+                                                },
+                                            )),
+                                    ),
                             ),
                     )
             },
@@ -9650,39 +9849,43 @@ fn emby_screen(s: State) -> impl IntoElement {
         .child(isolated(when(
             move || s.emby_search_mode.get(),
             move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(PAGE_X))
-                    .pb(px(SP_2))
-                    .child(
-                        text(move || {
-                            let kw = s.emby_search_keyword.get();
-                            if l == Locale::En {
-                                format!("Searching \"{kw}\" in Emby")
-                            } else {
-                                format!("在全部媒体库中搜索“{kw}”")
-                            }
-                        })
-                        .text_size(px(TEXT_SM))
-                        .text_color(rgb(p.text_muted)),
-                    )
-                    .child(text_link(
-                        s,
-                        tr(l, "返回媒体库", "Back to Library"),
-                        move || clear_emby_search(s),
-                    ))
+                enter_rise(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(PAGE_X))
+                        .pb(px(SP_2)),
+                    DUR_TAB,
+                )
+                .child(
+                    text(move || {
+                        let kw = s.emby_search_keyword.get();
+                        if l == Locale::En {
+                            format!("Searching \"{kw}\" in Emby")
+                        } else {
+                            format!("在全部媒体库中搜索“{kw}”")
+                        }
+                    })
+                    .text_size(px(TEXT_SM))
+                    .text_color(rgb(p.text_muted)),
+                )
+                .child(text_link(
+                    s,
+                    tr(l, "返回媒体库", "Back to Library"),
+                    move || clear_emby_search(s),
+                ))
             },
         )))
         .child(
-            scroll()
-                .flex_1()
-                .on_scroll(move |ev: &ScrollEvent| {
-                    if is_near_scroll_bottom(ev) {
-                        load_more_emby(s);
-                    }
-                })
+            layout_drawer_transition(view().flex_1()).child(
+                scroll()
+                    .flex_1()
+                    .on_scroll(move |ev: &ScrollEvent| {
+                        if is_near_scroll_bottom(ev) {
+                            load_more_emby(s);
+                        }
+                    })
                 .child(
                     view()
                         .px(px(PAGE_X))
@@ -9818,6 +10021,7 @@ fn emby_screen(s: State) -> impl IntoElement {
                             move || load_more_emby(s),
                         )),
                 ),
+            ),
         )
 }
 
@@ -9947,9 +10151,8 @@ fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
     }
 
     let item_for_press = item.clone();
-    view()
-        .gap(px(SP_2))
-        .active(|style| style.opacity(0.8))
+    press_transition(view().gap(px(SP_2)))
+        .active(|style| style.scale(0.97).opacity(0.86))
         .on_press(move || open_emby_detail(s, item_for_press.clone()))
         .child(poster_wrap)
         .child(info)
@@ -10052,8 +10255,7 @@ fn search_screen(s: State) -> impl IntoElement {
     let l = loc(s);
     let p = pal(s);
 
-    view()
-        .flex_1()
+    enter_rise(view().flex_1(), DUR_MD)
         .child(
             view()
                 .flex_row()
@@ -10129,7 +10331,15 @@ fn search_screen(s: State) -> impl IntoElement {
                                 .justify_center()
                                 .rounded(px(RAD_PILL))
                                 .bg(rgba(p.surface_subtle))
-                                .active(|style| style.opacity(0.7))
+                                .transition()
+                                .duration(DUR_FAST)
+                                .ease_bezier(
+                                    EASE_OUT_STRONG[0],
+                                    EASE_OUT_STRONG[1],
+                                    EASE_OUT_STRONG[2],
+                                    EASE_OUT_STRONG[3],
+                                )
+                                .active(|style| style.scale(0.90).opacity(0.78))
                                 .on_press(move || reset_search_input(s))
                                 .child(kubai_icon(IconName::Close, 14.0, IconTone::Muted, dk))
                         },
@@ -10150,7 +10360,15 @@ fn search_screen(s: State) -> impl IntoElement {
                         .gradient_to(rgba(p.accent_grad_to))
                         .shadow_sm()
                         .opacity(move || if s.search_loading.get() { 0.6_f32 } else { 1.0_f32 })
-                        .active(|style| style.opacity(0.78))
+                        .transition()
+                        .duration(DUR_FAST)
+                        .ease_bezier(
+                            EASE_OUT_STRONG[0],
+                            EASE_OUT_STRONG[1],
+                            EASE_OUT_STRONG[2],
+                            EASE_OUT_STRONG[3],
+                        )
+                        .active(|style| style.scale(0.96).opacity(0.82))
                         .on_press(move || {
                             if !s.search_loading.get() {
                                 run_search(s, s.search_query.get());
@@ -10330,7 +10548,15 @@ fn search_filter_pill(
                 rgba(p.surface_glass)
             }
         })
-        .active(|style| style.opacity(0.75))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.95).opacity(0.82))
         .on_press(move || s.search_filter.set(String::from(value)))
         .child(
             text(label)
@@ -10383,7 +10609,15 @@ fn search_discovery(s: State) -> impl IntoElement {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(RAD_SM))
-                                    .active(|style| style.opacity(0.7))
+                                    .transition()
+                                    .duration(DUR_FAST)
+                                    .ease_bezier(
+                                        EASE_OUT_STRONG[0],
+                                        EASE_OUT_STRONG[1],
+                                        EASE_OUT_STRONG[2],
+                                        EASE_OUT_STRONG[3],
+                                    )
+                                    .active(|style| style.scale(0.94).opacity(0.78))
                                     .on_press(move || clear_search_history(s))
                                     .child(
                                         text(tr(l, "清空", "Clear"))
@@ -10507,7 +10741,15 @@ fn quick_search_chip(s: State, keyword: String, accent: bool) -> impl IntoElemen
         } else {
             rgba(p.surface_subtle)
         })
-        .active(|style| style.opacity(0.74))
+        .transition()
+        .duration(DUR_FAST)
+        .ease_bezier(
+            EASE_OUT_STRONG[0],
+            EASE_OUT_STRONG[1],
+            EASE_OUT_STRONG[2],
+            EASE_OUT_STRONG[3],
+        )
+        .active(|style| style.scale(0.95).opacity(0.82))
         .on_press(move || {
             s.search_query.set(kw_press.clone());
             run_search(s, kw_press.clone());
@@ -10670,7 +10912,15 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 })
                 .shadow_xs()
                 .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
-                .active(|style| style.opacity(0.76))
+                .transition()
+                .duration(DUR_FAST)
+                .ease_bezier(
+                    EASE_OUT_STRONG[0],
+                    EASE_OUT_STRONG[1],
+                    EASE_OUT_STRONG[2],
+                    EASE_OUT_STRONG[3],
+                )
+                .active(|style| style.scale(0.96).opacity(0.82))
                 .on_press(move || {
                     if busy.get() {
                         return;
@@ -10757,7 +11007,15 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                         rgba(p.surface_subtle)
                     }
                 })
-                .active(|style| style.opacity(0.75))
+                .transition()
+                .duration(DUR_FAST)
+                .ease_bezier(
+                    EASE_OUT_STRONG[0],
+                    EASE_OUT_STRONG[1],
+                    EASE_OUT_STRONG[2],
+                    EASE_OUT_STRONG[3],
+                )
+                .active(|style| style.scale(0.95).opacity(0.82))
                 .on_press(move || show_seasons.set(!show_seasons.get()))
                 .child(
                     text(move || {
@@ -10799,11 +11057,14 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         info = info.child(when(
             move || show_seasons.get(),
             move || {
-                view()
-                    .pt(px(SP_1))
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(SP_2))
+                enter_rise(
+                    view()
+                        .pt(px(SP_1))
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(SP_2)),
+                    DUR_TAB,
+                )
                     .child(each(
                         move || (1..=season_count).collect::<Vec<i64>>(),
                         |season| season.to_string(),
@@ -10834,7 +11095,15 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                                         rgba(p.surface_elevated)
                                     }
                                 })
-                                .active(|style| style.opacity(0.75))
+                                .transition()
+                                .duration(DUR_FAST)
+                                .ease_bezier(
+                                    EASE_OUT_STRONG[0],
+                                    EASE_OUT_STRONG[1],
+                                    EASE_OUT_STRONG[2],
+                                    EASE_OUT_STRONG[3],
+                                )
+                                .active(|style| style.scale(0.94).opacity(0.82))
                                 .on_press(move || selected_season.set(season_number))
                                 .child(
                                     text(sn_label)
@@ -11148,8 +11417,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
         .child(when(
             move || form_open.get(),
             move || {
-                view()
-                    .gap(px(SP_3))
+                enter_rise(view().gap(px(SP_3)), DUR_MD)
                     .child(when(
                         move || available_emby_servers(s).len() > 1,
                         move || {
@@ -11179,6 +11447,14 @@ fn emby_account_card(s: State) -> impl IntoElement {
                                                     .border_1()
                                                     .border_color(rgba(p.border_strong))
                                                     .bg(rgba(p.surface_elevated))
+                                                    .transition()
+                                                    .duration(DUR_FAST)
+                                                    .ease_bezier(
+                                                        EASE_OUT_STRONG[0],
+                                                        EASE_OUT_STRONG[1],
+                                                        EASE_OUT_STRONG[2],
+                                                        EASE_OUT_STRONG[3],
+                                                    )
                                                     .style_when(
                                                         move || selected_srv.get() == name.get(),
                                                         move |st| {
@@ -11186,6 +11462,7 @@ fn emby_account_card(s: State) -> impl IntoElement {
                                                                 .bg(rgba(p.accent_soft))
                                                         },
                                                     )
+                                                    .active(|st| st.scale(0.95).opacity(0.82))
                                                     .on_press(move || {
                                                         selected_srv.set(name.get());
                                                     })
@@ -11317,14 +11594,16 @@ fn profile_stat_card(
 ) -> impl IntoElement {
     let dk = is_dark(s);
     let p = pal(s);
-    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
-        .flex_1()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(SP_3))
-        .active(|style| style.opacity(0.76))
-        .on_press(on_press)
+    press_transition(
+        surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+            .flex_1()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(SP_3)),
+    )
+    .active(|style| style.scale(0.98).opacity(0.84))
+    .on_press(on_press)
         .child(
             view()
                 .gap(px(SP_1))
@@ -12286,6 +12565,36 @@ mod calendar_tests {
                     seg.chars().take(24).collect::<String>()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn motion_tokens_and_keyframes_follow_kubai_spec() {
+        assert!(DUR_FAST > 0.0 && DUR_FAST < DUR_TAB);
+        assert!(DUR_TAB < DUR_MD && DUR_MD < DUR_DIALOG);
+        for curve in [EASE_OUT_STRONG, EASE_OUT_ELASTIC, EASE_OUT_SOFT, EASE_IN_OUT] {
+            assert!(
+                (0.0..=1.0).contains(&curve[0]) && (0.0..=1.0).contains(&curve[2]),
+                "cubic-bezier x handles must stay in [0, 1]: {curve:?}"
+            );
+        }
+        assert!(
+            EASE_OUT_ELASTIC[1] > 1.0,
+            "elastic entrance curve must have gentle overshoot (y1 > 1.0)"
+        );
+
+        let wxss = include_str!("../platform/runtime/components/nsh-node/index.wxss");
+        for keyframe in [
+            "@keyframes nsh-enter-fade",
+            "@keyframes nsh-enter-pop",
+            "@keyframes nsh-enter-drop",
+            "@keyframes nsh-enter-rise",
+            "@media (prefers-reduced-motion: reduce)",
+        ] {
+            assert!(
+                wxss.contains(keyframe),
+                "nsh-node/index.wxss missing motion primitive: {keyframe}"
+            );
         }
     }
 }

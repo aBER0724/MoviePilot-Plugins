@@ -598,9 +598,13 @@ async function pressContaining(substr, index = 0) {
 const app = { event: null, text: null, scroll: null }
 function assertDockSliderAt(tabIndex, stage) {
   const pill = flatten(page.data.root).find(
-    n => typeof n.s === 'string' && n.s.includes('transition-property:transform') && n.s.includes('translateX(')
+    n => typeof n.s === 'string' && /transition-property:[^;]*transform/.test(n.s) && n.s.includes('translateX(')
   )
-  assert(pill, `${stage}: 底部 Dock 缺少滑动 Liquid Glass 高亮胶囊 (transition-property:transform + translateX)`)
+  assert(pill, `${stage}: 底部 Dock 缺少滑动 Liquid Glass 高亮胶囊 (transition-property:...transform + translateX)`)
+  assert(
+    pill.s.includes('cubic-bezier(0.22,1,0.36,1)'),
+    `${stage}: 底部 Dock 滑块应使用 Kubai ease-out-strong 缓动曲线，实际: ${pill.s}`,
+  )
   const m = pill.s.match(/translateX\((-?[\d.]+)(px|%)\)/)
   assert(m, `${stage}: 未解析到 translateX 值: ${pill.s}`)
   const val = Number(m[1])
@@ -927,10 +931,38 @@ async function scrollNearBottom(stage) {
   app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('剧集 34'), '详情返回媒体库保留第2页内容')
 
-  // Single top-right Search button on Emby tab toggles the in-library search bar (no duplicate search UI)
+  // Single top-right Search button on Emby tab toggles the animated in-library search drawer (no duplicate search UI)
   assert(!flatten(page.data.root).some(n => n.k === 'input'), '媒体库页默认不应额外常驻第二个搜索栏')
+  {
+    const nodes = flatten(page.data.root)
+    const closedDrawer = nodes.find(
+      n => typeof n.s === 'string' && n.s.includes('top,height') && n.s.includes('translateY(-10px)') && n.f[3] === 0
+    )
+    assert(closedDrawer, '媒体库搜索抽屉收起时应保留 height=0 + top,height 过渡容器，避免展开突兀跳变')
+    const glidingSiblings = nodes.filter(
+      n => typeof n.s === 'string' && n.s.includes('top,height') && n.s.includes('cubic-bezier(0.22,1,0.36,1)')
+    )
+    assert(glidingSiblings.length >= 3, '媒体库搜索抽屉、分类标签栏与内容列表应同步启用 top,height 联动平滑过渡')
+  }
   app.event(findSearchIconButton().id, 'onPress')
   await waitFor(() => flatten(page.data.root).some(n => n.k === 'input'), '点击媒体库顶部搜索按钮应展开库内搜索栏')
+  {
+    const openDrawer = flatten(page.data.root).find(
+      n => typeof n.s === 'string' && n.s.includes('top,height') && n.s.includes('overflow:hidden') && n.f[3] === 52
+    )
+    assert(openDrawer, '展开媒体库搜索栏后抽屉应平滑过渡至 52px 高度')
+  }
+  // Toggle close (icon is Accent while open) & verify smooth collapse back to 0px before searching
+  app.event(findIconButton('/assets/icons/kb-search-line-accent.png').id, 'onPress')
+  await waitFor(() => !flatten(page.data.root).some(n => n.k === 'input'), '再次点击搜索按钮应收起库内搜索栏')
+  {
+    const reClosed = flatten(page.data.root).find(
+      n => typeof n.s === 'string' && n.s.includes('top,height') && n.s.includes('translateY(-10px)') && n.f[3] === 0
+    )
+    assert(reClosed, '收起媒体库搜索栏后抽屉应恢复 height=0 + translateY(-10px) 状态')
+  }
+  app.event(findSearchIconButton().id, 'onPress')
+  await waitFor(() => flatten(page.data.root).some(n => n.k === 'input'), '重新展开库内搜索栏')
   const embyInput = flatten(page.data.root).find(n => n.k === 'input')
   app.text(embyInput.id, 'onChangeText', '测试')
   await sleep(20)
@@ -946,6 +978,10 @@ async function scrollNearBottom(stage) {
   const searchBtn = findSearchIconButton()
   app.event(searchBtn.id, 'onPress')
   await waitFor(() => pageText().includes('热门搜索') && pageText().includes('热门发现') && pageText().includes('搜索订阅'), '搜索页热门发现')
+  assert(
+    flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('nsh-enter-rise')),
+    '子页面进入时应携带 nsh-enter-rise 平滑上浮入场动画',
+  )
   assertDockSliderAt(0, 'home-return')
   await press('三体')
   await waitFor(() => pageText().includes('找到 3 个结果') && pageText().includes('选季') && pageText().includes('全部 3') && pageText().includes('电影 2') && pageText().includes('剧集 1'), '搜索结果与类型筛选条')
@@ -1089,6 +1125,14 @@ async function scrollNearBottom(stage) {
     assert(
       modalCard.f[1] > 180 && modalCard.f[1] + modalCard.f[3] < 660,
       `确认弹窗应居中显示在视窗中部，实际 frame: ${JSON.stringify(modalCard.f)}`,
+    )
+    assert(
+      modalCard.s.includes('nsh-enter-pop') && modalCard.s.includes('cubic-bezier(0.2,1.32,0.35,1)'),
+      `确认弹窗卡片应使用弹性弹出动画 (nsh-enter-pop)，实际: ${modalCard.s}`,
+    )
+    assert(
+      nodes.some(n => typeof n.s === 'string' && n.s.includes('nsh-enter-fade')),
+      '确认弹窗蒙层应使用淡入动画 (nsh-enter-fade)',
     )
   }
   await press('取消')

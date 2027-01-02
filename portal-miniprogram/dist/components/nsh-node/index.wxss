@@ -75,11 +75,32 @@
   left: 0;
   top: 0;
 }
-/* Keyframe animations (`animation`: Tailwind's `animate-*`). */
+/* Keyframe animations (`animation`: Tailwind's `animate-*` and one-shot GPU entrances). */
 @keyframes nsh-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 @keyframes nsh-ping { 0% { transform: scale(1); opacity: 1; } 75%, 100% { transform: scale(2); opacity: 0; } }
-@keyframes nsh-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+@keyframes nsh-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .48; } }
 @keyframes nsh-bounce {
   0%, 100% { transform: translateY(-25%); animation-timing-function: cubic-bezier(0.8,0,1,1); }
   50% { transform: translateY(0); animation-timing-function: cubic-bezier(0,0,0.2,1); }
+}
+@keyframes nsh-enter-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes nsh-enter-pop {
+  from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.94); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes nsh-enter-drop {
+  from { opacity: 0; transform: translate3d(0, -12px, 0) scale(0.96); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes nsh-enter-rise {
+  from { opacity: 0; transform: translate3d(0, 10px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes nsh-enter-pop { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes nsh-enter-drop { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes nsh-enter-rise { from { opacity: 0; } to { opacity: 1; } }
 }
