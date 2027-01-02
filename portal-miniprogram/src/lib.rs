@@ -15052,13 +15052,14 @@ fn admin_screen(s: State) -> impl IntoElement {
                                 .child(
                                     view()
                                         .flex_row()
-                                        .flex_wrap()
+                                        .items_center()
                                         .gap(px(SP_2))
                                         .child(
                                             press_transition(
                                                 view()
-                                                    .h(px(38.0))
-                                                    .px(px(SP_4))
+                                                    .flex_1()
+                                                    .h(px(40.0))
+                                                    .px(px(SP_3))
                                                     .items_center()
                                                     .justify_center()
                                                     .rounded(px(RAD_PILL))
@@ -15072,27 +15073,58 @@ fn admin_screen(s: State) -> impl IntoElement {
                                             .on_press(move || do_admin_create_invites(s, 1))
                                             .child(
                                                 text(tr(l, "生成 1 个邀请码", "Create 1 Invite"))
+                                                    .number_of_lines(1u32)
                                                     .text_size(px(TEXT_SM))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(p.text_on_accent)),
                                             ),
                                         )
-                                        .child(admin_action_pill(
-                                            dk,
-                                            tr(l, "批量生成 5 个", "Create 5"),
-                                            false,
-                                            true,
-                                            move || do_admin_create_invites(s, 5),
-                                        ))
+                                        .child(
+                                            press_transition(
+                                                view()
+                                                    .flex_1()
+                                                    .h(px(40.0))
+                                                    .px(px(SP_3))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(RAD_PILL))
+                                                    .border_1()
+                                                    .border_color(rgba(p.accent_border))
+                                                    .bg(rgba(p.accent_soft)),
+                                            )
+                                            .active(|st| st.scale(0.96).opacity(0.86))
+                                            .on_press(move || do_admin_create_invites(s, 5))
+                                            .child(
+                                                text(tr(l, "批量生成 5 个", "Create 5"))
+                                                    .number_of_lines(1u32)
+                                                    .text_size(px(TEXT_SM))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(p.accent_text)),
+                                            ),
+                                        )
                                         .child(when(
                                             move || s.admin_invite_stats.get().used > 0,
                                             move || {
-                                                admin_action_pill(
-                                                    dk,
-                                                    tr(l, "清理已用", "Clear Used"),
-                                                    false,
-                                                    false,
-                                                    move || do_admin_delete_invite(s, None, true),
+                                                press_transition(
+                                                    view()
+                                                        .h(px(40.0))
+                                                        .px(px(SP_3))
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(RAD_PILL))
+                                                        .border_1()
+                                                        .border_color(rgba(p.border_subtle))
+                                                        .bg(rgba(p.surface_subtle)),
+                                                )
+                                                .active(|st| st.scale(0.96).opacity(0.86))
+                                                .on_press(move || do_admin_delete_invite(s, None, true))
+                                                .child(
+                                                    text(tr(l, "清理已用", "Clear Used"))
+                                                        .number_of_lines(1u32)
+                                                        .text_size(px(TEXT_SM))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.text_primary)),
                                                 )
                                             },
                                         )),

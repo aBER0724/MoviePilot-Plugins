@@ -1404,6 +1404,14 @@ async function scrollNearBottom(stage) {
   await pressContaining('邀请码 (')
   await waitFor(() => pageText().includes('ADMINFREE1') && pageText().includes('ADMINUSED1') && pageText().includes('生成 1 个邀请码'), '切到邀请码标签应展示可用与已用邀请码')
   {
+    const btn1 = findPressable('生成 1 个邀请码')
+    const btn5 = findPressable('批量生成 5 个')
+    const btnClr = findPressable('清理已用')
+    assert(Math.abs(btn1.h - btn5.h) < 1 && Math.abs(btn1.h - btnClr.h) < 1, `邀请码按钮高度应一致: ${btn1.h} vs ${btn5.h} vs ${btnClr.h}`)
+    assert(Math.abs(btn1.y - btn5.y) < 1 && Math.abs(btn1.y - btnClr.y) < 1, `邀请码按钮应在同一水平行: ${btn1.y} vs ${btn5.y} vs ${btnClr.y}`)
+    assert(Math.abs(btn1.w - btn5.w) <= 2, `两个生成按钮宽度应一致: ${btn1.w} vs ${btn5.w}`)
+  }
+  {
     const clipBefore = copiedLinks.length
     await press('生成 1 个邀请码')
     await waitFor(() => pageText().includes('NEWCODE1') && copiedLinks.length > clipBefore, '生成 1 个邀请码应刷新列表并自动复制到剪贴板')
