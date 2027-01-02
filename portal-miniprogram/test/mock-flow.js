@@ -578,9 +578,29 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03'), '月历点击日期查看当日排期')
   await press('19')
   await waitFor(() => pageText().includes('4月19日 · 周日') && pageText().includes('当天无更新'), '月历点击无更新日期显示当天无更新')
-  // Switch to Timeline view -> horizontal columns with 4月17日 (今天), 4月18日, 4月19日 (当天无更新)
+  // Switch to Timeline view -> horizontal columns with 4月17日 (今天), 4月18日, 4月19日 (当天无更新),
+  // AND auto-prefetches + stitches next month (5月1日, 5月2日, 五月新番) seamlessly across the month boundary!
   await press('时间轴')
-  await waitFor(() => pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新'), '放送日历时间轴视图')
+  await waitFor(
+    () => pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新') && pageText().includes('5月1日') && pageText().includes('5月2日') && pageText().includes('五月新番'),
+    '放送日历时间轴跨月无缝滚动视图',
+  )
+  // Verify every timeline column card (populated and empty) shares the exact same uniform height (368px)
+  {
+    const colHeights = new Set()
+    let colCount = 0
+    for (const n of flatten(page.data.root)) {
+      if (Array.isArray(n.f) && n.f.length === 4) {
+        const [, , w, h] = n.f
+        if (Math.abs(w - 164) < 1 && h > 50) {
+          colCount++
+          colHeights.add(Math.round(h))
+        }
+      }
+    }
+    assert(colCount >= 40, '时间轴跨月列数应包含 4月剩余+5月整月: ' + colCount)
+    assert.deepStrictEqual([...colHeights], [368], '时间轴每日列卡片高度必须统一为 368px: ' + JSON.stringify([...colHeights]))
+  }
   // Switch month to May -> fetches ?month=2026-05
   await press('›')
   await waitFor(() => pageText().includes('2026年5月') && pageText().includes('5月2日') && pageText().includes('五月新番'), '放送日历切换下月')
