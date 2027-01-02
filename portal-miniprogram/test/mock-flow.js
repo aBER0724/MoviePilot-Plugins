@@ -69,27 +69,56 @@ const siteOnlySub = {
   id: 901, name: '全站榜单剧', year: '2026', type: '电影', season: null, poster: null, backdrop: null, vote: 8.8, description: '自动榜单订阅', state: 'R', last_update: '2026-04-01', date: '2026-04-01', total_episode: null, lack_episode: null, media_source: 'tmdb', media_id: '901', my_subscribed: false,
 }
 
-const calendarData = {
-  today_weekday: 5,
-  days: [
-    { weekday: 1, label: '周一', short_label: '一', date: '2026-04-13', day_num: 13, is_today: false, items: [] },
-    { weekday: 2, label: '周二', short_label: '二', date: '2026-04-14', day_num: 14, is_today: false, items: [] },
-    { weekday: 3, label: '周三', short_label: '三', date: '2026-04-15', day_num: 15, is_today: false, items: [] },
-    { weekday: 4, label: '周四', short_label: '四', date: '2026-04-16', day_num: 16, is_today: false, items: [] },
-    {
-      weekday: 5, label: '周五', short_label: '五', date: '2026-04-17', day_num: 17, is_today: true,
-      items: [
-        { title: '葬送的芙莉莲', year: '2023', type: '电视剧', media_source: 'themoviedb', media_id: '209867', number_of_seasons: 2, poster: 'https://example.com/frieren.jpg', backdrop: null, overview: '勇者一行人的旅途余韵。', vote: 8.9, release_date: '2023-09-29' },
-      ],
-    },
-    {
-      weekday: 6, label: '周六', short_label: '六', date: '2026-04-18', day_num: 18, is_today: false,
-      items: [
-        { title: '鬼灭之刃', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '85937', number_of_seasons: 4, poster: 'https://example.com/ds.jpg', backdrop: null, overview: '斩鬼之路。', vote: 8.7, release_date: '2024-05-12' },
-      ],
-    },
-    { weekday: 7, label: '周日', short_label: '日', date: '2026-04-19', day_num: 19, is_today: false, items: [] },
-  ],
+const wdLabels = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+const wdShorts = ['一', '二', '三', '四', '五', '六', '日']
+function buildMockMonthCalendar(year, monthNum, firstWeekday, daysInMonth, todayDate, itemsByDay) {
+  const ym = `${year}-${String(monthNum).padStart(2, '0')}`
+  const monthDays = Array.from({ length: daysInMonth }, (_, idx) => {
+    const dayNum = idx + 1
+    const wd = ((firstWeekday - 1 + idx) % 7) + 1
+    const dd = String(dayNum).padStart(2, '0')
+    const mm = String(monthNum).padStart(2, '0')
+    const date = `${ym}-${dd}`
+    return {
+      weekday: wd,
+      label: wdLabels[wd - 1],
+      short_label: wdShorts[wd - 1],
+      date,
+      short_date: `${mm}-${dd}`,
+      day_num: dayNum,
+      is_today: date === todayDate,
+      items: itemsByDay[dayNum] || [],
+    }
+  })
+  const weekDays = monthDays.slice(12, 19)
+  return {
+    today_weekday: 5,
+    today_date: todayDate,
+    month: ym,
+    month_label: `${year}年${monthNum}月`,
+    year,
+    month_num: monthNum,
+    first_weekday: firstWeekday,
+    days_in_month: daysInMonth,
+    days: weekDays,
+    month_days: monthDays,
+  }
+}
+
+const calendarByMonth = {
+  '2026-04': buildMockMonthCalendar(2026, 4, 3, 30, '2026-04-17', {
+    17: [
+      { title: '葬送的芙莉莲', year: '2023', type: '电视剧', media_source: 'themoviedb', media_id: '209867', number_of_seasons: 2, poster: 'https://example.com/frieren.jpg', backdrop: null, overview: '勇者一行人的旅途余韵。', vote: 8.9, release_date: '2026-04-17', episode_label: 'S1E08', my_subscribed: true },
+    ],
+    18: [
+      { title: '鬼灭之刃', year: '2024', type: '电视剧', media_source: 'themoviedb', media_id: '85937', number_of_seasons: 4, poster: 'https://example.com/ds.jpg', backdrop: null, overview: '斩鬼之路。', vote: 8.7, release_date: '2026-04-18', episode_label: 'S4E03' },
+    ],
+  }),
+  '2026-05': buildMockMonthCalendar(2026, 5, 5, 31, '2026-04-17', {
+    2: [
+      { title: '五月新番', year: '2026', type: '电视剧', media_source: 'themoviedb', media_id: '500101', number_of_seasons: 1, poster: 'https://example.com/may.jpg', backdrop: null, overview: '五月首播新剧。', vote: 8.5, release_date: '2026-05-02', episode_label: 'S1E01' },
+    ],
+  }),
 }
 
 const trendingByCategory = {
@@ -221,7 +250,9 @@ global.wx = {
       return respond(opts, 200, { success: true, data: { items: slice, total: pool.length, page: pageNum, count: countNum, scope }, message: 'ok' })
     }
     if (p === '/api/media/calendar') {
-      return respond(opts, 200, { success: true, data: calendarData, message: 'ok' })
+      const reqMonth = url.searchParams.get('month') || '2026-04'
+      const data = calendarByMonth[reqMonth] || calendarByMonth['2026-04']
+      return respond(opts, 200, { success: true, data, message: 'ok' })
     }
     if (p === '/api/media/detail') {
       const title = url.searchParams.get('title') || '未知影片'
@@ -529,8 +560,8 @@ async function scrollNearBottom(stage) {
   await sleep(30)
   await press('绑定微信并登录')
 
-  // 1. Home: TV Airing Calendar + 4 horizontal category rails
-  await waitFor(() => pageText().includes('追剧日历') && pageText().includes('葬送的芙莉莲'), '首页追剧日历')
+  // 1. Home: Broadcast Calendar (Month Grid + Timeline) + 4 horizontal category rails
+  await waitFor(() => pageText().includes('放送日历') && pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲') && pageText().includes('S1E08'), '首页放送日历月历视图')
   await waitFor(() => pageText().includes('流行趋势') && pageText().includes('热门电影') && pageText().includes('热门剧集') && pageText().includes('正在热映'), '首页四个横向分类栏')
   await waitFor(() => pageText().includes('奥本海默') && pageText().includes('星际穿越') && pageText().includes('繁花') && pageText().includes('哪吒2'), '首页各栏海报数据')
   const horizontalScrolls = flatten(page.data.root).filter(n => n.k === 'scroll' && n.h === true)
@@ -540,13 +571,25 @@ async function scrollNearBottom(stage) {
   assertDockSliderAt(0, 'home')
   assertSaneFrames('home-rails', { expectPoster: true })
 
-  // Switch calendar day Fri -> Sat
-  await pressContaining('六18')
-  await waitFor(() => pageText().includes('鬼灭之刃'), '切换周六日历剧集')
-  // Switch back to Fri and open Detail from calendar
-  await pressContaining('五17')
-  await waitFor(() => pageText().includes('葬送的芙莉莲'), '切回周五日历剧集')
-  await pressContaining('葬送的芙莉莲')
+  // Month Grid: tap day 18 cell -> selected day shows 4月18日 & 鬼灭之刃 & S4E03; tap empty day 19 -> 当天无更新
+  assert(!pageText().includes('天有更'), '不应显示冗余的 X天有更 文案')
+  await pressContaining('18鬼灭之刃')
+  await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03'), '月历点击日期查看当日排期')
+  await press('19')
+  await waitFor(() => pageText().includes('4月19日 · 周日') && pageText().includes('当天无更新'), '月历点击无更新日期显示当天无更新')
+  // Switch to Timeline view -> horizontal columns with 4月17日 (今天), 4月18日, 4月19日 (当天无更新)
+  await press('时间轴')
+  await waitFor(() => pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新'), '放送日历时间轴视图')
+  // Switch month to May -> fetches ?month=2026-05
+  await press('›')
+  await waitFor(() => pageText().includes('2026年5月') && pageText().includes('5月2日') && pageText().includes('五月新番'), '放送日历切换下月')
+  assert(requests.some(r => r.path === '/api/media/calendar' && r.url.includes('month=2026-05')), '未请求 month=2026-05')
+  // Tap 今天 to return to current month, switch back to 月历, open Detail from poster shelf
+  await press('今天')
+  await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '点击今天回到本月')
+  await press('月历')
+  await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('S1E08'), '切回月历视图')
+  await pressContaining('S1E08')
   await waitFor(() => pageText().includes('葬送のフリーレン') && pageText().includes('Madhouse') && pageText().includes('主创团队') && pageText().includes('演员阵容') && pageText().includes('详细信息'), '日历进入详情页完整信息')
   assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376 ↗') && pageText().includes('豆瓣 35295405 ↗') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
   // Tap IMDb, Douban, and TMDB chips to verify copy-link bridge + toast
@@ -595,7 +638,7 @@ async function scrollNearBottom(stage) {
   assertSaneFrames('detail-from-calendar', { expectPoster: true })
   const detailBack = findIconButton('/assets/icons/chevron-left-white.png')
   app.event(detailBack.id, 'onPress')
-  await waitFor(() => pageText().includes('追剧日历') && pageText().includes('流行趋势'), '详情页返回首页')
+  await waitFor(() => pageText().includes('放送日历') && pageText().includes('流行趋势'), '详情页返回首页')
   console.log('SUCCESS home calendar, rails & detail')
 
   // 2. Category "全部" paginated view + Load More + nested Detail -> Back preserves page 2!
@@ -611,7 +654,7 @@ async function scrollNearBottom(stage) {
   app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('已加载 3 部') && pageText().includes('银翼杀手2049'), '详情返回分类列表保留分页内容')
   app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
-  await waitFor(() => pageText().includes('追剧日历'), '分类列表返回首页')
+  await waitFor(() => pageText().includes('放送日历'), '分类列表返回首页')
   console.log('SUCCESS category more pagination & back stack')
 
   // 3. Subscriptions tab: default scope=mine, infinite scroll, scope=all toggle, history & view toggle
@@ -753,7 +796,7 @@ async function scrollNearBottom(stage) {
 
   // 5. Global Search via top-right icon button on Home tab
   await press('首页')
-  await waitFor(() => pageText().includes('追剧日历'), '切回首页')
+  await waitFor(() => pageText().includes('放送日历'), '切回首页')
   const searchBtn = findSearchIconButton()
   app.event(searchBtn.id, 'onPress')
   await waitFor(() => pageText().includes('热门搜索') && pageText().includes('热门发现') && pageText().includes('搜索订阅'), '搜索页热门发现')
@@ -785,7 +828,7 @@ async function scrollNearBottom(stage) {
   await press('清空')
   await waitFor(() => !pageText().includes('最近搜索'), '清空搜索历史生效')
   app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
-  await waitFor(() => pageText().includes('热门影视') && pageText().includes('追剧日历'), '搜索页返回上一页首页')
+  await waitFor(() => pageText().includes('热门影视') && pageText().includes('放送日历'), '搜索页返回上一页首页')
   console.log('SUCCESS search & subscribe')
 
   // 6. Profile, logout, WeChat unlink & failover
@@ -797,7 +840,7 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('使用绑定码登录'), '退出后登录页')
   assert(!String(storage.__nsh_app_storage__ || '').includes('tok123'))
   await press('微信一键登录')
-  await waitFor(() => pageText().includes('追剧日历'), '退出后免码登录')
+  await waitFor(() => pageText().includes('放送日历'), '退出后免码登录')
   assert.strictEqual(wxCalls, 3)
   await press('我的')
   await press('解除微信关联')
@@ -815,7 +858,7 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('绑定码无效或已过期'), '错误绑定码提示')
   app.text(inputNode2.id, 'onChangeText', '123456')
   await press('仅用绑定码登录')
-  await waitFor(() => pageText().includes('追剧日历'), '仅用绑定码登录')
+  await waitFor(() => pageText().includes('放送日历'), '仅用绑定码登录')
   console.log('SUCCESS profile, logout, unlink & login failover')
 
   if (errors.length) throw new Error('宿主错误: ' + errors.join('; '))

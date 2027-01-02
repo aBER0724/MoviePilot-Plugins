@@ -1417,6 +1417,149 @@ def test_portal_wechat_official_unlink_and_disabled_auto_auth(monkeypatch):
     plugin._dispatch_message(_message("/解绑小程序", msg_id="unlink"))
     assert call("me", token=token)[0] == 401
     assert call("wechat/login", {"js_code": "again"})[0] == 403
+
+
+def test_portal_media_calendar_monthly_and_episodes(monkeypatch) -> None:
+    """放送日历按月返回完整月历日期、整型 day_num、分集精确播出日与个人已订标记。"""
+    import calendar as _calendar
+    from datetime import date as _date
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin, _ = _portal_plugin(monkeypatch)
+    target_year = _date.today().year
+    target_month = 5
+    ym = f"{target_year:04d}-{target_month:02d}"
+    first_wd_0, days_in_month = _calendar.monthrange(target_year, target_month)
+
+    plugin._record_user_subscription(
+        "openid-1",
+        {
+            "type": "电视剧",
+            "media_source": "tmdb",
+            "media_id": "209867",
+            "title": "葬送的芙莉莲",
+        },
+        season=1,
+    )
+    sub_obj = SimpleNamespace(
+        id=1,
+        name="葬送的芙莉莲",
+        year="2023",
+        type="电视剧",
+        tmdbid=209867,
+        doubanid=None,
+        media_source="tmdb",
+        media_id="209867",
+        season=1,
+        poster="/frieren.jpg",
+        backdrop=None,
+        description="勇者一行人。",
+        vote=8.9,
+        state="R",
+        last_update=f"{ym}-01",
+        date=f"{ym}-01",
+        total_episode=28,
+        lack_episode=2,
+    )
+
+    class _FakeMediaChain:
+        def tmdb_episodes(self, tmdbid, season):
+            assert tmdbid == 209867 and season == 1
+            return [
+                SimpleNamespace(episode_number=8, air_date=f"{ym}-02"),
+                SimpleNamespace(episode_number=9, air_date=f"{ym}-09"),
+            ]
+
+    class _FakeRecommendChain:
+        def bangumi_calendar(self, page=1, count=50):
+            return []
+
+        def tmdb_tvs(self, sort_by="popularity.desc", page=1):
+            return [
+                {
+                    "title": "假面骑士",
+                    "year": "1971",
+                    "type": "电视剧",
+                    "tmdb_id": 2661,
+                    "first_air_date": "1971-04-03",
+                    "vote_average": 6.5,
+                },
+                {
+                    "title": "无限挑战",
+                    "year": "2005",
+                    "type": "电视剧",
+                    "tmdb_id": 4832,
+                    "first_air_date": "2005-04-23",
+                    "vote_average": 7.6,
+                },
+            ]
+
+        def tmdb_movies(self, sort_by="popularity.desc", page=1):
+            return [
+                {
+                    "title": "五月大片",
+                    "year": str(target_year),
+                    "type": "电影",
+                    "tmdb_id": 999001,
+                    "release_date": f"{ym}-15",
+                    "vote_average": 8.4,
+                }
+            ]
+
+        def douban_movie_showing(self, page=1, count=30):
+            return []
+
+        def douban_tv_hot(self, page=1, count=30):
+            return []
+
+        def douban_tvs(self, sort="R", tags="", page=1, count=30):
+            return []
+
+    monkeypatch.setattr(
+        plugin_module,
+        "list_subscriptions",
+        lambda **kwargs: SimpleNamespace(items=[sub_obj], total=1),
+    )
+    monkeypatch.setattr(plugin_module, "MediaChain", _FakeMediaChain)
+    monkeypatch.setattr(plugin_module, "RecommendChain", _FakeRecommendChain)
+
+    token = _portal_token(plugin)
+    response = asyncio.run(
+        plugin.api_portal_media_calendar(
+            _PortalRequest(
+                "GET",
+                query={"month": ym},
+                headers={"authorization": f"Bearer {token}"},
+            )
+        )
+    )
+    assert response.status_code == 200
+    data = json.loads(response.body)["data"]
+    assert data["month"] == ym
+    assert data["month_label"] == f"{target_year}年{target_month}月"
+    assert data["year"] == target_year
+    assert data["month_num"] == target_month
+    assert data["first_weekday"] == first_wd_0 + 1
+    assert data["days_in_month"] == days_in_month
+    assert len(data["month_days"]) == days_in_month
+    assert all(isinstance(d["day_num"], int) for d in data["month_days"])
+
+    day2 = next(d for d in data["month_days"] if d["date"] == f"{ym}-02")
+    assert day2["short_date"] == "05-02"
+    assert len(day2["items"]) == 1
+    assert day2["items"][0]["title"] == "葬送的芙莉莲"
+    assert day2["items"][0]["episode_label"] == "S1E08"
+    assert day2["items"][0]["my_subscribed"] is True
+
+    day15 = next(d for d in data["month_days"] if d["date"] == f"{ym}-15")
+    assert any(it["title"] == "五月大片" for it in day15["items"])
+    all_titles = {
+        it["title"]
+        for d in (data["month_days"] + data["days"])
+        for it in d["items"]
+    }
+    assert "假面骑士" not in all_titles
+    assert "无限挑战" not in all_titles
     token = bind()
     plugin._emby_auto_authorize = False
     assert call("me", token=token)[0] == 401

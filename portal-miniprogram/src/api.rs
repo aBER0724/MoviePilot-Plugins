@@ -14,6 +14,19 @@ pub const TOKEN_KEY: &str = "emby_portal_token";
 pub const SUBS_VIEW_KEY: &str = "emby_portal_subs_view";
 pub const SEARCH_HISTORY_KEY: &str = "emby_portal_search_history";
 pub const SUBS_HISTORY_SEEN_KEY: &str = "emby_portal_subs_history_seen";
+pub const CALENDAR_MODE_KEY: &str = "emby_portal_cal_mode";
+
+fn deserialize_i64_or_str<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Number(n) => Ok(n.as_i64().unwrap_or(0)),
+        Value::String(s) => Ok(s.trim().parse::<i64>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -93,6 +106,7 @@ pub struct Candidate {
     pub overview: String,
     pub vote: Option<f64>,
     pub release_date: String,
+    pub episode_label: String,
     pub subscribed: bool,
     pub my_subscribed: bool,
 }
@@ -120,6 +134,8 @@ pub struct CalendarDay {
     pub label: String,
     pub short_label: String,
     pub date: String,
+    pub short_date: String,
+    #[serde(deserialize_with = "deserialize_i64_or_str")]
     pub day_num: i64,
     pub is_today: bool,
     pub items: Vec<Candidate>,
@@ -129,7 +145,15 @@ pub struct CalendarDay {
 #[serde(default)]
 pub struct CalendarData {
     pub today_weekday: i64,
+    pub today_date: String,
+    pub month: String,
+    pub month_label: String,
+    pub year: i64,
+    pub month_num: i64,
+    pub first_weekday: i64,
+    pub days_in_month: i64,
     pub days: Vec<CalendarDay>,
+    pub month_days: Vec<CalendarDay>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -453,13 +477,27 @@ pub async fn fetch_trending(
     .await
 }
 
-pub async fn fetch_calendar(token: &str, refresh: bool) -> Result<CalendarData, ApiError> {
-    let path = if refresh {
-        "/api/media/calendar?refresh=1"
+pub async fn fetch_calendar(
+    token: &str,
+    month: Option<&str>,
+    refresh: bool,
+) -> Result<CalendarData, ApiError> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = month {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!("month={}", url_encode(trimmed)));
+        }
+    }
+    if refresh {
+        parts.push(String::from("refresh=1"));
+    }
+    let path = if parts.is_empty() {
+        String::from("/api/media/calendar")
     } else {
-        "/api/media/calendar"
+        format!("/api/media/calendar?{}", parts.join("&"))
     };
-    request(Some(token), path, "GET", None).await
+    request(Some(token), &path, "GET", None).await
 }
 
 pub async fn fetch_media_detail(
@@ -604,4 +642,45 @@ fn url_encode(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_day_accepts_int_and_legacy_string_day_num() {
+        let json = r#"{
+            "today_weekday": 5,
+            "today_date": "2026-04-17",
+            "month": "2026-04",
+            "month_label": "2026年4月",
+            "year": 2026,
+            "month_num": 4,
+            "first_weekday": 3,
+            "days_in_month": 30,
+            "days": [
+                {"weekday": 5, "label": "周五", "short_label": "五", "date": "2026-04-17", "day_num": "17", "is_today": true, "items": []}
+            ],
+            "month_days": [
+                {
+                    "weekday": 5,
+                    "label": "周五",
+                    "short_label": "五",
+                    "date": "2026-04-17",
+                    "short_date": "04-17",
+                    "day_num": 17,
+                    "is_today": true,
+                    "items": [{"title": "葬送的芙莉莲", "episode_label": "S1E08", "type": "电视剧"}]
+                }
+            ]
+        }"#;
+        let data: CalendarData = serde_json::from_str(json).expect("deserialize CalendarData");
+        assert_eq!(data.days[0].day_num, 17);
+        assert_eq!(data.month_days[0].day_num, 17);
+        assert_eq!(data.month_days[0].short_date, "04-17");
+        assert_eq!(data.month_days[0].items[0].episode_label, "S1E08");
+        assert_eq!(data.first_weekday, 3);
+        assert_eq!(data.days_in_month, 30);
+    }
 }
