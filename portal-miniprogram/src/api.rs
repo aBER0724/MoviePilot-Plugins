@@ -657,6 +657,37 @@ pub async fn admin_user_unlink(
     request(Some(token), "/api/admin/users/unlink", "POST", Some(payload)).await
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminBindUserData {
+    pub bound: bool,
+    pub cleared: bool,
+    pub user_id: String,
+    pub username: String,
+    pub server: String,
+    pub openid: String,
+    pub wechat_linked: bool,
+    pub migrated_wechat: bool,
+}
+
+pub async fn admin_user_bind(
+    token: &str,
+    user_id: &str,
+    openid: &str,
+    clear: bool,
+    server: Option<&str>,
+) -> Result<AdminBindUserData, ApiError> {
+    let mut payload = json!({
+        "user_id": user_id,
+        "openid": openid,
+        "clear": clear,
+    });
+    if let Some(srv) = server.map(str::trim).filter(|v| !v.is_empty()) {
+        payload["server"] = json!(srv);
+    }
+    request(Some(token), "/api/admin/users/bind", "POST", Some(payload)).await
+}
+
 pub async fn admin_invites(token: &str) -> Result<AdminInvitesData, ApiError> {
     request(Some(token), "/api/admin/invites", "GET", None).await
 }

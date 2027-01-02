@@ -390,6 +390,30 @@ global.wx = {
       target.wechat_linked = false
       return respond(opts, 200, { success: true, data: { unlinked: true, sessions_revoked: 1 }, message: 'ok' })
     }
+    if (p === '/api/admin/users/bind') {
+      assert.strictEqual(opts.method, 'POST')
+      const target = adminMockUsers.find(u => u.id === payload.user_id)
+      assert(target && !target.is_admin && !target.is_self, '不能绑定管理员')
+      if (payload.clear) {
+        target.portal_linked = false
+        target.wechat_linked = false
+        target.openid = ''
+        target.source = ''
+        return respond(opts, 200, {
+          success: true,
+          data: { bound: false, cleared: true, user_id: target.id, username: target.username, server: target.server, openid: '', wechat_linked: false, migrated_wechat: false },
+          message: 'ok',
+        })
+      }
+      target.portal_linked = true
+      target.openid = String(payload.openid || '')
+      target.source = 'admin_bind'
+      return respond(opts, 200, {
+        success: true,
+        data: { bound: true, cleared: false, user_id: target.id, username: target.username, server: target.server, openid: target.openid, wechat_linked: target.wechat_linked, migrated_wechat: false },
+        message: 'ok',
+      })
+    }
     if (p === '/api/admin/users/delete') {
       assert.strictEqual(opts.method, 'POST')
       const idx = adminMockUsers.findIndex(u => u.id === payload.user_id)
@@ -1420,11 +1444,24 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('踢下线「alice_member」？') && pageText().includes('确认解绑'), '解绑踢下线应弹出确认弹窗')
   await press('确认解绑')
   await waitFor(() => !pageText().includes('确认解绑') && requests.some(r => r.path === '/api/admin/users/unlink'), '确认解绑后应调用踢下线接口')
-  // Delete bob_guest via confirmation modal
+  // Bind & clear Official Account OpenID on bob_guest, then delete bob_guest via confirmation modal
   {
     const searchInput = flatten(page.data.root).find(n => n.k === 'input')
     app.text(searchInput.id, 'onChangeText', 'bob')
     await waitFor(() => pageText().includes('bob_guest') && !pageText().includes('alice_member'), '筛选 bob_guest')
+    await press('绑定 OpenID')
+    await waitFor(() => pageText().includes('确认绑定'), '点击绑定 OpenID 应展开内联输入框')
+    const bindInputs = flatten(page.data.root).filter(n => n.k === 'input' && n.id !== searchInput.id)
+    assert.strictEqual(bindInputs.length, 1, '绑定 OpenID 面板应有 1 个输入框')
+    app.text(bindInputs[0].id, 'onChangeText', 'oWxBob888')
+    await sleep(20)
+    await press('确认绑定')
+    await waitFor(() => pageText().includes('OpenID: oWxBob888') && pageText().includes('管理员绑定') && pageText().includes('更换 OpenID'), '绑定 OpenID 成功后应展示 OpenID 与管理员绑定来源')
+    assert(requests.some(r => r.path === '/api/admin/users/bind'), '未调用管理员绑定 OpenID 接口')
+    await press('更换 OpenID')
+    await waitFor(() => pageText().includes('清除绑定'), '已绑定用户展开更换 OpenID 面板应包含清除绑定按钮')
+    await press('清除绑定')
+    await waitFor(() => !pageText().includes('OpenID: oWxBob888') && pageText().includes('绑定 OpenID'), '清除绑定后应恢复为未绑定状态')
     await press('删除账号')
     await waitFor(() => pageText().includes('删除用户「bob_guest」？') && pageText().includes('永久删除'), '删除用户应弹出危险确认弹窗')
     await press('永久删除')

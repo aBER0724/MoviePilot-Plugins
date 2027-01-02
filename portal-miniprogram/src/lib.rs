@@ -212,6 +212,9 @@ struct State {
     admin_pw_value: Signal<String>,
     admin_pw_confirm: Signal<String>,
     admin_pw_error: Signal<String>,
+    admin_bind_user_id: Signal<String>,
+    admin_bind_openid: Signal<String>,
+    admin_bind_error: Signal<String>,
     admin_invites: Signal<Vec<AdminInvite>>,
     admin_invite_stats: Signal<AdminInviteStats>,
     admin_invites_loading: Signal<bool>,
@@ -375,6 +378,9 @@ impl State {
             admin_pw_value: signal(String::new()),
             admin_pw_confirm: signal(String::new()),
             admin_pw_error: signal(String::new()),
+            admin_bind_user_id: signal(String::new()),
+            admin_bind_openid: signal(String::new()),
+            admin_bind_error: signal(String::new()),
             admin_invites: signal(Vec::<AdminInvite>::new()),
             admin_invite_stats: signal(AdminInviteStats::default()),
             admin_invites_loading: signal(false),
@@ -750,6 +756,9 @@ fn clear_session(s: State) {
     s.admin_pw_value.set(String::new());
     s.admin_pw_confirm.set(String::new());
     s.admin_pw_error.set(String::new());
+    s.admin_bind_user_id.set(String::new());
+    s.admin_bind_openid.set(String::new());
+    s.admin_bind_error.set(String::new());
     s.admin_invites.set(Vec::new());
     s.admin_invite_stats.set(AdminInviteStats::default());
     s.admin_invites_loading.set(false);
@@ -14103,6 +14112,7 @@ fn admin_source_label(l: Locale, u: &AdminUser) -> &'static str {
     }
     match u.source.as_str() {
         "emby_register" => tr(l, "小程序直连注册", "Direct register"),
+        "admin_bind" => tr(l, "管理员绑定", "Admin bound"),
         "manual" => tr(l, "手动绑定", "Manual bind"),
         "wizarr" => tr(l, "Wizarr 邀请", "Wizarr"),
         _ => tr(l, "已关联门户", "Portal linked"),
@@ -14116,6 +14126,9 @@ fn open_admin_center(s: State) {
     s.admin_pw_value.set(String::new());
     s.admin_pw_confirm.set(String::new());
     s.admin_pw_error.set(String::new());
+    s.admin_bind_user_id.set(String::new());
+    s.admin_bind_openid.set(String::new());
+    s.admin_bind_error.set(String::new());
     push_subpage(s, Tab::Admin);
     load_admin_users(s, None);
     load_admin_invites(s);
@@ -14312,6 +14325,96 @@ fn do_admin_delete_user(s: State) {
     });
 }
 
+fn do_admin_bind_user(s: State, user: AdminUser, clear: bool) {
+    let token = s.token.get();
+    if token.is_empty() || !s.admin_action_busy_id.get().is_empty() {
+        return;
+    }
+    let l = loc(s);
+    let raw_openid = s.admin_bind_openid.get().trim().to_owned();
+    if !clear {
+        if raw_openid.is_empty() {
+            s.admin_bind_error.set(
+                tr(l, "请输入公众号 OpenID", "Please enter WeChat Official Account OpenID")
+                    .to_owned(),
+            );
+            return;
+        }
+        if raw_openid.len() < 4
+            || raw_openid.len() > 128
+            || raw_openid.chars().any(char::is_whitespace)
+        {
+            s.admin_bind_error.set(
+                tr(
+                    l,
+                    "公众号 OpenID 格式无效（需 4-128 位且不含空格）",
+                    "Invalid OpenID (4-128 chars, no spaces)",
+                )
+                .to_owned(),
+            );
+            return;
+        }
+        if raw_openid.to_ascii_lowercase().starts_with("mini:") {
+            s.admin_bind_error.set(
+                tr(
+                    l,
+                    "请输入公众号 OpenID，不能填写内部 mini: 标识",
+                    "Enter an Official Account OpenID, not an internal mini: ID",
+                )
+                .to_owned(),
+            );
+            return;
+        }
+    }
+    let uid = user.id.clone();
+    let uname = user.username.clone();
+    let srv = user.server.clone();
+    s.admin_bind_error.set(String::new());
+    s.admin_action_busy_id.set(uid.clone());
+    spawn_app(async move {
+        let srv_arg = if srv.is_empty() { None } else { Some(srv.as_str()) };
+        let openid_arg = if clear { "" } else { raw_openid.as_str() };
+        match api::admin_user_bind(&token, &uid, openid_arg, clear, srv_arg).await {
+            Ok(data) => {
+                s.admin_action_busy_id.set(String::new());
+                s.admin_bind_user_id.set(String::new());
+                s.admin_bind_openid.set(String::new());
+                s.admin_bind_error.set(String::new());
+                let msg = if clear {
+                    match l {
+                        Locale::Zh => format!("已清除 {uname} 的 OpenID 绑定"),
+                        Locale::En => format!("Cleared OpenID binding for {uname}"),
+                    }
+                } else if data.migrated_wechat {
+                    match l {
+                        Locale::Zh => format!("已绑定 {uname} 并迁移小程序微信关联"),
+                        Locale::En => format!("Bound {uname} & migrated WeChat link"),
+                    }
+                } else if data.wechat_linked {
+                    match l {
+                        Locale::Zh => format!("已绑定 {uname}，且已连通小程序微信"),
+                        Locale::En => format!("Bound {uname} (WeChat already linked)"),
+                    }
+                } else {
+                    match l {
+                        Locale::Zh => format!("已绑定 {uname}，用户发「绑定」即可连通小程序"),
+                        Locale::En => format!("Bound {uname}; user can send Bind in Official Account"),
+                    }
+                };
+                show_toast(s, ToastTone::Success, msg);
+                load_admin_users(s, None);
+            }
+            Err(err) => {
+                s.admin_action_busy_id.set(String::new());
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    s.admin_bind_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
 fn do_admin_unlink_user(s: State) {
     let token = s.token.get();
     let Some(user) = s.admin_pending_unlink_user.get() else {
@@ -14491,6 +14594,9 @@ fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
     let uid = user.id.clone();
     let uid_pw = user.id.clone();
     let uid_pw_open = user.id.clone();
+    let uid_bind = user.id.clone();
+    let uid_bind_open = user.id.clone();
+    let uid_bind_btn = user.id.clone();
     let uid_busy = user.id.clone();
     let initial = user
         .username
@@ -14515,8 +14621,17 @@ fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
 
     let user_for_toggle = user.clone();
     let user_for_pw = user.clone();
+    let user_for_bind = user.clone();
+    let user_for_bind_clear = user.clone();
     let user_for_unlink = user.clone();
     let user_for_delete = user.clone();
+    let user_openid_display = user.openid.clone();
+    let user_openid_prefill = if user.openid.to_ascii_lowercase().starts_with("mini:") {
+        String::new()
+    } else {
+        user.openid.clone()
+    };
+    let user_portal_linked = user.portal_linked;
 
     surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
         .gap(px(SP_3))
@@ -14628,7 +14743,19 @@ fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
                                 .number_of_lines(1u32)
                                 .text_size(px(TEXT_XS))
                                 .text_color(rgb(p.text_muted)),
-                        ),
+                        )
+                        .child(when(
+                            {
+                                let has_oid = !user_openid_display.trim().is_empty();
+                                move || has_oid
+                            },
+                            move || {
+                                text(format!("OpenID: {user_openid_display}"))
+                                    .number_of_lines(1u32)
+                                    .text_size(px(TEXT_XS))
+                                    .text_color(rgb(p.text_muted))
+                            },
+                        )),
                 ),
         )
         .child(when(
@@ -14650,6 +14777,8 @@ fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
                 let u_unlink = user_for_unlink.clone();
                 let u_delete = user_for_delete.clone();
                 let uid_for_btn = uid.clone();
+                let uid_bind_for_btn = uid_bind_btn.clone();
+                let prefill_for_btn = user_openid_prefill.clone();
                 let uid_busy_check = uid_busy.clone();
                 view()
                     .flex_row()
@@ -14674,10 +14803,34 @@ fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
                     ))
                     .child(admin_action_pill(
                         dk,
+                        if user_portal_linked {
+                            tr(l, "更换 OpenID", "Rebind OpenID")
+                        } else {
+                            tr(l, "绑定 OpenID", "Bind OpenID")
+                        },
+                        false,
+                        !user_portal_linked,
+                        move || {
+                            s.admin_pw_user_id.set(String::new());
+                            s.admin_pw_error.set(String::new());
+                            if s.admin_bind_user_id.get() == uid_bind_for_btn {
+                                s.admin_bind_user_id.set(String::new());
+                                s.admin_bind_openid.set(String::new());
+                            } else {
+                                s.admin_bind_user_id.set(uid_bind_for_btn.clone());
+                                s.admin_bind_openid.set(prefill_for_btn.clone());
+                            }
+                            s.admin_bind_error.set(String::new());
+                        },
+                    ))
+                    .child(admin_action_pill(
+                        dk,
                         tr(l, "重置密码", "Reset Password"),
                         false,
                         false,
                         move || {
+                            s.admin_bind_user_id.set(String::new());
+                            s.admin_bind_error.set(String::new());
                             if s.admin_pw_user_id.get() == uid_for_btn {
                                 s.admin_pw_user_id.set(String::new());
                             } else {
@@ -14799,6 +14952,95 @@ fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
                                 false,
                                 true,
                                 move || do_admin_reset_password(s, u_pw.clone()),
+                            )),
+                    )
+            },
+        ))
+        .child(when(
+            move || can_manage && s.admin_bind_user_id.get() == uid_bind_open,
+            move || {
+                let u_bind = user_for_bind.clone();
+                let u_clear = user_for_bind_clear.clone();
+                let uid_bind_busy = uid_bind.clone();
+                let has_portal_bind = user_portal_linked;
+                enter_rise(view().gap(px(SP_2)).pt(px(SP_1)), DUR_MD)
+                    .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                    .child(
+                        text(tr(
+                            l,
+                            "填入公众号 OpenID 即可直接关联该 Emby 账号；若已关联小程序微信则立刻生效，否则用户在公众号发「绑定」即可连通。",
+                            "Enter the user's Official Account OpenID. Takes effect immediately if WeChat is already linked; otherwise the user sends Bind once.",
+                        ))
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(p.text_muted)),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(s.admin_bind_openid)
+                                .on_change(move |val: &str| {
+                                    s.admin_bind_openid.set(val.to_owned());
+                                })
+                                .placeholder(tr(l, "输入公众号 OpenID（如 oABC...）", "Official Account OpenID"))
+                                .max_length(128u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_SM))
+                                .w_full()
+                                .h(px(40.0))
+                                .px(px(SP_3)),
+                        ),
+                    )
+                    .child(when(
+                        move || !s.admin_bind_error.get().is_empty(),
+                        move || {
+                            text(move || s.admin_bind_error.get())
+                                .text_size(px(TEXT_XS))
+                                .text_color(rgb(p.danger_text))
+                        },
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(SP_2))
+                            .child(admin_action_pill(
+                                dk,
+                                tr(l, "取消", "Cancel"),
+                                false,
+                                false,
+                                move || {
+                                    s.admin_bind_user_id.set(String::new());
+                                    s.admin_bind_openid.set(String::new());
+                                    s.admin_bind_error.set(String::new());
+                                },
+                            ))
+                            .child(when(
+                                move || has_portal_bind,
+                                move || {
+                                    let uc = u_clear.clone();
+                                    admin_action_pill(
+                                        dk,
+                                        tr(l, "清除绑定", "Unbind OpenID"),
+                                        true,
+                                        false,
+                                        move || do_admin_bind_user(s, uc.clone(), true),
+                                    )
+                                },
+                            ))
+                            .child(admin_action_pill(
+                                dk,
+                                if s.admin_action_busy_id.get() == uid_bind_busy {
+                                    tr(l, "保存中…", "Saving…")
+                                } else {
+                                    tr(l, "确认绑定", "Save Bind")
+                                },
+                                false,
+                                true,
+                                move || do_admin_bind_user(s, u_bind.clone(), false),
                             )),
                     )
             },
@@ -15250,7 +15492,7 @@ fn admin_screen(s: State) -> impl IntoElement {
                                 ))
                                 .child(each(
                                     move || filter_admin_users(&s.admin_users.get(), &s.admin_query.get()),
-                                    |u| format!("{}:{}:{}", u.id, u.is_disabled, u.wechat_linked),
+                                    |u| format!("{}:{}:{}:{}:{}:{}", u.id, u.is_disabled, u.wechat_linked, u.portal_linked, u.openid, u.source),
                                     move |u, _| admin_user_card(s, u.get()),
                                 ))
                                 .child(when(

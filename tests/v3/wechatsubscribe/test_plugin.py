@@ -3959,3 +3959,205 @@ def test_portal_media_unsubscribe_keeps_site_subscription_and_clears_mine(monkey
     assert plugin._is_user_subscribed(
         "openid-u1", mtype="电视剧", media_source="themoviedb", media_id="209867", season=2
     ) is False
+
+def test_portal_admin_user_bind_openid_conflict_migration_and_clear(monkeypatch):
+    """管理中心按公众号 OpenID 绑定、防冲突、迁移 mini: 直连关联、实时刷新会话与清除绑定。"""
+    import app.plugins.wechatsubscribe as plugin_module
+
+    plugin = WechatSubscribe()
+    store: Dict[str, Any] = {}
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(plugin, "save_data", lambda key, val: store.__setitem__(key, val))
+
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "portal_enabled": True,
+            "mini_appid": "wx1",
+            "emby_auto_authorize": False,
+            "openids": "openid-admin,openid-bob-wl",
+            "emby_register_server": "主 Emby",
+        }
+    )
+
+    monkeypatch.setattr(
+        plugin,
+        "_portal_emby_auth_targets",
+        lambda: [
+            {
+                "name": "主 Emby",
+                "type": "emby",
+                "host": "http://emby.local:8096",
+                "apikey": "admin-key",
+            }
+        ],
+    )
+
+    emby_users: Dict[str, Dict[str, Any]] = {
+        "uid-admin": {
+            "Id": "uid-admin",
+            "Name": "BossAdmin",
+            "Policy": {"IsAdministrator": True, "IsDisabled": False},
+        },
+        "uid-bob": {
+            "Id": "uid-bob",
+            "Name": "bob",
+            "PrimaryImageTag": "tag-bob",
+            "Policy": {"IsAdministrator": False, "IsDisabled": False},
+        },
+        "uid-charlie": {
+            "Id": "uid-charlie",
+            "Name": "charlie",
+            "Policy": {"IsAdministrator": False, "IsDisabled": False},
+        },
+        "uid-alice": {
+            "Id": "uid-alice",
+            "Name": "alice",
+            "PrimaryImageTag": "tag-alice",
+            "Policy": {"IsAdministrator": False, "IsDisabled": False},
+        },
+    }
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: Any):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeReq:
+        def __init__(self, headers=None, **_kwargs):
+            self.headers = headers or {}
+
+        def get_res(self, url: str, **_kwargs):
+            if url.rstrip("/").endswith("/emby/Users"):
+                return _FakeResp(200, list(emby_users.values()))
+            if "/emby/Users/" in url:
+                uid = url.rsplit("/emby/Users/", 1)[1].split("/", 1)[0]
+                if uid in emby_users:
+                    return _FakeResp(200, emby_users[uid])
+            return _FakeResp(404, {})
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _FakeReq)
+
+    store["emby_identities"] = {
+        "openid-admin": {
+            "openid": "openid-admin",
+            "username": "BossAdmin",
+            "server": "主 Emby",
+            "emby_user_id": "uid-admin",
+            "source": "manual",
+        },
+        "mini:alice123": {
+            "openid": "mini:alice123",
+            "username": "alice",
+            "server": "主 Emby",
+            "emby_user_id": "uid-alice",
+            "source": "emby_register",
+        },
+    }
+    store["portal_mini_links"] = {
+        "openid-admin": {"appid": "wx1", "subject": "sub-admin", "id": "link-admin"},
+        "mini:alice123": {"appid": "wx1", "subject": "sub-alice", "id": "link-alice"},
+        "openid-bob-wl": {"appid": "wx1", "subject": "sub-bob", "id": "link-bob"},
+    }
+    store["user_subscriptions"] = {
+        "mini:alice123": {
+            "movie:themoviedb:999": {"key": "movie:themoviedb:999", "media_id": "999", "title": "TestMovie"}
+        }
+    }
+
+    admin_token = plugin._create_portal_session(
+        "openid-admin", store["emby_identities"]["openid-admin"], "link-admin"
+    )
+    bob_wl_token = plugin._create_portal_session(
+        "openid-bob-wl",
+        {"openid": "openid-bob-wl", "username": "已授权用户", "server": "", "whitelist": True},
+        "link-bob",
+    )
+    admin_hdr = {"authorization": f"Bearer {admin_token}"}
+    bob_hdr = {"authorization": f"Bearer {bob_wl_token}"}
+
+    # 1) 非管理员被拒、绑定管理员被拒、非法 OpenID 被拒
+    assert (
+        asyncio.run(
+            plugin.api_portal_admin_user_bind(
+                _PortalRequest("POST", headers=bob_hdr, body={"user_id": "uid-bob", "openid": "oWx12345"})
+            )
+        ).status_code
+        == 403
+    )
+    assert (
+        asyncio.run(
+            plugin.api_portal_admin_user_bind(
+                _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-admin", "openid": "oWx12345"})
+            )
+        ).status_code
+        == 403
+    )
+    assert (
+        asyncio.run(
+            plugin.api_portal_admin_user_bind(
+                _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-bob", "openid": "mini:bad"})
+            )
+        ).status_code
+        == 400
+    )
+
+    # 2) 将未绑定 Emby 用户 bob 直接绑定至已登录白名单的公众号 OpenID -> 立刻连通小程序微信并刷新会话
+    bind_bob = asyncio.run(
+        plugin.api_portal_admin_user_bind(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-bob", "openid": "openid-bob-wl"})
+        )
+    )
+    assert bind_bob.status_code == 200
+    bind_bob_data = json.loads(bind_bob.body)["data"]
+    assert bind_bob_data["bound"] is True
+    assert bind_bob_data["wechat_linked"] is True
+    assert store["emby_identities"]["openid-bob-wl"]["source"] == "admin_bind"
+    assert store["emby_identities"]["openid-bob-wl"]["emby_user_id"] == "uid-bob"
+    # 即使关闭 emby_auto_authorize，管理员绑定的 OpenID 也具备公众号与门户权限
+    assert plugin._is_allowed("openid-bob-wl") is True
+    # 现有白名单会话刷新 /api/me 后立刻带出真实 Emby 用户名
+    bob_me = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=bob_hdr)))
+    assert bob_me.status_code == 200
+    assert json.loads(bob_me.body)["data"]["username"] == "bob"
+
+    # 3) 冲突保护：试图把同一 OpenID 绑给 charlie 返回 409
+    conflict = asyncio.run(
+        plugin.api_portal_admin_user_bind(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-charlie", "openid": "openid-bob-wl"})
+        )
+    )
+    assert conflict.status_code == 409
+
+    # 4) 平滑迁移：将小程序直连注册的 alice (mini:alice123) 绑定至真实公众号 OpenID -> 迁移微信关联和个人订阅
+    migrate = asyncio.run(
+        plugin.api_portal_admin_user_bind(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-alice", "openid": "oWxAlice456"})
+        )
+    )
+    assert migrate.status_code == 200
+    migrate_data = json.loads(migrate.body)["data"]
+    assert migrate_data["bound"] is True
+    assert migrate_data["migrated_wechat"] is True
+    assert migrate_data["wechat_linked"] is True
+    assert "mini:alice123" not in store["emby_identities"]
+    assert "oWxAlice456" in store["emby_identities"]
+    assert "oWxAlice456" in store["portal_mini_links"]
+    assert "mini:alice123" not in store["portal_mini_links"]
+    assert "movie:themoviedb:999" in store["user_subscriptions"]["oWxAlice456"]
+    assert plugin._is_allowed("oWxAlice456") is True
+
+    # 5) 清除绑定：clear=True 同时移除 emby_identities、portal_mini_links 并踢下线
+    clear_res = asyncio.run(
+        plugin.api_portal_admin_user_bind(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-bob", "clear": True})
+        )
+    )
+    assert clear_res.status_code == 200
+    assert json.loads(clear_res.body)["data"]["cleared"] is True
+    assert "openid-bob-wl" not in store["emby_identities"]
+    assert "openid-bob-wl" not in store["portal_mini_links"]
+    assert asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=bob_hdr))).status_code == 401

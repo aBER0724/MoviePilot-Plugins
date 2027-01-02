@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.18"
+    plugin_version = "1.0.19"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -1160,6 +1160,7 @@ class WechatSubscribe(_PluginBase):
             self._portal_api("/portal/api/admin/users/password", "POST", self.api_portal_admin_user_password, "小程序管理中心重置用户密码"),
             self._portal_api("/portal/api/admin/users/delete", "POST", self.api_portal_admin_user_delete, "小程序管理中心删除 Emby 用户"),
             self._portal_api("/portal/api/admin/users/unlink", "POST", self.api_portal_admin_user_unlink, "小程序管理中心解绑微信并踢下线"),
+            self._portal_api("/portal/api/admin/users/bind", "POST", self.api_portal_admin_user_bind, "小程序管理中心按公众号 OpenID 绑定 Emby 用户"),
             self._portal_api("/portal/api/admin/invites", "GET", self.api_portal_admin_invites, "小程序管理中心一次性邀请码列表"),
             self._portal_api("/portal/api/admin/invites/create", "POST", self.api_portal_admin_invites_create, "小程序管理中心生成一次性邀请码"),
             self._portal_api("/portal/api/admin/invites/delete", "POST", self.api_portal_admin_invites_delete, "小程序管理中心删除或清理邀请码"),
@@ -2438,6 +2439,9 @@ class WechatSubscribe(_PluginBase):
             return False
         if openid in self._openids:
             return True
+        identity = self._get_emby_identity(openid)
+        if identity is not None and str(identity.get("source") or "").strip() == "admin_bind":
+            return True
         if not self._emby_auto_authorize:
             return False
         return openid in self._load_linked_openids()
@@ -2986,7 +2990,7 @@ class WechatSubscribe(_PluginBase):
                     if matched is None and candidates:
                         matched = candidates[0]
                 if isinstance(existing, dict):
-                    if str(existing.get("source") or "").strip() in ("manual", "emby_register"):
+                    if str(existing.get("source") or "").strip() in ("manual", "emby_register", "admin_bind"):
                         if code and code in invite_codes:
                             invite_codes.pop(code, None)
                             codes_changed = True
@@ -3039,7 +3043,7 @@ class WechatSubscribe(_PluginBase):
                 identities.pop(openid, None)
                 changed = True
                 continue
-            if str(entry.get("source") or "").strip() in ("manual", "emby_register"):
+            if str(entry.get("source") or "").strip() in ("manual", "emby_register", "admin_bind"):
                 continue
             user_id = str(entry.get("wizarr_user_id") or "").strip()
             username = str(entry.get("username") or "").strip()
@@ -3633,7 +3637,7 @@ class WechatSubscribe(_PluginBase):
         if identity is not None and (
             self._emby_auto_authorize
             or openid in self._openids
-            or str(identity.get("source") or "").strip() == "emby_register"
+            or str(identity.get("source") or "").strip() in ("emby_register", "admin_bind")
         ):
             return identity
         if openid and openid in self._openids:
@@ -5878,6 +5882,223 @@ class WechatSubscribe(_PluginBase):
         return self._portal_ok(
             {"unlinked": unlinked_count > 0 or revoked > 0, "unlinked_count": unlinked_count, "sessions_revoked": revoked},
             f"已解除微信关联并使 {revoked} 个会话下线" if revoked > 0 else "已解除小程序微信关联",
+        )
+
+    async def api_portal_admin_user_bind(self, request: Request) -> Response:
+        """管理中心：按公众号 OpenID 直接绑定、更换或清除普通 Emby 用户的微信绑定关系。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        user_id = str(body.get("user_id") or "").strip()
+        raw_openid = str(body.get("openid") or "").strip()
+        clear_bind = bool(body.get("clear", False))
+        preferred_server = str(body.get("server") or admin_session.get("server") or "").strip()
+
+        if not user_id:
+            return self._portal_error("缺少目标用户 ID", 400)
+
+        target, target_err = self._select_emby_admin_target(preferred_server)
+        if target is None:
+            return self._portal_error(target_err or "未配置带 API Key 的 Emby 服务器", 503)
+
+        _base, user_detail, err_msg, err_status = await asyncio.to_thread(
+            self._emby_fetch_user_detail, target, user_id
+        )
+        if user_detail is None:
+            return self._portal_error(err_msg or "获取目标 Emby 用户失败", err_status)
+
+        policy = user_detail.get("Policy") if isinstance(user_detail.get("Policy"), dict) else {}
+        uname = str(user_detail.get("Name") or user_id).strip()
+        server_name = target["name"]
+        primary_image_tag = str(user_detail.get("PrimaryImageTag") or "").strip()
+
+        if bool(policy.get("IsAdministrator")):
+            return self._portal_error("为保护管理员账号安全，不能在管理中心更改管理员的 OpenID 绑定", 403)
+
+        matched = self._find_matching_portal_openids(
+            emby_user_id=user_id, username=uname, server=server_name
+        )
+        matched_oids: Set[str] = {oid for oid, _ in matched}
+        if self._is_same_admin_target(
+            admin_session,
+            target_user_id=user_id,
+            target_username=uname,
+            target_server=server_name,
+            matched_openids=matched_oids,
+        ):
+            return self._portal_error("不能在管理中心更改当前登录管理员自身的绑定关系", 403)
+
+        admin_oid = str(admin_session.get("openid") or "").strip()
+
+        if clear_bind:
+            if not matched_oids:
+                return self._portal_ok(
+                    {"bound": False, "cleared": False, "user_id": user_id, "username": uname},
+                    f"{uname} 当前未绑定任何 OpenID",
+                )
+            with self._lock:
+                stored = self.get_data("emby_identities")
+                identities: Dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+                id_changed = False
+                for oid in matched_oids:
+                    if identities.pop(oid, None) is not None:
+                        id_changed = True
+                if id_changed:
+                    self.save_data("emby_identities", identities)
+
+                links = self._mini_links()
+                links_changed = False
+                for oid in matched_oids:
+                    if links.pop(oid, None) is not None:
+                        links_changed = True
+                if links_changed:
+                    self.save_data("portal_mini_links", links)
+
+                if isinstance(getattr(self, "_portal_admin_cache", None), dict):
+                    for oid in matched_oids:
+                        self._portal_admin_cache.pop(oid, None)
+
+            revoked = self._portal_revoke_user_sessions(matched_oids)
+            logger.info(
+                f"管理员 {admin_session.get('username')} 已清除 {uname} 的 OpenID 绑定（openids={len(matched_oids)}, sessions={revoked}）"
+            )
+            return self._portal_ok(
+                {
+                    "bound": False,
+                    "cleared": True,
+                    "user_id": user_id,
+                    "username": uname,
+                    "sessions_revoked": revoked,
+                },
+                f"已清除 {uname} 的 OpenID 绑定",
+            )
+
+        if not raw_openid:
+            return self._portal_error("请输入公众号 OpenID", 400)
+        if len(raw_openid) < 4 or len(raw_openid) > 128 or any(ch.isspace() for ch in raw_openid):
+            return self._portal_error("公众号 OpenID 格式无效（需 4-128 位且不含空格）", 400)
+        if raw_openid.lower().startswith("mini:"):
+            return self._portal_error("请输入公众号 OpenID，不能使用内部 mini: 标识", 400)
+        if admin_oid and raw_openid == admin_oid:
+            return self._portal_error("不能将当前管理员自己的 OpenID 绑定到其他用户", 403)
+
+        old_oids: Set[str] = set()
+        migrated_wechat = False
+        wechat_linked = False
+        now = int(time.time())
+
+        with self._lock:
+            stored = self.get_data("emby_identities")
+            identities = dict(stored) if isinstance(stored, dict) else {}
+            links = self._mini_links()
+            links_changed = False
+
+            existing_for_oid = identities.get(raw_openid)
+            if isinstance(existing_for_oid, dict):
+                ex_uid = str(existing_for_oid.get("emby_user_id") or "").strip()
+                ex_name = str(existing_for_oid.get("username") or "").strip()
+                ex_srv = str(existing_for_oid.get("server") or "").strip()
+                same_srv = (not ex_srv) or (ex_srv.lower() == server_name.lower())
+                same_user = same_srv and (
+                    (ex_uid and ex_uid == user_id)
+                    or (ex_name and ex_name.lower() == uname.lower())
+                )
+                if not same_user:
+                    other_label = ex_name or ex_uid or "其他账号"
+                    return self._portal_error(
+                        f"该 OpenID 已绑定 Emby 用户「{other_label}」，请先清除原绑定后再操作",
+                        409,
+                    )
+
+            for oid, entry in list(identities.items()):
+                if oid == raw_openid or not isinstance(entry, dict):
+                    continue
+                entry_srv = str(entry.get("server") or "").strip()
+                if entry_srv and entry_srv.lower() != server_name.lower():
+                    continue
+                entry_uid = str(entry.get("emby_user_id") or "").strip()
+                entry_name = str(entry.get("username") or "").strip().lower()
+                if (entry_uid and entry_uid == user_id) or (entry_name and entry_name == uname.lower()):
+                    old_oids.add(oid)
+                    identities.pop(oid, None)
+
+            for old_oid in old_oids:
+                if old_oid.startswith("mini:") and old_oid in links and raw_openid not in links:
+                    links[raw_openid] = links.pop(old_oid)
+                    links_changed = True
+                    migrated_wechat = True
+                    sub_store = self._load_user_subscriptions_store()
+                    old_subs = sub_store.pop(old_oid, None)
+                    if isinstance(old_subs, dict) and old_subs:
+                        merged_subs = dict(old_subs)
+                        if isinstance(sub_store.get(raw_openid), dict):
+                            merged_subs.update(sub_store[raw_openid])
+                        sub_store[raw_openid] = merged_subs
+                        self._save_user_subscriptions_store(sub_store)
+
+            identities[raw_openid] = {
+                "openid": raw_openid,
+                "username": uname,
+                "server": server_name,
+                "emby_user_id": user_id,
+                "avatar_tag": primary_image_tag,
+                "avatar_url": "",
+                "source": "admin_bind",
+                "linked_at": now,
+            }
+            self.save_data("emby_identities", identities)
+            if links_changed:
+                self.save_data("portal_mini_links", links)
+
+            wechat_linked = raw_openid in links
+
+            # 若该 OpenID 已有活跃门户会话（如白名单提前登录），同步刷新会话中的 Emby 身份
+            sessions = self._portal_load_sessions()
+            sessions_changed = False
+            for s_entry in sessions.values():
+                if not isinstance(s_entry, dict):
+                    continue
+                if str(s_entry.get("openid") or "").strip() == raw_openid:
+                    s_entry["username"] = uname
+                    s_entry["server"] = server_name
+                    s_entry["emby_user_id"] = user_id
+                    s_entry["source"] = "admin_bind"
+                    s_entry["avatar_tag"] = primary_image_tag
+                    s_entry["whitelist"] = False
+                    sessions_changed = True
+            if sessions_changed:
+                self._portal_save_sessions(sessions)
+
+            if isinstance(getattr(self, "_portal_admin_cache", None), dict):
+                self._portal_admin_cache.pop(raw_openid, None)
+                for oid in old_oids:
+                    self._portal_admin_cache.pop(oid, None)
+
+        if old_oids:
+            self._portal_revoke_user_sessions(old_oids)
+
+        logger.info(
+            f"管理员 {admin_session.get('username')} 已将 Emby 用户 {uname} 绑定至公众号 OpenID（wechat_linked={wechat_linked}, migrated={migrated_wechat}）"
+        )
+        if migrated_wechat:
+            msg = f"已绑定 {uname} 至公众号 OpenID，并自动迁移原有小程序微信关联"
+        elif wechat_linked:
+            msg = f"已绑定 {uname} 至公众号 OpenID，且已连通小程序微信"
+        else:
+            msg = f"已绑定 {uname} 至公众号 OpenID；用户在公众号发「绑定」即可连通小程序"
+        return self._portal_ok(
+            {
+                "bound": True,
+                "user_id": user_id,
+                "username": uname,
+                "server": server_name,
+                "openid": raw_openid,
+                "wechat_linked": wechat_linked,
+                "migrated_wechat": migrated_wechat,
+            },
+            msg,
         )
 
     async def api_portal_admin_invites(self, request: Request) -> Response:
