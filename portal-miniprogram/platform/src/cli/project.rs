@@ -120,15 +120,31 @@ pub(crate) fn write(
     }
     let app_json = json!({
         "pages": ["pages/index/index"],
+        "darkmode": true,
+        "themeLocation": "theme.json",
         "window": {
             "navigationBarTitleText": config.name,
-            "navigationBarBackgroundColor": "#ffffff",
-            "navigationBarTextStyle": "black",
+            "navigationBarBackgroundColor": "@navBgColor",
+            "navigationBarTextStyle": "@navTxtStyle",
+            "backgroundColor": "@bgColor",
         },
         "sitemapLocation": "sitemap.json",
         "style": "v2",
     });
     fs::write(out.join("app.json"), pretty(&app_json))?;
+    let theme_json = json!({
+        "light": {
+            "navBgColor": "#F4F7FA",
+            "navTxtStyle": "black",
+            "bgColor": "#F4F7FA"
+        },
+        "dark": {
+            "navBgColor": "#0B111C",
+            "navTxtStyle": "white",
+            "bgColor": "#0B111C"
+        }
+    });
+    fs::write(out.join("theme.json"), pretty(&theme_json))?;
     fs::write(
         out.join("sitemap.json"),
         pretty(&json!({ "rules": [{ "action": "allow", "page": "*" }] })),

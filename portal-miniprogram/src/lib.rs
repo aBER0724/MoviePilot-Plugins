@@ -1,28 +1,24 @@
 //! Emby 门户微信小程序（Native Shell Rust 前端）。
 
 mod api;
+mod i18n;
+mod icons;
+mod tokens;
+mod ui;
 
 use api::*;
+use i18n::*;
+use icons::*;
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 use nsh_core::storage::Storage;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
+use tokens::*;
+use ui::*;
 
-const BG_TOP: u32 = 0xe8f0f8;
-const BG_MID: u32 = 0xf3f6fa;
-const BG_BOT: u32 = 0xe6f2ee;
-const CARD: u32 = 0xffffff;
-const TEXT: u32 = 0x0f172a;
-const MUTED: u32 = 0x64748b;
-const SUBTLE: u32 = 0x94a3b8;
-const BORDER: u32 = 0xe2e8f0;
-const ACCENT: u32 = 0x10b981;
-const ACCENT_DARK: u32 = 0x047857;
-const ACCENT_SOFT: u32 = 0xd1fae5;
-const AMBER: u32 = 0xd97706;
-const DANGER: u32 = 0xdc2626;
-const APP_VERSION: &str = "1.12.0";
+const APP_VERSION: &str = "2.0.0";
 const SUBS_PAGE_SIZE: i64 = 20;
 const EMBY_LATEST_STEP: i64 = 24;
 const EMBY_ITEMS_PAGE_SIZE: i64 = 30;
@@ -172,6 +168,14 @@ struct State {
     search_keyword: Signal<String>,
     search_filter: Signal<String>,
     search_history: Signal<Vec<String>>,
+
+    theme_pref: Signal<ThemePref>,
+    locale: Signal<Locale>,
+    logout_confirm: Signal<bool>,
+    toast_message: Signal<String>,
+    toast_tone: Signal<ToastTone>,
+    toast_seq: Signal<u64>,
+    main_data_kicked: Signal<bool>,
 }
 
 impl State {
@@ -294,10 +298,67 @@ impl State {
             search_keyword: signal(String::new()),
             search_filter: signal(String::from("all")),
             search_history: signal(load_search_history()),
+            theme_pref: signal(load_theme_pref()),
+            locale: signal(load_locale()),
+            logout_confirm: signal(false),
+            toast_message: signal(String::new()),
+            toast_tone: signal(ToastTone::Info),
+            toast_seq: signal(0_u64),
+            main_data_kicked: signal(false),
         };
+        apply_theme_pref(state.theme_pref.get(), false);
         boot(state);
         state
     }
+}
+
+#[inline]
+fn is_dark(s: State) -> bool {
+    resolve_dark(s.theme_pref.get())
+}
+
+#[inline]
+fn loc(s: State) -> Locale {
+    s.locale.get()
+}
+
+#[inline]
+fn pal(s: State) -> Palette {
+    palette(is_dark(s))
+}
+
+fn set_theme_pref(s: State, pref: ThemePref) {
+    s.theme_pref.set(pref);
+    apply_theme_pref(pref, true);
+}
+
+fn set_locale(s: State, locale: Locale) {
+    s.locale.set(locale);
+    save_locale(locale);
+}
+
+/// Runs an app-level async task under a detached reactive owner so unmounting
+/// the triggering button, chip, or subpage never cancels the in-flight request.
+fn spawn_app<T: 'static>(future: impl std::future::Future<Output = T> + 'static) {
+    let _ = Owner::detached().run(|| spawn(future));
+}
+
+fn show_toast(s: State, tone: ToastTone, message: impl Into<String>) {
+    let text = message.into();
+    if text.trim().is_empty() {
+        return;
+    }
+    let next = s.toast_seq.get().wrapping_add(1);
+    s.toast_seq.set(next);
+    s.toast_tone.set(tone);
+    s.toast_message.set(text);
+    let _ = Owner::detached().run(|| {
+        set_timeout(Duration::from_millis(2800), move || {
+            if s.toast_seq.get() == next {
+                s.toast_message.set(String::new());
+            }
+        })
+    });
 }
 
 fn boot(s: State) {
@@ -307,7 +368,7 @@ fn boot(s: State) {
         s.booting.set(false);
         return;
     }
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::me(&saved).await {
             Ok(user) => {
                 s.token.set(saved);
@@ -351,7 +412,7 @@ fn do_login(s: State, mode: LoginMode) {
     }
     s.login_busy.set(true);
     s.login_error.set(String::new());
-    let _ = spawn(async move {
+    spawn_app(async move {
         let result = match mode {
             LoginMode::Wechat => api::wechat_login(None).await,
             LoginMode::Link => api::wechat_login(Some(&code)).await,
@@ -384,7 +445,7 @@ fn do_logout(s: State) {
     }
     let token = s.token.get();
     s.logout_busy.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         if !token.is_empty() {
             let _ = api::logout(&token).await;
         }
@@ -401,6 +462,9 @@ fn clear_session(s: State) {
     s.show_bind_code.set(false);
     s.login_error.set(String::new());
     s.login_busy.set(false);
+    s.logout_busy.set(false);
+    s.logout_confirm.set(false);
+    s.main_data_kicked.set(false);
     s.profile_loading.set(false);
     s.profile_error.set(String::new());
     s.tab.set(Tab::Home);
@@ -925,7 +989,7 @@ fn timeline_scroll_to_x(s: State, x: f32, animated: bool) {
     s.calendar_timeline_scroll_ref
         .scroll_to(point(px(target_x), px(0.0)), animated);
     // Re-send once after the next frame in case the horizontal scroll view just mounted.
-    let _ = spawn(async move {
+    spawn_app(async move {
         let _ = nsh_core::element::next_frame().await;
         if (s.calendar_timeline_scroll_x.get() - clamped).abs() < 1.0 {
             let n2 = !s.calendar_timeline_scroll_nudge.get();
@@ -1007,7 +1071,7 @@ fn load_timeline_prev_month(s: State) {
     attempted.push(target_ym.clone());
     s.calendar_timeline_attempted.set(attempted);
     s.calendar_timeline_loading_prev.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         if let Ok(data) = api::fetch_calendar(&token, Some(target_ym.as_str()), false).await {
             let (days, month_days, month, _label, _today_date, _first_wd) =
                 normalize_calendar_payload(data);
@@ -1062,7 +1126,7 @@ fn load_timeline_next_month(s: State) {
     attempted.push(target_ym.clone());
     s.calendar_timeline_attempted.set(attempted);
     s.calendar_timeline_loading_next.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         if let Ok(data) = api::fetch_calendar(&token, Some(target_ym.as_str()), false).await {
             let (days, month_days, month, _label, _today_date, _first_wd) =
                 normalize_calendar_payload(data);
@@ -1122,7 +1186,7 @@ fn load_home_calendar_month_with_date(
     let req_seq = s.calendar_req_seq.get().wrapping_add(1);
     s.calendar_req_seq.set(req_seq);
     s.calendar_loading.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         let month_arg = target_month
             .as_deref()
             .map(str::trim)
@@ -1238,7 +1302,7 @@ fn load_home_rail(s: State, category: &'static str, force_refresh: bool) {
         s.home_error.set(String::new());
         s.home_unsupported.set(false);
     }
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::fetch_trending(&token, category, 1, force_refresh).await {
             Ok(data) => {
                 let has_more = data.has_more || data.items.len() >= 20;
@@ -1322,7 +1386,7 @@ fn load_category_more_page(
     }
     s.more_loading.set(true);
     s.more_error.set(String::new());
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::fetch_trending(&token, &category, page, force_refresh).await {
             Ok(data) => {
                 if append {
@@ -1383,7 +1447,7 @@ fn fetch_detail_for_current(
     }
     s.detail_loading.set(true);
     s.detail_error.set(String::new());
-    let _ = spawn(async move {
+    spawn_app(async move {
         let res = api::fetch_media_detail(
             &token,
             &target.media_source,
@@ -1561,22 +1625,34 @@ fn open_candidate_detail(s: State, candidate: Candidate) {
 }
 
 fn open_subscription_detail(s: State, sub: Subscription) {
+    let l = loc(s);
     let is_completed = sub.state.trim().eq_ignore_ascii_case("C")
         || sub.state.trim().eq_ignore_ascii_case("COMPLETED")
         || sub.state.trim().eq_ignore_ascii_case("DONE");
     let mut parts: Vec<String> = Vec::new();
     if is_completed {
-        parts.push(String::from("已入库"));
+        parts.push(tr(l, "已入库", "In Library").to_owned());
         if !sub.date.trim().is_empty() {
-            parts.push(format!("入库于 {}", short_date_text(&sub.date)));
+            let d = short_date_text(&sub.date);
+            parts.push(match l {
+                Locale::Zh => format!("入库于 {d}"),
+                Locale::En => format!("Added {d}"),
+            });
         }
     } else {
-        if let Some((label, _, _)) = format_subscription_state(&sub.state) {
-            parts.push(format!("订阅状态：{label}"));
+        if let Some((label, _)) = format_subscription_state(l, &sub.state) {
+            parts.push(match l {
+                Locale::Zh => format!("订阅状态：{label}"),
+                Locale::En => format!("Status: {label}"),
+            });
         }
         if let (Some(total), Some(lack)) = (sub.total_episode, sub.lack_episode) {
             if total > 0 {
-                parts.push(format!("已入库 {}/{} 集", (total - lack).max(0), total));
+                let done = (total - lack).max(0);
+                parts.push(match l {
+                    Locale::Zh => format!("已入库 {done}/{total} 集"),
+                    Locale::En => format!("{done}/{total} eps in library"),
+                });
             }
         }
     }
@@ -1696,7 +1772,7 @@ fn load_subscriptions(s: State) {
     if token.is_empty() || s.subs_loading.get() {
         return;
     }
-    let _ = spawn(async move {
+    spawn_app(async move {
         load_subscriptions_inner(s, &token).await;
     });
 }
@@ -1793,7 +1869,7 @@ fn load_subscription_history(s: State) {
     if token.is_empty() || s.subs_history_loading.get() {
         return;
     }
-    let _ = spawn(async move {
+    spawn_app(async move {
         load_subscription_history_inner(s, &token).await;
     });
 }
@@ -1877,7 +1953,7 @@ fn load_more_subscription_history(s: State) {
     let req_scope = s.subs_scope.get();
     let seq = s.subs_history_req_seq.get();
     s.subs_history_loading_more.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::fetch_subscription_history(&token, next_page, SUBS_PAGE_SIZE, &req_scope).await {
             Ok(data) => {
                 if s.subs_history_req_seq.get() != seq || s.subs_scope.get() != req_scope {
@@ -1927,7 +2003,7 @@ fn load_more_subscriptions(s: State) {
     let req_scope = s.subs_scope.get();
     let seq = s.subs_req_seq.get();
     s.subs_loading_more.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::fetch_subscriptions(&token, next_page, SUBS_PAGE_SIZE, &req_scope).await {
             Ok(data) => {
                 if s.subs_req_seq.get() != seq || s.subs_scope.get() != req_scope {
@@ -1978,7 +2054,7 @@ fn load_emby_initial(s: State) {
         return;
     }
     s.emby_loading.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::fetch_emby_libraries(&token).await {
             Ok(data) => {
                 let servers = data.servers;
@@ -2078,7 +2154,7 @@ fn load_emby_content(s: State, server: String, library: String) {
     if token.is_empty() || server.is_empty() {
         return;
     }
-    let _ = spawn(async move {
+    spawn_app(async move {
         load_emby_content_inner(s, &token, &server, &library).await;
     });
 }
@@ -2097,7 +2173,7 @@ fn load_more_emby(s: State) {
         return;
     }
     s.emby_loading_more.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         if library == "latest" {
             let next_count = (s.emby_latest_count.get() + EMBY_LATEST_STEP).min(100);
             match api::fetch_emby_latest(&token, Some(&server), next_count).await {
@@ -2163,7 +2239,7 @@ fn run_emby_search(s: State, keyword: String) {
     }
     s.emby_loading.set(true);
     let server = s.selected_server.get();
-    let _ = spawn(async move {
+    spawn_app(async move {
         let server_opt = if server.is_empty() { None } else { Some(server.as_str()) };
         match api::search_emby(&token, &keyword, server_opt).await {
             Ok(data) => {
@@ -2199,7 +2275,7 @@ fn clear_emby_search(s: State) {
     if s.emby_loading.get() {
         return;
     }
-    let _ = spawn(async move {
+    spawn_app(async move {
         load_emby_content_inner(s, &token, &server, &library).await;
         s.emby_search_keyword.set(String::new());
         s.emby_search_mode.set(false);
@@ -2247,7 +2323,9 @@ fn reset_search_input(s: State) {
 fn run_search(s: State, keyword: String) {
     let keyword = keyword.trim().to_owned();
     if keyword.is_empty() {
-        s.search_error.set(String::from("请输入要搜索的片名"));
+        s.search_error.set(
+            tr(loc(s), "请输入要搜索的片名", "Enter a title to search").to_owned(),
+        );
         return;
     }
     if s.search_loading.get() {
@@ -2260,7 +2338,7 @@ fn run_search(s: State, keyword: String) {
     record_search_history(s, &keyword);
     s.search_filter.set(String::from("all"));
     s.search_loading.set(true);
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::search_media(&token, &keyword).await {
             Ok(data) => {
                 s.search_results.set(data.items);
@@ -2322,7 +2400,7 @@ fn refresh_profile(s: State) {
     }
     s.profile_loading.set(true);
     s.profile_error.set(String::new());
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::me(&token).await {
             Ok(user) => {
                 s.user.set(Some(user));
@@ -2355,25 +2433,36 @@ fn subscribe_candidate(
     }
     busy.set(true);
     feedback.set(String::new());
-    let _ = spawn(async move {
+    spawn_app(async move {
         match api::subscribe_media(&token, &candidate, season).await {
             Ok(data) => {
                 let ok = data.added || data.exists || data.my_added || data.already_mine;
+                let l = loc(s);
                 let message = if !data.message.trim().is_empty() {
                     data.message
                 } else if data.my_added && data.exists {
-                    String::from("已加入我的订阅（全站追更中）")
+                    tr(
+                        l,
+                        "已加入我的订阅（全站追更中）",
+                        "Added to your subscriptions (tracking site-wide)",
+                    )
+                    .to_owned()
                 } else if data.already_mine {
-                    String::from("已在我的订阅列表中")
+                    tr(l, "已在我的订阅列表中", "Already in your subscriptions").to_owned()
                 } else if data.added {
-                    String::from("已添加订阅")
+                    tr(l, "已添加订阅", "Subscription added").to_owned()
                 } else if data.exists {
-                    String::from("已在订阅列表中")
+                    tr(l, "已在订阅列表中", "Already subscribed").to_owned()
                 } else {
-                    String::from("操作完成")
+                    tr(l, "操作完成", "Done").to_owned()
                 };
                 feedback_ok.set(ok);
-                feedback.set(message);
+                feedback.set(message.clone());
+                show_toast(
+                    s,
+                    if ok { ToastTone::Success } else { ToastTone::Info },
+                    message,
+                );
                 if ok {
                     let cand_id = candidate.media_id.trim();
                     let cand_title = candidate.title.trim();
@@ -2408,7 +2497,8 @@ fn subscribe_candidate(
             Err(err) => {
                 let message = handle_unauthorized(s, err);
                 feedback_ok.set(false);
-                feedback.set(message);
+                feedback.set(message.clone());
+                show_toast(s, ToastTone::Error, message);
             }
         }
         busy.set(false);
@@ -2417,62 +2507,53 @@ fn subscribe_candidate(
 
 // ---------- Unified Liquid Glass Design System ----------
 
-fn glass_canvas<T: Styled>(el: T) -> T {
-    el.bg(rgb(0xf4f6f9))
-}
-
-fn glass_surface<T: Styled>(el: T) -> T {
-    el.border_1()
-        .border_color(rgba(0x0f172a10))
-        .bg(rgb(CARD))
-        .shadow_xs()
-}
-
 /// Lightweight card surface for repeating list rows so scrolling stays 60fps.
-fn glass_list_card<T: Styled>(el: T) -> T {
+fn glass_list_card<T: Styled>(dk: bool, el: T) -> T {
+    let p = palette(dk);
     el.border_1()
-        .border_color(rgba(0x0f172a10))
-        .bg(rgb(CARD))
+        .border_color(rgba(p.border))
+        .bg(rgba(p.surface))
 }
 
-fn glass_input_surface<T: Styled>(el: T) -> T {
-    el.rounded(px(999.0))
+fn glass_input_surface<T: Styled>(dk: bool, el: T) -> T {
+    let p = palette(dk);
+    el.rounded(px(RAD_PILL))
         .border_1()
-        .border_color(rgba(0x0f172a1a))
-        .bg(rgb(CARD))
+        .border_color(rgba(p.border_strong))
+        .bg(rgba(p.surface_elevated))
         .shadow_xs()
 }
 
-fn glass_primary_pill<T: Styled>(el: T) -> T {
-    el.rounded(px(999.0))
-        .bg(rgb(0x059669))
+fn glass_primary_pill<T: Styled>(dk: bool, el: T) -> T {
+    let p = palette(dk);
+    el.rounded(px(RAD_PILL))
+        .border_1()
+        .border_color(rgba(p.accent_border))
+        .bg_linear_to_b()
+        .gradient_from(rgba(p.accent_grad_from))
+        .gradient_to(rgba(p.accent_grad_to))
         .shadow_sm()
 }
 
-fn glass_secondary_pill<T: Styled>(el: T) -> T {
-    el.rounded(px(999.0))
+fn glass_secondary_pill<T: Styled>(dk: bool, el: T) -> T {
+    let p = palette(dk);
+    el.rounded(px(RAD_PILL))
         .border_1()
-        .border_color(rgba(0x0f172a16))
-        .bg(rgb(CARD))
+        .border_color(rgba(p.border))
+        .bg(rgba(p.surface_glass_strong))
         .shadow_xs()
 }
 
-fn glass_accent_pill<T: Styled>(el: T) -> T {
-    el.rounded(px(999.0))
+fn glass_accent_pill<T: Styled>(dk: bool, el: T) -> T {
+    let p = palette(dk);
+    el.rounded(px(RAD_PILL))
         .border_1()
-        .border_color(rgba(0x10b98138))
-        .bg(rgba(0x10b9811a))
-}
-
-fn glass_danger_pill<T: Styled>(el: T) -> T {
-    el.rounded(px(999.0))
-        .border_1()
-        .border_color(rgba(0xef444438))
-        .bg(rgba(0xef444414))
+        .border_color(rgba(p.accent_border))
+        .bg(rgba(p.accent_soft))
 }
 
 fn glass_dark_pill<T: Styled>(el: T) -> T {
-    el.rounded(px(999.0))
+    el.rounded(px(RAD_PILL))
         .border_1()
         .border_color(rgba(0xffffff28))
         .bg(rgba(0xffffff18))
@@ -2490,63 +2571,69 @@ fn choice_chip(
     value: String,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let is_dk = dark();
+    let p = palette(is_dk);
     let border_value = value.clone();
     let bg_value = value.clone();
     let text_value = value;
     view()
         .flex_shrink_0()
-        .h(px(34.0))
-        .px(px(14.0))
+        .h(px(36.0))
+        .px(px(SP_4))
         .items_center()
         .justify_center()
-        .rounded(px(999.0))
+        .rounded(px(RAD_PILL))
         .border_1()
         .border_color(move || {
             if selected.get() == border_value {
-                rgb(0x059669)
+                rgba(p.accent_border)
             } else {
-                rgba(0x0f172a14)
+                rgba(p.border)
             }
         })
         .bg(move || {
             if selected.get() == bg_value {
-                rgb(0x059669)
+                rgb(p.accent_strong)
             } else {
-                rgb(CARD)
+                rgba(p.surface_glass_strong)
             }
         })
+        .active(|style| style.opacity(0.75))
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(12.0))
+                .text_size(px(TEXT_SM))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if selected.get() == text_value {
-                        rgb(0xffffff)
+                        rgb(p.text_on_accent)
                     } else {
-                        rgb(TEXT)
+                        rgb(p.text_primary)
                     }
                 }),
         )
 }
 
-// ---------- Shared UI helpers ----------
+// ---------- Shared UI helpers (delegating to tokens / icons / ui) ----------
 
 fn login_button(
+    s: State,
     label: &'static str,
     primary: bool,
     busy: Signal<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
     let base = view()
         .w_full()
-        .h(px(46.0))
+        .h(px(SP_12))
         .items_center()
         .justify_center();
     let styled = if primary {
-        glass_primary_pill(base)
+        glass_primary_pill(dk, base)
     } else {
-        glass_accent_pill(base)
+        glass_accent_pill(dk, base)
     };
     styled
         .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
@@ -2558,79 +2645,76 @@ fn login_button(
         })
         .child(
             text(label)
-                .text_size(px(15.0))
+                .text_size(px(TEXT_BASE))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if primary { rgb(0xffffff) } else { rgb(ACCENT_DARK) }),
+                .text_color(if primary {
+                    rgb(p.text_on_accent)
+                } else {
+                    rgb(p.accent_text)
+                }),
         )
 }
 
-fn text_link(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+fn text_link(s: State, label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
     glass_secondary_pill(
+        dk,
         view()
-            .h(px(32.0))
-            .px(px(14.0))
+            .h(px(36.0))
+            .px(px(SP_4))
             .items_center()
             .justify_center(),
     )
-    .active(|style| style.opacity(0.7))
+    .active(|style| style.opacity(0.72))
     .on_press(on_press)
     .child(
         text(label)
-            .text_size(px(12.0))
+            .text_size(px(TEXT_MD))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(ACCENT_DARK)),
+            .text_color(rgb(p.accent_text)),
     )
 }
 
-fn icon_img(asset_uri: &'static str, size: f32) -> impl IntoElement {
-    image(asset_uri)
-        .w(px(size))
-        .h(px(size))
-        .object_fit(ResizeMode::Contain)
+fn header_kubai_button(
+    s: State,
+    icon: IconName,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    icon_button(is_dark(s), icon, IconTone::Primary, on_press)
 }
 
-fn header_icon_button(asset_uri: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+fn search_icon_button(s: State, on_press: impl Fn() + 'static) -> impl IntoElement {
+    header_kubai_button(s, IconName::Search, on_press)
+}
+
+fn refresh_icon_button(s: State, on_press: impl Fn() + 'static) -> impl IntoElement {
+    header_kubai_button(s, IconName::Refresh, on_press)
+}
+
+fn chevron_pill(s: State, label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
     glass_secondary_pill(
+        dk,
         view()
-            .w(px(36.0))
             .h(px(36.0))
-            .flex_shrink_0()
-            .items_center()
-            .justify_center(),
-    )
-    .active(|style| style.opacity(0.7))
-    .on_press(on_press)
-    .child(icon_img(asset_uri, 18.0))
-}
-
-fn search_icon_button(on_press: impl Fn() + 'static) -> impl IntoElement {
-    header_icon_button("asset:/icons/search.png", on_press)
-}
-
-fn refresh_icon_button(on_press: impl Fn() + 'static) -> impl IntoElement {
-    header_icon_button("asset:/icons/refresh.png", on_press)
-}
-
-fn chevron_pill(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
-    glass_secondary_pill(
-        view()
-            .h(px(30.0))
-            .pl(px(12.0))
-            .pr(px(9.0))
+            .pl(px(SP_3))
+            .pr(px(SP_2))
             .flex_shrink_0()
             .flex_row()
             .items_center()
-            .gap(px(2.0)),
+            .gap(px(SP_1)),
     )
-    .active(|style| style.opacity(0.7))
+    .active(|style| style.opacity(0.72))
     .on_press(on_press)
     .child(
         text(label)
-            .text_size(px(12.0))
+            .text_size(px(TEXT_SM))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT)),
+            .text_color(rgb(p.text_primary)),
     )
-    .child(icon_img("asset:/icons/chevron-right.png", 13.0))
+    .child(kubai_icon(IconName::ChevronRight, 14.0, IconTone::Muted, dk))
 }
 
 fn page_header(
@@ -2639,38 +2723,39 @@ fn page_header(
     subtitle: impl IntoReactive<SharedString> + 'static,
     on_refresh: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let p = pal(s);
     view()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .px(px(18.0))
-        .pt(px(16.0))
-        .pb(px(10.0))
+        .gap(px(SP_3))
+        .px(px(PAGE_X))
+        .pt(px(SP_4))
+        .pb(px(SP_3))
         .child(
             view()
                 .flex_1()
-                .gap(px(3.0))
+                .gap(px(SP_1))
                 .child(
                     text(title)
-                        .text_size(px(24.0))
+                        .text_size(px(TEXT_2XL))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT)),
+                        .text_color(rgb(p.text_primary)),
                 )
                 .child(
                     text(subtitle)
                         .number_of_lines(1u32)
-                        .text_size(px(12.0))
-                        .text_color(rgb(MUTED)),
+                        .text_size(px(TEXT_SM))
+                        .text_color(rgb(p.text_muted)),
                 ),
         )
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(refresh_icon_button(on_refresh))
-                .child(search_icon_button(move || open_search(s))),
+                .gap(px(SP_2))
+                .child(refresh_icon_button(s, on_refresh))
+                .child(search_icon_button(s, move || open_search(s))),
         )
 }
 
@@ -2680,78 +2765,25 @@ fn isolated(child: impl IntoElement) -> impl IntoElement {
     view().child(child)
 }
 
-fn error_banner(message: Signal<String>, on_retry: impl Fn() + 'static) -> impl IntoElement {
+fn error_banner(s: State, message: Signal<String>, on_retry: impl Fn() + 'static) -> impl IntoElement {
     let on_retry: Rc<dyn Fn()> = Rc::new(on_retry);
+    let dk = is_dark(s);
+    let l = loc(s);
     view().child(when(
         move || !message.get().trim().is_empty(),
         move || {
             let retry = on_retry.clone();
             view()
-                .mx(px(18.0))
-                .mb(px(10.0))
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .rounded(px(18.0))
-                .border_1()
-                .border_color(rgba(0xef444438))
-                .bg(rgb(0xfef2f2))
-                .px(px(14.0))
-                .py(px(10.0))
-                .child(
-                    text(move || message.get())
-                        .flex_1()
-                        .text_size(px(12.0))
-                        .text_color(rgb(0xb91c1c)),
-                )
-                .child(
-                    glass_danger_pill(
-                        view()
-                            .h(px(28.0))
-                            .px(px(12.0))
-                            .items_center()
-                            .justify_center(),
-                    )
-                    .active(|style| style.opacity(0.7))
-                    .on_press(move || retry())
-                    .child(
-                        text("重试")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(DANGER)),
-                    ),
-                )
+                .mx(px(PAGE_X))
+                .mb(px(SP_3))
+                .child(error_banner_card(
+                    dk,
+                    message.get(),
+                    tr(l, "重试", "Retry"),
+                    move || retry(),
+                ))
         },
     ))
-}
-
-fn loading_hint(message: &'static str) -> impl IntoElement {
-    view()
-        .items_center()
-        .justify_center()
-        .py(px(32.0))
-        .child(text(message).text_size(px(13.0)).text_color(rgb(MUTED)))
-}
-
-fn empty_state(icon: &'static str, title: &'static str, hint: &'static str) -> impl IntoElement {
-    view()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(24.0))
-        .py(px(56.0))
-        .child(text(icon).text_size(px(38.0)))
-        .child(
-            text(title)
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT)),
-        )
-        .child(
-            text(hint)
-                .text_size(px(12.0))
-                .text_color(rgb(MUTED))
-                .text_center(),
-        )
 }
 
 fn three_col_rows<T>(items: Vec<T>) -> Vec<(T, Option<T>, Option<T>)> {
@@ -2778,30 +2810,22 @@ fn three_col_key<T>(row: &(T, Option<T>, Option<T>), key_fn: impl Fn(&T) -> Stri
     out
 }
 
-fn poster_score_badge(score: String) -> impl IntoElement {
+fn poster_score_badge(is_dk: bool, vote: f64) -> impl IntoElement {
     view()
         .absolute()
-        .right(px(5.0))
-        .bottom(px(5.0))
-        .px(px(5.0))
-        .py(px(2.0))
-        .rounded(px(5.0))
-        .bg(rgba(0x000000ba))
-        .child(
-            text(score)
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xffffff)),
-        )
+        .right(px(SP_2))
+        .bottom(px(SP_2))
+        .child(rating_pill(is_dk, vote))
 }
 
-fn grid_poster(src: Option<&str>, fallback_title: &str) -> impl IntoElement {
+fn grid_poster(is_dk: bool, src: Option<&str>, fallback_title: &str) -> impl IntoElement {
+    let p = palette(is_dk);
     let mut poster = view()
         .w_full()
         .aspect_ratio(2.0 / 3.0)
-        .rounded(px(10.0))
+        .rounded(px(RAD_MD))
         .overflow_hidden()
-        .bg(rgb(0xe5e7eb))
+        .bg(rgba(p.poster_bg))
         .items_center()
         .justify_center();
     if let Some(url) = image_url(src) {
@@ -2813,26 +2837,33 @@ fn grid_poster(src: Option<&str>, fallback_title: &str) -> impl IntoElement {
         );
     } else {
         poster = poster.child(
-            text(fallback_title.to_owned())
-                .number_of_lines(3u32)
-                .px(px(8.0))
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_center()
-                .text_color(rgb(MUTED)),
+            view()
+                .items_center()
+                .gap(px(SP_2))
+                .px(px(SP_2))
+                .child(kubai_duotone(DuotoneIcon::Clapperboard, 28.0, is_dk))
+                .child(
+                    text(fallback_title.to_owned())
+                        .number_of_lines(2u32)
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(16.0))
+                        .text_center()
+                        .text_color(rgb(p.text_muted)),
+                ),
         );
     }
     poster
 }
 
-fn poster_box(src: Option<&str>, width: f32, height: f32) -> impl IntoElement + use<> {
+fn poster_box(is_dk: bool, src: Option<&str>, width: f32, height: f32, radius: f32) -> impl IntoElement + use<> {
+    let p = palette(is_dk);
     let mut frame = view()
         .w(px(width))
         .h(px(height))
         .flex_shrink_0()
-        .rounded(px(12.0))
+        .rounded(px(radius))
         .overflow_hidden()
-        .bg(rgb(0xe5e7eb))
+        .bg(rgba(p.poster_bg))
         .items_center()
         .justify_center();
     if let Some(url) = image_url(src) {
@@ -2843,22 +2874,15 @@ fn poster_box(src: Option<&str>, width: f32, height: f32) -> impl IntoElement + 
                 .object_fit(ResizeMode::Cover),
         );
     } else {
-        frame = frame.child(text("🎬").text_size(px(22.0)));
+        frame = frame.child(kubai_duotone(DuotoneIcon::Clapperboard, 28.0, is_dk));
     }
     frame
 }
 
-fn vote_text(vote: Option<f64>) -> String {
+fn vote_positive(vote: Option<f64>) -> Option<f64> {
     match vote {
-        Some(value) if value > 0.0 => format!("★ {:.1}", value),
-        _ => String::new(),
-    }
-}
-
-fn vote_short(vote: Option<f64>) -> String {
-    match vote {
-        Some(value) if value > 0.0 => format!("{:.1}", value),
-        _ => String::new(),
+        Some(value) if value > 0.0 => Some(value),
+        _ => None,
     }
 }
 
@@ -2870,22 +2894,27 @@ fn is_near_scroll_bottom(ev: &ScrollEvent) -> bool {
 }
 
 fn load_more_footer(
+    s: State,
     has_more: Signal<bool>,
     busy: Signal<bool>,
     count: impl Fn() -> usize + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let on_press: Rc<dyn Fn()> = Rc::new(on_press);
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     view()
-        .pt(px(6.0))
-        .pb(px(8.0))
+        .pt(px(SP_2))
+        .pb(px(SP_2))
         .child(when(
             move || has_more.get(),
             move || {
                 let on_press = on_press.clone();
                 glass_accent_pill(
+                    dk,
                     view()
-                        .h(px(44.0))
+                        .h(px(SP_11))
                         .w_full()
                         .items_center()
                         .justify_center(),
@@ -2900,24 +2929,30 @@ fn load_more_footer(
                 .child(
                     text(move || {
                         if busy.get() {
-                            String::from("正在加载更多…")
+                            tr(l, "正在加载更多…", "Loading more…").to_string()
                         } else {
-                            String::from("加载更多")
+                            tr(l, "加载更多", "Load More").to_string()
                         }
                     })
-                    .text_size(px(13.0))
+                    .text_size(px(TEXT_MD))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ACCENT_DARK)),
+                    .text_color(rgb(p.accent_text)),
                 )
             },
         ))
         .child(when(
             move || !has_more.get() && count() > 0,
             move || {
-                view().items_center().py(px(6.0)).child(
-                    text(move || format!("已展示全部 {} 项", count()))
-                        .text_size(px(11.0))
-                        .text_color(rgb(SUBTLE)),
+                view().items_center().py(px(SP_2)).child(
+                    text(move || {
+                        if l == Locale::En {
+                            format!("Showing all {} items", count())
+                        } else {
+                            format!("已展示全部 {} 项", count())
+                        }
+                    })
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(p.text_muted)),
                 )
             },
         ))
@@ -2930,140 +2965,215 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// 应用根组件。
+/// 应用根组件（响应式跟随主题与语言切换，顶部挂载统一 Toast 层）。
 #[component]
 pub fn App() -> impl IntoElement {
     let state = State::new();
-    glass_canvas(view().flex_1())
-        .child(when(
-            move || state.booting.get(),
-            move || boot_screen(),
-        ))
-        .child(when(
-            move || !state.booting.get() && state.user.get().is_none(),
-            move || login_screen(state),
-        ))
-        .child(when(
-            move || !state.booting.get() && state.user.get().is_some(),
-            move || main_screen(state),
-        ))
+    view().flex_1().relative().child(dynamic(move || {
+        let dk = is_dark(state);
+        let _l = state.locale.get();
+        app_canvas(
+            dk,
+            view()
+                .flex_1()
+                .relative()
+                .child(when(
+                    move || state.booting.get(),
+                    move || boot_screen(state),
+                ))
+                .child(when(
+                    move || !state.booting.get() && state.user.get().is_none(),
+                    move || login_screen(state),
+                ))
+                .child(when(
+                    move || !state.booting.get() && state.user.get().is_some(),
+                    move || main_screen(state),
+                ))
+                .child(when(
+                    move || !state.toast_message.get().trim().is_empty(),
+                    move || toast_banner(dk, state.toast_tone.get(), state.toast_message.get()),
+                )),
+        )
+    }))
 }
 
-fn boot_screen() -> impl IntoElement {
+fn boot_screen(s: State) -> impl IntoElement {
+    let p = pal(s);
+    let l = loc(s);
     view()
         .flex_1()
         .items_center()
         .justify_center()
-        .gap(px(12.0))
+        .gap(px(SP_3))
         .child(
             view()
-                .h(px(58.0))
-                .w(px(58.0))
+                .h(px(64.0))
+                .w(px(64.0))
                 .items_center()
                 .justify_center()
-                .rounded(px(18.0))
+                .rounded(px(RAD_XL))
                 .border_1()
-                .border_color(rgba(0x6ee7b799))
+                .border_color(rgba(p.accent_border))
                 .bg_linear_to_b()
-                .gradient_from(rgba(0x10b981f0))
-                .gradient_to(rgba(0x047857fa))
+                .gradient_from(rgba(p.accent_grad_from))
+                .gradient_to(rgba(p.accent_grad_to))
                 .shadow_md()
                 .child(
                     text("E")
-                        .text_size(px(26.0))
+                        .text_size(px(TEXT_2XL))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xffffff)),
+                        .text_color(rgb(p.text_on_accent)),
                 ),
         )
-        .child(text("正在加载 Emby 门户…").text_size(px(13.0)).text_color(rgb(MUTED)))
+        .child(
+            text(tr(l, "正在加载 Emby 门户…", "Loading Emby Portal…"))
+                .text_size(px(TEXT_MD))
+                .text_color(rgb(p.text_muted)),
+        )
 }
 
 fn login_screen(s: State) -> impl IntoElement {
-    scroll()
-        .flex_1()
-        .bg_linear_to_b()
-        .gradient_from(rgb(BG_TOP))
-        .gradient_via(rgb(BG_MID))
-        .gradient_to(rgb(BG_BOT))
-        .child(
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let card_radius = RAD_2XL;
+    let card_pad = SP_5;
+    let inner_r = inner_radius(card_radius, card_pad);
+    scroll().flex_1().child(
         view()
-            .px(px(24.0))
-            .pt(px(52.0))
-            .pb(px(36.0))
-            .gap(px(22.0))
+            .px(px(SP_6))
+            .pt(px(SP_6))
+            .pb(px(SP_8))
+            .gap(px(SP_6))
+            .child(
+                // Top quick switchers for Language and Theme before signing in
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(SP_2))
+                    .child(
+                        glass_secondary_pill(
+                            dk,
+                            view()
+                                .h(px(36.0))
+                                .px(px(SP_3))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_1)),
+                        )
+                        .active(|st| st.opacity(0.75))
+                        .on_press(move || {
+                            let next = if loc(s) == Locale::Zh {
+                                Locale::En
+                            } else {
+                                Locale::Zh
+                            };
+                            set_locale(s, next);
+                        })
+                        .child(kubai_icon(IconName::Globe, 15.0, IconTone::Primary, dk))
+                        .child(
+                            text(if l == Locale::Zh { "EN" } else { "中文" })
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text_primary)),
+                        ),
+                    )
+                    .child(icon_button(
+                        dk,
+                        if dk { IconName::Sun } else { IconName::Moon },
+                        IconTone::Primary,
+                        move || {
+                            let next = if is_dark(s) {
+                                ThemePref::Light
+                            } else {
+                                ThemePref::Dark
+                            };
+                            set_theme_pref(s, next);
+                        },
+                    )),
+            )
             .child(
                 view()
                     .items_center()
-                    .gap(px(10.0))
+                    .pt(px(SP_4))
+                    .gap(px(SP_3))
                     .child(
                         view()
                             .h(px(64.0))
                             .w(px(64.0))
                             .items_center()
                             .justify_center()
-                            .rounded(px(20.0))
+                            .rounded(px(RAD_XL))
                             .border_1()
-                            .border_color(rgba(0x6ee7b799))
+                            .border_color(rgba(p.accent_border))
                             .bg_linear_to_b()
-                            .gradient_from(rgba(0x10b981f0))
-                            .gradient_to(rgba(0x047857fa))
+                            .gradient_from(rgba(p.accent_grad_from))
+                            .gradient_to(rgba(p.accent_grad_to))
                             .shadow_md()
                             .child(
                                 text("E")
-                                    .text_size(px(30.0))
+                                    .text_size(px(TEXT_2XL))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff)),
+                                    .text_color(rgb(p.text_on_accent)),
                             ),
                     )
                     .child(
-                        text("Emby 门户")
-                            .text_size(px(24.0))
+                        text(tr(l, "Emby 门户", "Emby Portal"))
+                            .text_size(px(TEXT_2XL))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT)),
+                            .text_color(rgb(p.text_primary)),
                     )
                     .child(
-                        text("订阅追更 · 媒体库浏览")
-                            .text_size(px(13.0))
-                            .text_color(rgb(MUTED)),
+                        text(tr(l, "订阅追更 · 媒体库浏览", "Subscriptions & Media Library"))
+                            .text_size(px(TEXT_MD))
+                            .text_color(rgb(p.text_muted)),
                     ),
             )
             .child(
-                view()
-                    .gap(px(12.0))
-                    .rounded(px(24.0))
-                    .border_1()
-                    .border_color(rgba(0xffffffe8))
-                    .bg(rgba(0xffffffd9))
-                    .backdrop_blur(px(16.0))
-                    .backdrop_saturate(1.4)
-                    .shadow_md()
-                    .px(px(18.0))
-                    .py(px(22.0))
-                    .child(
-                        login_button("微信一键登录", true, s.login_busy, move || {
-                            do_login(s, LoginMode::Wechat)
-                        }),
-                    )
+                surface_card(dk, SurfaceKind::GlassStrong, card_radius, card_pad)
+                    .gap(px(SP_3))
+                    .child(login_button(
+                        s,
+                        tr(l, "微信一键登录", "Sign in with WeChat"),
+                        true,
+                        s.login_busy,
+                        move || do_login(s, LoginMode::Wechat),
+                    ))
                     .child(when(
                         move || !s.login_error.get().trim().is_empty(),
                         move || {
-                            text(move || s.login_error.get())
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(rgb(DANGER))
+                            styled_surface(
+                                view().p(px(SP_3)),
+                                dk,
+                                SurfaceKind::Danger,
+                                inner_r,
+                            )
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SP_2))
+                            .child(kubai_icon(IconName::Alert, 16.0, IconTone::Danger, dk))
+                            .child(
+                                text(move || s.login_error.get())
+                                    .flex_1()
+                                    .text_size(px(TEXT_SM))
+                                    .line_height(px(18.0))
+                                    .text_color(rgb(p.danger_text)),
+                            )
                         },
                     ))
                     .child(when(move || s.login_busy.get(), move || {
-                        text("正在验证身份…")
-                            .text_sm()
+                        text(tr(l, "正在验证身份…", "Verifying account…"))
+                            .text_size(px(TEXT_SM))
                             .text_center()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(p.text_muted))
                     }))
                     .child(when(
                         move || !s.show_bind_code.get(),
                         move || {
-                            view().items_center().pt(px(2.0)).child(text_link(
-                                "使用绑定码登录",
+                            view().items_center().pt(px(SP_1)).child(text_link(
+                                s,
+                                tr(l, "使用绑定码登录", "Sign in with Bind Code"),
                                 move || s.show_bind_code.set(true),
                             ))
                         },
@@ -3072,32 +3182,39 @@ fn login_screen(s: State) -> impl IntoElement {
                         move || s.show_bind_code.get(),
                         move || {
                             view()
-                                .gap(px(12.0))
-                                .pt(px(4.0))
-                                .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a12)))
+                                .gap(px(SP_3))
+                                .pt(px(SP_2))
+                                .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
                                 .child(
                                     view()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
                                         .child(
-                                            text("使用绑定码登录")
-                                                .text_size(px(15.0))
+                                            text(tr(l, "使用绑定码登录", "Bind Code Sign-in"))
+                                                .text_size(px(TEXT_LG))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT)),
+                                                .text_color(rgb(p.text_primary)),
                                         )
-                                        .child(text_link("收起", move || {
-                                            s.show_bind_code.set(false);
-                                        })),
+                                        .child(text_link(
+                                            s,
+                                            tr(l, "收起", "Hide"),
+                                            move || s.show_bind_code.set(false),
+                                        )),
                                 )
                                 .child(
-                                    text("首次使用请在公众号发送「绑定」，输入 6 位绑定码关联当前微信，之后可直接一键登录。")
-                                        .text_size(px(12.0))
-                                        .line_height(px(18.0))
-                                        .text_color(rgb(MUTED)),
+                                    text(tr(
+                                        l,
+                                        "首次使用请在公众号发送「绑定」，输入 6 位绑定码关联当前微信，之后可直接一键登录。",
+                                        "Send \"Bind\" in the official account to get a 6-digit code and link your WeChat.",
+                                    ))
+                                    .text_size(px(TEXT_SM))
+                                    .line_height(px(18.0))
+                                    .text_color(rgb(p.text_muted)),
                                 )
                                 .child(
                                     glass_input_surface(
+                                        dk,
                                         input()
                                             .value(s.login_code)
                                             .on_change(move |text: &str| {
@@ -3108,28 +3225,30 @@ fn login_screen(s: State) -> impl IntoElement {
                                                     .collect();
                                                 s.login_code.set(digits);
                                             })
-                                            .placeholder("输入 6 位绑定码")
+                                            .placeholder(tr(l, "输入 6 位绑定码", "Enter 6-digit code"))
                                             .max_length(6u32)
-                                            .placeholder_color(rgb(SUBTLE))
-                                            .caret_color(rgb(ACCENT_DARK))
-                                            .text_color(rgb(TEXT))
-                                            .text_size(px(20.0))
+                                            .placeholder_color(rgb(p.text_muted))
+                                            .caret_color(rgb(p.accent))
+                                            .text_color(rgb(p.text_primary))
+                                            .text_size(px(TEXT_XL))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .w_full()
-                                            .h(px(50.0))
-                                            .px(px(18.0))
+                                            .h(px(SP_12))
+                                            .px(px(SP_4))
                                             .text_center(),
                                     ),
                                 )
                                 .child(login_button(
-                                    "绑定微信并登录",
+                                    s,
+                                    tr(l, "绑定微信并登录", "Link WeChat & Sign in"),
                                     false,
                                     s.login_busy,
                                     move || do_login(s, LoginMode::Link),
                                 ))
                                 .child(
                                     view().items_center().child(text_link(
-                                        "仅用绑定码登录",
+                                        s,
+                                        tr(l, "仅用绑定码登录", "Code-only Sign in"),
                                         move || do_login(s, LoginMode::CodeOnly),
                                     )),
                                 )
@@ -3138,11 +3257,15 @@ fn login_screen(s: State) -> impl IntoElement {
             )
             .child(
                 view().items_center().child(
-                    text("支持公众号白名单，或在公众号发送「/emby」注册后登录")
-                        .text_size(px(11.0))
-                        .line_height(px(17.0))
-                        .text_color(rgb(SUBTLE))
-                        .text_center(),
+                    text(tr(
+                        l,
+                        "支持公众号白名单，或在公众号发送「/emby」注册后登录",
+                        "Supports whitelist or register via \"/emby\" in the official account",
+                    ))
+                    .text_size(px(TEXT_XS))
+                    .line_height(px(16.0))
+                    .text_color(rgb(p.text_muted))
+                    .text_center(),
                 ),
             ),
     )
@@ -3175,24 +3298,40 @@ fn keep_alive_tab<E: IntoElement + 'static>(
 }
 
 fn main_screen(s: State) -> impl IntoElement {
-    // 请求属于登录后的页面，不随登录表单卸载而取消。
-    load_home_all(s, false);
-    load_subscriptions(s);
-    load_subscription_history(s);
+    // Only kick off initial post-login requests once; theme/locale switches reuse cached state.
+    if !s.main_data_kicked.get() {
+        s.main_data_kicked.set(true);
+        load_home_all(s, false);
+        load_subscriptions(s);
+        load_subscription_history(s);
+    }
+    let current = s.tab.get();
     view()
         .relative()
         .flex_1()
         .overflow_hidden()
-        .child(keep_alive_tab(s, Tab::Home, true, move || home_screen(s)))
-        .child(keep_alive_tab(s, Tab::Subscriptions, false, move || {
-            subscriptions_screen(s)
+        .child(keep_alive_tab(
+            s,
+            Tab::Home,
+            current == Tab::Home || current == Tab::Detail || current == Tab::Search || current == Tab::CategoryMore,
+            move || home_screen(s),
+        ))
+        .child(keep_alive_tab(
+            s,
+            Tab::Subscriptions,
+            current == Tab::Subscriptions,
+            move || subscriptions_screen(s),
+        ))
+        .child(keep_alive_tab(s, Tab::Emby, current == Tab::Emby, move || {
+            emby_screen(s)
         }))
-        .child(keep_alive_tab(s, Tab::Emby, false, move || emby_screen(s)))
-        .child(keep_alive_tab(s, Tab::Profile, false, move || {
-            profile_screen(s)
-        }))
+        .child(keep_alive_tab(
+            s,
+            Tab::Profile,
+            current == Tab::Profile,
+            move || profile_screen(s),
+        ))
         .child(
-            // 在分类列表页进入详情页时保持列表挂载，返回时完整保留滚动位置。
             view()
                 .absolute()
                 .inset(px(0.0))
@@ -3209,7 +3348,6 @@ fn main_screen(s: State) -> impl IntoElement {
                 )),
         )
         .child(
-            // 在搜索页进入详情页时保持搜索结果与滚动位置。
             view()
                 .absolute()
                 .inset(px(0.0))
@@ -3236,32 +3374,36 @@ fn main_screen(s: State) -> impl IntoElement {
 }
 
 fn bottom_nav(s: State) -> impl IntoElement {
-    let is_dark = move || s.tab.get() == Tab::Detail;
+    let app_dark = is_dark(s);
+    let l = loc(s);
+    let dock_dark = move || app_dark || s.tab.get() == Tab::Detail;
+    let p_light = LIGHT_PALETTE;
+    let p_dark = DARK_PALETTE;
     view()
         .absolute()
-        .left(px(16.0))
-        .right(px(16.0))
-        .bottom(px(16.0))
-        .rounded(px(999.0))
+        .left(px(PAGE_X))
+        .right(px(PAGE_X))
+        .bottom(px(SP_4))
+        .rounded(px(RAD_PILL))
         .border_1()
         .border_color(move || {
-            if is_dark() {
-                rgba(0xffffff26)
+            if dock_dark() {
+                rgba(p_dark.dock_border)
             } else {
-                rgba(0x0f172a14)
+                rgba(p_light.border)
             }
         })
         .bg(move || {
-            if is_dark() {
-                rgba(0x161b26d4)
+            if dock_dark() {
+                rgba(p_dark.dock_bg)
             } else {
-                rgba(0xffffffd6)
+                rgba(p_light.dock_bg)
             }
         })
-        .backdrop_blur(px(14.0))
-        .backdrop_saturate(1.5)
+        .backdrop_blur(px(16.0))
+        .backdrop_saturate(1.6)
         .shadow_md()
-        .p(px(5.0))
+        .p(px(SP_1))
         .child(
             view()
                 .relative()
@@ -3274,20 +3416,20 @@ fn bottom_nav(s: State) -> impl IntoElement {
                         .bottom(px(0.0))
                         .left(px(0.0))
                         .w(relative(0.25))
-                        .rounded(px(999.0))
+                        .rounded(px(RAD_PILL))
                         .border_1()
                         .border_color(move || {
-                            if is_dark() {
-                                rgba(0xffffff30)
+                            if dock_dark() {
+                                rgba(p_dark.accent_border)
                             } else {
-                                rgba(0x10b98132)
+                                rgba(p_light.accent_border)
                             }
                         })
                         .bg(move || {
-                            if is_dark() {
-                                rgba(0xffffff22)
+                            if dock_dark() {
+                                rgba(p_dark.accent_soft)
                             } else {
-                                rgba(0x10b9811f)
+                                rgba(p_light.accent_soft)
                             }
                         })
                         .shadow_xs()
@@ -3307,9 +3449,9 @@ fn bottom_nav(s: State) -> impl IntoElement {
                 )
                 .child(nav_item(
                     s,
-                    "首页",
-                    "asset:/icons/home-active.png",
-                    "asset:/icons/home-line.png",
+                    tr(l, "首页", "Home"),
+                    IconName::Home,
+                    app_dark,
                     move || active_main_tab(s) == Tab::Home,
                     || false,
                     move || {
@@ -3321,9 +3463,9 @@ fn bottom_nav(s: State) -> impl IntoElement {
                 ))
                 .child(nav_item(
                     s,
-                    "订阅",
-                    "asset:/icons/bookmark-active.png",
-                    "asset:/icons/bookmark-line.png",
+                    tr(l, "订阅", "Subs"),
+                    IconName::Bookmark,
+                    app_dark,
                     move || active_main_tab(s) == Tab::Subscriptions,
                     move || s.subs_history_unseen.get() > 0,
                     move || {
@@ -3335,9 +3477,9 @@ fn bottom_nav(s: State) -> impl IntoElement {
                 ))
                 .child(nav_item(
                     s,
-                    "媒体库",
-                    "asset:/icons/film-active.png",
-                    "asset:/icons/film-line.png",
+                    tr(l, "媒体库", "Library"),
+                    IconName::Film,
+                    app_dark,
                     move || active_main_tab(s) == Tab::Emby,
                     || false,
                     move || {
@@ -3349,9 +3491,9 @@ fn bottom_nav(s: State) -> impl IntoElement {
                 ))
                 .child(nav_item(
                     s,
-                    "我的",
-                    "asset:/icons/user-active.png",
-                    "asset:/icons/user-line.png",
+                    tr(l, "我的", "Profile"),
+                    IconName::User,
+                    app_dark,
                     move || active_main_tab(s) == Tab::Profile,
                     || false,
                     move || switch_main_tab(s, Tab::Profile),
@@ -3362,27 +3504,28 @@ fn bottom_nav(s: State) -> impl IntoElement {
 fn nav_item(
     s: State,
     label: &'static str,
-    active_icon: &'static str,
-    inactive_icon: &'static str,
+    icon: IconName,
+    app_dark: bool,
     active: impl Fn() -> bool + Clone + 'static,
     show_dot: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let active_on = active.clone();
     let active_off = active.clone();
+    let is_dk_now = move || app_dark || s.tab.get() == Tab::Detail;
     view()
         .relative()
         .flex_1()
         .items_center()
-        .gap(px(2.0))
-        .py(px(6.0))
-        .rounded(px(999.0))
+        .gap(px(SP_1))
+        .py(px(SP_2))
+        .rounded(px(RAD_PILL))
         .on_press(on_press)
         .child(
             view()
                 .relative()
-                .w(px(21.0))
-                .h(px(21.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .child(
                     view()
                         .absolute()
@@ -3390,7 +3533,7 @@ fn nav_item(
                         .items_center()
                         .justify_center()
                         .style_when(move || !active_on(), |st| st.invisible())
-                        .child(icon_img(active_icon, 20.0)),
+                        .child(kubai_icon_filled(icon, 20.0, IconTone::Accent, app_dark)),
                 )
                 .child(
                     view()
@@ -3399,37 +3542,29 @@ fn nav_item(
                         .items_center()
                         .justify_center()
                         .style_when(move || active_off(), |st| st.invisible())
-                        .child(icon_img(inactive_icon, 20.0)),
+                        .child(kubai_icon(icon, 20.0, IconTone::Muted, app_dark)),
                 )
-                .child(when(
-                    show_dot,
-                    move || {
-                        view()
-                            .absolute()
-                            .top(px(-2.0))
-                            .right(px(-3.0))
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded(px(999.0))
-                            .bg(rgb(0xef4444))
-                    },
-                )),
+                .child(when(show_dot, move || {
+                    view()
+                        .absolute()
+                        .top(px(-2.0))
+                        .right(px(-2.0))
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded(px(RAD_PILL))
+                        .bg(rgb(LIGHT_PALETTE.danger_text))
+                })),
         )
         .child(
             text(label)
-                .text_size(px(10.0))
+                .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
+                    let p = palette(is_dk_now());
                     if active() {
-                        if s.tab.get() == Tab::Detail {
-                            rgb(0x6ee7b7)
-                        } else {
-                            rgb(ACCENT_DARK)
-                        }
-                    } else if s.tab.get() == Tab::Detail {
-                        rgba(0xffffffa6)
+                        rgb(p.accent_text)
                     } else {
-                        rgb(MUTED)
+                        rgb(p.text_muted)
                     }
                 }),
         )
@@ -3437,13 +3572,25 @@ fn nav_item(
 
 // ---------- Home screen (TV Calendar + Horizontal Category Rails) ----------
 
-fn trending_category_label(category: &str) -> &'static str {
-    match category {
-        "movie" => "热门电影",
-        "tv" => "热门剧集",
-        "showing" => "正在热映",
-        _ => "流行趋势",
+fn trending_category_label(s: State, category: &str) -> &'static str {
+    localize_category_title(loc(s), category)
+}
+
+fn calendar_day_short_date_loc(l: Locale, day: &CalendarDay) -> String {
+    if let Some((_, m, d)) = parse_ymd(&day.date) {
+        return format_short_month_day(l, m, d);
     }
+    if let Some((m, d)) = parse_md(&day.short_date) {
+        return format_short_month_day(l, m, d);
+    }
+    calendar_day_short_date(day)
+}
+
+fn format_month_label_loc(l: Locale, ym: &str) -> String {
+    if let Some((y, m)) = parse_ym_year_month(ym) {
+        return i18n::format_month_label(l, y, m);
+    }
+    format_month_label(ym)
 }
 
 fn is_media_subscribed(s: State, media_id: &str, title: &str) -> bool {
@@ -3478,7 +3625,10 @@ fn candidate_key(item: &Candidate) -> String {
 }
 
 fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
-    let score = vote_short(candidate.vote);
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let vote_val = vote_positive(candidate.vote);
     let subtitle = if !candidate.episode_label.trim().is_empty() {
         if !candidate.year.trim().is_empty() {
             format!("{} · {}", candidate.episode_label.trim(), candidate.year.trim())
@@ -3490,36 +3640,42 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
     } else if !candidate.release_date.trim().is_empty() {
         candidate.release_date.chars().take(10).collect()
     } else {
-        localize_media_type(&candidate.media_type)
+        i18n::localize_media_type(l, &candidate.media_type)
     };
     let cand_for_press = candidate.clone();
     let cand_for_sub = candidate.clone();
 
     let mut poster = view()
         .relative()
-        .w(px(108.0))
-        .h(px(162.0))
-        .rounded(px(10.0))
+        .w(px(112.0))
+        .h(px(168.0))
+        .rounded(px(RAD_MD))
         .overflow_hidden()
-        .bg(rgb(0xe5e7eb))
+        .bg(rgba(p.poster_bg))
         .items_center()
         .justify_center();
     if let Some(url) = image_url(candidate.poster.as_deref()) {
         poster = poster.child(
             image(url)
-                .w(px(108.0))
-                .h(px(162.0))
+                .w(px(112.0))
+                .h(px(168.0))
                 .object_fit(ResizeMode::Cover),
         );
     } else {
         poster = poster.child(
-            text(candidate.title.clone())
-                .number_of_lines(3u32)
-                .px(px(8.0))
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_center()
-                .text_color(rgb(MUTED)),
+            view()
+                .items_center()
+                .gap(px(SP_2))
+                .px(px(SP_2))
+                .child(kubai_duotone(DuotoneIcon::Clapperboard, 28.0, dk))
+                .child(
+                    text(candidate.title.clone())
+                        .number_of_lines(2u32)
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(16.0))
+                        .text_center()
+                        .text_color(rgb(p.text_muted)),
+                ),
         );
     }
     poster = poster.child(when(
@@ -3527,17 +3683,17 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
         move || {
             view()
                 .absolute()
-                .top(px(5.0))
-                .left(px(5.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(rgb(ACCENT))
+                .top(px(SP_2))
+                .left(px(SP_2))
+                .px(px(SP_2))
+                .py(px(SP_1))
+                .rounded(px(inner_radius(RAD_MD, SP_2)))
+                .bg(rgb(p.accent_strong))
                 .child(
-                    text("已订")
-                        .text_size(px(10.0))
+                    text(tr(l, "已订", "Sub"))
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xffffff)),
+                        .text_color(rgb(p.text_on_accent)),
                 )
         },
     ));
@@ -3545,48 +3701,48 @@ fn rail_poster_card(s: State, candidate: Candidate) -> impl IntoElement {
         poster = poster.child(
             view()
                 .absolute()
-                .bottom(px(5.0))
-                .left(px(5.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(rgba(0x0f172acc))
+                .bottom(px(SP_2))
+                .left(px(SP_2))
+                .px(px(SP_2))
+                .py(px(SP_1))
+                .rounded(px(inner_radius(RAD_MD, SP_2)))
+                .bg(rgba(p.scrim_strong))
                 .child(
                     text(candidate.episode_label.trim().to_string())
-                        .text_size(px(10.0))
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0x6ee7b7)),
                 ),
         );
     }
-    if !score.is_empty() {
-        poster = poster.child(poster_score_badge(score));
+    if let Some(v) = vote_val {
+        poster = poster.child(poster_score_badge(dk, v));
     }
 
     view()
-        .w(px(108.0))
+        .w(px(112.0))
         .flex_shrink_0()
-        .gap(px(5.0))
+        .gap(px(SP_2))
         .active(|style| style.opacity(0.82))
         .on_press(move || open_candidate_detail(s, cand_for_press.clone()))
         .child(poster)
         .child(
             view()
-                .gap(px(2.0))
+                .gap(px(SP_1))
                 .child(
                     text(candidate.title.clone())
                         .number_of_lines(1u32)
-                        .text_size(px(13.0))
-                        .line_height(px(17.0))
+                        .text_size(px(TEXT_MD))
+                        .line_height(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT)),
+                        .text_color(rgb(p.text_primary)),
                 )
                 .child(
                     text(subtitle)
                         .number_of_lines(1u32)
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(rgb(MUTED)),
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(15.0))
+                        .text_color(rgb(p.text_muted)),
                 ),
         )
 }
@@ -3795,6 +3951,11 @@ fn calendar_timeline_columns(s: State) -> Vec<CalendarDay> {
 }
 
 fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let cell_r = inner_radius(RAD_XL, SP_2); // 20 - 8 = 12 (concentric inside calendar card)
+    let pill_r = inner_radius(cell_r, SP_1); // 12 - 4 = 8 -> 4 for compact mini pills
     let day = match cell_data {
         CalendarGridCell::Current(d) => d,
         CalendarGridCell::Adjacent {
@@ -3808,12 +3969,13 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                 .flex_1()
                 .min_w(px(0.0))
                 .h(px(64.0))
-                .p(px(3.0))
-                .rounded(px(10.0))
+                .p(px(SP_1))
+                .rounded(px(cell_r))
                 .border_1()
-                .border_color(rgba(0x0f172a08))
-                .bg(rgba(0xf8fafc66))
-                .active(|style| style.opacity(0.72))
+                .border_color(rgba(p.border_subtle))
+                .bg(rgba(p.surface_subtle))
+                .opacity(0.55)
+                .active(|style| style.opacity(0.75))
                 .on_press(move || {
                     if !target_month.is_empty() {
                         load_home_calendar_month_with_date(
@@ -3829,13 +3991,11 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                     }
                 })
                 .child(
-                    view().px(px(2.0)).child(
-                        text(day_num.to_string())
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xcbd5e1)),
-                    ),
+                    text(day_num.to_string())
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text_muted)),
                 );
         }
     };
@@ -3870,30 +4030,30 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
         .flex_1()
         .min_w(px(0.0))
         .h(px(64.0))
-        .p(px(3.0))
+        .p(px(SP_1))
         .gap(px(2.0))
-        .rounded(px(10.0))
+        .rounded(px(cell_r))
         .border_1()
         .border_color(move || {
             if s.calendar_selected_date.get() == date_for_border {
-                rgb(0x059669)
+                rgb(p.accent_strong)
             } else if is_today {
-                rgba(0x10b98166)
+                rgba(p.accent_border)
             } else if total_items > 0 {
-                rgba(0x0f172a14)
+                rgba(p.border)
             } else {
-                rgba(0x0f172a08)
+                rgba(p.border_subtle)
             }
         })
         .bg(move || {
             if s.calendar_selected_date.get() == date_for_bg {
-                rgb(0x059669)
+                rgb(p.accent_strong)
             } else if is_today {
-                rgba(0x10b98118)
+                rgba(p.accent_soft)
             } else if total_items > 0 {
-                rgba(0xffffffd8)
+                rgba(p.surface)
             } else {
-                rgba(0xf8fafca8)
+                rgba(p.surface_subtle)
             }
         })
         .active(|style| style.opacity(0.8))
@@ -3906,21 +4066,20 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(2.0))
                 .child(
                     text(day_num_text)
-                        .text_size(px(11.0))
+                        .text_size(px(TEXT_XS))
                         .line_height(px(14.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(move || {
                             if s.calendar_selected_date.get() == date_for_num {
-                                rgb(0xffffff)
+                                rgb(p.text_on_accent)
                             } else if is_today {
-                                rgb(ACCENT_DARK)
+                                rgb(p.accent_text)
                             } else if total_items > 0 {
-                                rgb(TEXT)
+                                rgb(p.text_primary)
                             } else {
-                                rgb(SUBTLE)
+                                rgb(p.text_muted)
                             }
                         }),
                 )
@@ -3931,18 +4090,19 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                         view()
                             .w(px(5.0))
                             .h(px(5.0))
-                            .rounded(px(3.0))
+                            .rounded(px(RAD_PILL))
                             .bg(move || {
                                 if s.calendar_selected_date.get() == date_dot_inner {
                                     rgb(0xa7f3d0)
                                 } else {
-                                    rgb(ACCENT)
+                                    rgb(p.accent)
                                 }
                             })
                     },
                 )),
         );
 
+    let mini_r = if pill_r > RAD_XS { RAD_XS } else { pill_r };
     if let Some(item1) = first_item {
         let sub1 = is_candidate_subscribed(s, &item1);
         let d1_bg = day_date.clone();
@@ -3950,16 +4110,16 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
         cell = cell.child(
             view()
                 .w_full()
-                .px(px(3.0))
+                .px(px(SP_1))
                 .py(px(1.5))
-                .rounded(px(4.0))
+                .rounded(px(mini_r))
                 .bg(move || {
                     if s.calendar_selected_date.get() == d1_bg {
                         rgba(0xffffff28)
                     } else if sub1 {
-                        rgba(0x10b98126)
+                        rgba(p.accent_soft_strong)
                     } else {
-                        rgba(0x0f172a0e)
+                        rgba(p.surface_muted)
                     }
                 })
                 .child(
@@ -3970,11 +4130,11 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
                             if s.calendar_selected_date.get() == d1_tx {
-                                rgb(0xffffff)
+                                rgb(p.text_on_accent)
                             } else if sub1 {
-                                rgb(ACCENT_DARK)
+                                rgb(p.accent_text)
                             } else {
-                                rgb(0x334155)
+                                rgb(p.text_secondary)
                             }
                         }),
                 ),
@@ -3988,16 +4148,16 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
         cell = cell.child(
             view()
                 .w_full()
-                .px(px(3.0))
+                .px(px(SP_1))
                 .py(px(1.5))
-                .rounded(px(4.0))
+                .rounded(px(mini_r))
                 .bg(move || {
                     if s.calendar_selected_date.get() == d2_bg {
                         rgba(0xffffff22)
                     } else if sub2 {
-                        rgba(0x10b98122)
+                        rgba(p.accent_soft_strong)
                     } else {
-                        rgba(0x0f172a0c)
+                        rgba(p.surface_muted)
                     }
                 })
                 .child(
@@ -4008,32 +4168,35 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
                             if s.calendar_selected_date.get() == d2_tx {
-                                rgb(0xffffff)
+                                rgb(p.text_on_accent)
                             } else if sub2 {
-                                rgb(ACCENT_DARK)
+                                rgb(p.accent_text)
                             } else {
-                                rgb(0x475569)
+                                rgb(p.text_secondary)
                             }
                         }),
                 ),
         );
     } else if total_items > 2 {
         let d_more_tx = day_date.clone();
+        let more_label = if l == Locale::En {
+            format!("+{overflow_count}")
+        } else {
+            format!("+{overflow_count}部")
+        };
         cell = cell.child(
-            view().px(px(2.0)).child(
-                text(format!("+{overflow_count}部"))
-                    .number_of_lines(1u32)
-                    .text_size(px(9.0))
-                    .line_height(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || {
-                        if s.calendar_selected_date.get() == d_more_tx {
-                            rgb(0xd1fae5)
-                        } else {
-                            rgb(ACCENT_DARK)
-                        }
-                    }),
-            ),
+            text(more_label)
+                .number_of_lines(1u32)
+                .text_size(px(9.0))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if s.calendar_selected_date.get() == d_more_tx {
+                        rgb(0xd1fae5)
+                    } else {
+                        rgb(p.accent_text)
+                    }
+                }),
         );
     }
 
@@ -4041,52 +4204,53 @@ fn calendar_cell_view(s: State, cell_data: CalendarGridCell) -> impl IntoElement
 }
 
 fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
-    let score = vote_short(candidate.vote);
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let vote_val = vote_positive(candidate.vote);
     let ep = candidate.episode_label.trim().to_string();
     let kind_label = if !ep.is_empty() {
         ep
     } else {
-        localize_media_type(&candidate.media_type)
+        i18n::localize_media_type(l, &candidate.media_type)
     };
     let is_ep = !candidate.episode_label.trim().is_empty();
     let cand_press = candidate.clone();
     let cand_sub = candidate.clone();
 
+    let row_r = inner_radius(RAD_LG, SP_2); // 16 - 8 = 8
+    let thumb_r = inner_radius(row_r, SP_1); // 4
+
     let mut thumb = view()
         .w(px(36.0))
-        .h(px(50.0))
+        .h(px(52.0))
         .flex_shrink_0()
-        .rounded(px(7.0))
+        .rounded(px(thumb_r))
         .overflow_hidden()
-        .bg(rgb(0xe5e7eb))
+        .bg(rgba(p.poster_bg))
         .items_center()
         .justify_center();
     if let Some(url) = image_url(candidate.poster.as_deref()) {
         thumb = thumb.child(
             image(url)
                 .w(px(36.0))
-                .h(px(50.0))
+                .h(px(52.0))
                 .object_fit(ResizeMode::Cover),
         );
     } else {
-        thumb = thumb.child(
-            text(candidate.title.chars().take(2).collect::<String>())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(MUTED)),
-        );
+        thumb = thumb.child(kubai_duotone(DuotoneIcon::Clapperboard, 18.0, dk));
     }
 
     view()
         .w_full()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
-        .p(px(6.0))
-        .rounded(px(10.0))
-        .bg(rgba(0xffffffe6))
+        .gap(px(SP_2))
+        .p(px(SP_2))
+        .rounded(px(row_r))
+        .bg(rgba(p.surface))
         .border_1()
-        .border_color(rgba(0x0f172a0e))
+        .border_color(rgba(p.border_subtle))
         .active(|style| style.opacity(0.78))
         .on_press(move || open_candidate_detail(s, cand_press.clone()))
         .child(thumb)
@@ -4094,63 +4258,76 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .gap(px(3.0))
+                .gap(px(SP_1))
                 .child(
                     text(candidate.title.clone())
                         .number_of_lines(2u32)
-                        .text_size(px(12.0))
-                        .line_height(px(15.0))
+                        .text_size(px(TEXT_SM))
+                        .line_height(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT)),
+                        .text_color(rgb(p.text_primary)),
                 )
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SP_1))
                         .child(
                             view()
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
+                                .px(px(SP_1))
+                                .py(px(1.5))
+                                .rounded(px(RAD_XS))
                                 .bg(if is_ep {
-                                    rgba(0x10b98120)
+                                    rgba(p.accent_soft)
                                 } else {
-                                    rgba(0x0f172a0d)
+                                    rgba(p.surface_subtle)
                                 })
                                 .child(
                                     text(kind_label)
-                                        .text_size(px(9.5))
+                                        .text_size(px(TEXT_XS))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_ep {
-                                            rgb(ACCENT_DARK)
+                                            rgb(p.accent_text)
                                         } else {
-                                            rgb(MUTED)
+                                            rgb(p.text_muted)
                                         }),
                                 ),
                         )
                         .child(when(
-                            move || !score.is_empty(),
+                            move || vote_val.is_some(),
                             move || {
-                                text(format!("★{}", vote_short(candidate.vote)))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(AMBER))
+                                let v = vote_val.unwrap_or(0.0);
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(kubai_icon_filled(
+                                        IconName::Star,
+                                        10.0,
+                                        IconTone::Amber,
+                                        dk,
+                                    ))
+                                    .child(
+                                        text(format!("{v:.1}"))
+                                            .text_size(px(TEXT_XS))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.warning_text)),
+                                    )
                             },
                         ))
                         .child(when(
                             move || is_candidate_subscribed(s, &cand_sub),
                             move || {
                                 view()
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(ACCENT))
+                                    .px(px(SP_1))
+                                    .py(px(1.5))
+                                    .rounded(px(RAD_XS))
+                                    .bg(rgb(p.accent_strong))
                                     .child(
-                                        text("已订")
-                                            .text_size(px(9.0))
+                                        text(tr(l, "已订", "Sub"))
+                                            .text_size(px(TEXT_XS))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xffffff)),
+                                            .text_color(rgb(p.text_on_accent)),
                                     )
                             },
                         )),
@@ -4158,22 +4335,33 @@ fn timeline_item_row(s: State, candidate: Candidate) -> impl IntoElement {
         )
 }
 
-const TIMELINE_COLUMN_WIDTH: f32 = 164.0;
-const TIMELINE_COLUMN_GAP: f32 = 10.0;
-const TIMELINE_COLUMN_HEIGHT: f32 = 368.0;
+const TIMELINE_COLUMN_WIDTH: f32 = 168.0;
+const TIMELINE_COLUMN_GAP: f32 = 12.0;
+const TIMELINE_COLUMN_HEIGHT: f32 = 384.0;
 
 fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
-    let short_date = calendar_day_short_date(&day);
-    let wd_label = if !day.label.trim().is_empty() {
-        day.label.clone()
-    } else {
-        day.short_label.clone()
-    };
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let short_date = calendar_day_short_date_loc(l, &day);
+    let wd_label = weekday_label(l, day.weekday);
     let is_today = day.is_today;
     let day_ym: String = day.date.chars().take(7).collect();
     let is_cross_month_start = day.day_num == 1 && !day_ym.is_empty();
     let cross_month_tag = if is_cross_month_start {
-        month_short_cn(&day_ym)
+        if let Some((_, m)) = parse_ym_year_month(&day_ym) {
+            if l == Locale::En {
+                format_short_month_day(l, m, 1)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                month_short_cn(&day_ym)
+            }
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -4182,77 +4370,76 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
     let overflow = total.saturating_sub(visible_items.len());
     let day_date_for_more = day.date.clone();
     let day_wd_for_more = day.weekday;
+    let inner_r = inner_radius(RAD_LG, SP_2);
 
     let mut col = view()
         .w(px(TIMELINE_COLUMN_WIDTH))
         .h(px(TIMELINE_COLUMN_HEIGHT))
         .flex_shrink_0()
-        .p(px(10.0))
-        .gap(px(7.0))
-        .rounded(px(16.0))
+        .p(px(SP_2))
+        .gap(px(SP_2))
+        .rounded(px(RAD_LG))
         .border_1()
-        .border_color(if is_today {
-            rgba(0x10b98166)
-        } else if is_cross_month_start {
-            rgba(0x10b98144)
+        .border_color(if is_today || is_cross_month_start {
+            rgba(p.accent_border)
         } else {
-            rgba(0x0f172a14)
+            rgba(p.border)
         })
         .bg(if is_today {
-            rgba(0xecfdf5ee)
+            rgba(p.surface_glass_tint)
         } else {
-            rgba(0xffffffdc)
+            rgba(p.surface_glass)
         })
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .pb(px(4.0))
+                .pb(px(SP_1))
                 .border_b_1()
                 .border_color(if is_today || is_cross_month_start {
-                    rgba(0x10b98133)
+                    rgba(p.accent_border)
                 } else {
-                    rgba(0x0f172a10)
+                    rgba(p.divider)
                 })
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(SP_1))
                         .child(
                             text(short_date)
-                                .text_size(px(14.0))
+                                .text_size(px(TEXT_BASE))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if is_today || is_cross_month_start {
-                                    rgb(ACCENT_DARK)
+                                    rgb(p.accent_text)
                                 } else {
-                                    rgb(TEXT)
+                                    rgb(p.text_primary)
                                 }),
                         )
                         .child(
                             text(wd_label)
-                                .text_size(px(11.0))
+                                .text_size(px(TEXT_XS))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if is_today {
-                                    rgb(ACCENT_DARK)
+                                    rgb(p.accent_text)
                                 } else {
-                                    rgb(MUTED)
+                                    rgb(p.text_muted)
                                 }),
                         )
                         .child(when(
                             move || is_today,
                             move || {
                                 view()
-                                    .px(px(5.0))
+                                    .px(px(SP_1))
                                     .py(px(1.5))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(ACCENT))
+                                    .rounded(px(RAD_XS))
+                                    .bg(rgb(p.accent_strong))
                                     .child(
-                                        text("今天")
-                                            .text_size(px(9.5))
+                                        text(tr(l, "今天", "Today"))
+                                            .text_size(px(TEXT_XS))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xffffff)),
+                                            .text_color(rgb(p.text_on_accent)),
                                     )
                             },
                         ))
@@ -4260,15 +4447,15 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
                             move || !is_today && is_cross_month_start,
                             move || {
                                 view()
-                                    .px(px(5.0))
+                                    .px(px(SP_1))
                                     .py(px(1.5))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0x10b9811c))
+                                    .rounded(px(RAD_XS))
+                                    .bg(rgba(p.accent_soft))
                                     .child(
                                         text(cross_month_tag.clone())
-                                            .text_size(px(9.5))
+                                            .text_size(px(TEXT_XS))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(ACCENT_DARK)),
+                                            .text_color(rgb(p.accent_text)),
                                     )
                             },
                         )),
@@ -4276,13 +4463,18 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
                 .child(when(
                     move || total > 0,
                     move || {
-                        text(format!("{total}部"))
-                            .text_size(px(11.0))
+                        let cnt = if l == Locale::En {
+                            format!("{total}")
+                        } else {
+                            format!("{total}部")
+                        };
+                        text(cnt)
+                            .text_size(px(TEXT_XS))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_today {
-                                rgb(ACCENT_DARK)
+                                rgb(p.accent_text)
                             } else {
-                                rgb(MUTED)
+                                rgb(p.text_muted)
                             })
                     },
                 )),
@@ -4291,13 +4483,13 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
     if visible_items.is_empty() {
         col = col.child(
             view().flex_1().items_center().justify_center().child(
-                text("当天无更新")
-                    .text_size(px(12.0))
-                    .text_color(rgb(SUBTLE)),
+                text(tr(l, "当天无更新", "No releases"))
+                    .text_size(px(TEXT_SM))
+                    .text_color(rgb(p.text_muted)),
             ),
         );
     } else {
-        let mut body = view().flex_1().gap(px(7.0));
+        let mut body = view().flex_1().gap(px(SP_2));
         for item in visible_items {
             body = body.child(timeline_item_row(s, item));
         }
@@ -4305,13 +4497,21 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
     }
 
     if overflow > 0 {
+        let more_txt = if l == Locale::En {
+            format!("View all {total}")
+        } else {
+            format!("查看全部 {total} 部")
+        };
         col = col.child(
             view()
                 .w_full()
-                .py(px(5.0))
-                .rounded(px(8.0))
-                .bg(rgba(0x10b98118))
+                .h(px(32.0))
+                .flex_row()
                 .items_center()
+                .justify_center()
+                .gap(px(SP_1))
+                .rounded(px(inner_r))
+                .bg(rgba(p.accent_soft))
                 .active(|style| style.opacity(0.75))
                 .on_press(move || {
                     let target_ym: String = day_date_for_more.chars().take(7).collect();
@@ -4329,11 +4529,12 @@ fn calendar_timeline_column(s: State, day: CalendarDay) -> impl IntoElement {
                     set_calendar_mode(s, "calendar");
                 })
                 .child(
-                    text(format!("查看全部 {total} 部 →"))
-                        .text_size(px(11.0))
+                    text(more_txt)
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT_DARK)),
-                ),
+                        .text_color(rgb(p.accent_text)),
+                )
+                .child(kubai_icon(IconName::ArrowRight, 12.0, IconTone::Accent, dk)),
         );
     }
 
@@ -4351,83 +4552,45 @@ fn calendar_displayed_month(s: State) -> String {
 }
 
 fn home_calendar_section(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     view().child(when(
         move || !calendar_effective_days(s).is_empty(),
         move || {
             view()
-                .pb(px(18.0))
-                .gap(px(10.0))
+                .pb(px(SP_5))
+                .gap(px(SP_3))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(18.0))
+                        .px(px(PAGE_X))
                         .child(
-                            text("放送日历")
-                                .text_size(px(18.0))
+                            text(tr(l, "放送日历", "Broadcast Calendar"))
+                                .text_size(px(TEXT_XL))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT)),
+                                .text_color(rgb(p.text_primary)),
                         )
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .p(px(2.5))
-                                .rounded(px(999.0))
-                                .bg(rgba(0x0f172a0f))
-                                .child(
-                                    view()
-                                        .px(px(11.0))
-                                        .py(px(4.0))
-                                        .rounded(px(999.0))
-                                        .bg(move || {
-                                            if s.calendar_mode.get() != "timeline" {
-                                                rgb(0xffffff)
-                                            } else {
-                                                rgba(0x00000000)
-                                            }
-                                        })
-                                        .on_press(move || set_calendar_mode(s, "calendar"))
-                                        .child(
-                                            text("月历")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || {
-                                                    if s.calendar_mode.get() != "timeline" {
-                                                        rgb(ACCENT_DARK)
-                                                    } else {
-                                                        rgb(MUTED)
-                                                    }
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .px(px(11.0))
-                                        .py(px(4.0))
-                                        .rounded(px(999.0))
-                                        .bg(move || {
-                                            if s.calendar_mode.get() == "timeline" {
-                                                rgb(0xffffff)
-                                            } else {
-                                                rgba(0x00000000)
-                                            }
-                                        })
-                                        .on_press(move || set_calendar_mode(s, "timeline"))
-                                        .child(
-                                            text("时间轴")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || {
-                                                    if s.calendar_mode.get() == "timeline" {
-                                                        rgb(ACCENT_DARK)
-                                                    } else {
-                                                        rgb(MUTED)
-                                                    }
-                                                }),
-                                        ),
-                                ),
+                            segment_track(dk)
+                                .child(segment_item(
+                                    dk,
+                                    tr(l, "月历", "Month"),
+                                    Some(IconName::Calendar),
+                                    move || s.calendar_mode.get() != "timeline",
+                                    false,
+                                    move || set_calendar_mode(s, "calendar"),
+                                ))
+                                .child(segment_item(
+                                    dk,
+                                    tr(l, "时间轴", "Timeline"),
+                                    Some(IconName::Clock),
+                                    move || s.calendar_mode.get() == "timeline",
+                                    false,
+                                    move || set_calendar_mode(s, "timeline"),
+                                )),
                         ),
                 )
                 .child(
@@ -4435,26 +4598,21 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(18.0))
+                        .px(px(PAGE_X))
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SP_2))
                                 .child(when(
                                     move || !s.calendar_month.get().is_empty(),
                                     move || {
-                                        view()
-                                            .w(px(28.0))
-                                            .h(px(26.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0xffffffd8))
-                                            .border_1()
-                                            .border_color(rgba(0x0f172a14))
-                                            .items_center()
-                                            .justify_center()
-                                            .active(|style| style.opacity(0.7))
-                                            .on_press(move || {
+                                        compact_icon_button(
+                                            dk,
+                                            IconName::ChevronLeft,
+                                            IconTone::Primary,
+                                            RAD_PILL,
+                                            move || {
                                                 let base = calendar_displayed_month(s);
                                                 if let Some(prev) = shift_month_str(&base, -1) {
                                                     if s.calendar_mode.get() == "timeline"
@@ -4475,22 +4633,15 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                         );
                                                     }
                                                 }
-                                            })
-                                            .child(
-                                                text("‹")
-                                                    .text_size(px(16.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(TEXT)),
-                                            )
+                                            },
+                                        )
                                     },
                                 ))
                                 .child(
                                     text(move || {
                                         let disp = calendar_displayed_month(s);
-                                        let label = if !disp.is_empty()
-                                            && disp != s.calendar_month.get()
-                                        {
-                                            format_month_label(&disp)
+                                        let label = if !disp.is_empty() {
+                                            format_month_label_loc(l, &disp)
                                         } else {
                                             s.calendar_month_label.get()
                                         };
@@ -4499,31 +4650,29 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 && (s.calendar_timeline_loading_prev.get()
                                                     || s.calendar_timeline_loading_next.get()));
                                         if syncing && !label.is_empty() {
-                                            format!("{label} · 同步中")
+                                            format!(
+                                                "{label} · {}",
+                                                tr(l, "同步中", "Syncing")
+                                            )
                                         } else if !label.is_empty() {
                                             label
                                         } else {
-                                            String::from("本周排期")
+                                            tr(l, "本周排期", "Schedule").to_string()
                                         }
                                     })
-                                    .text_size(px(14.0))
+                                    .text_size(px(TEXT_BASE))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT)),
+                                    .text_color(rgb(p.text_primary)),
                                 )
                                 .child(when(
                                     move || !s.calendar_month.get().is_empty(),
                                     move || {
-                                        view()
-                                            .w(px(28.0))
-                                            .h(px(26.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0xffffffd8))
-                                            .border_1()
-                                            .border_color(rgba(0x0f172a14))
-                                            .items_center()
-                                            .justify_center()
-                                            .active(|style| style.opacity(0.7))
-                                            .on_press(move || {
+                                        compact_icon_button(
+                                            dk,
+                                            IconName::ChevronRight,
+                                            IconTone::Primary,
+                                            RAD_PILL,
+                                            move || {
                                                 let base = calendar_displayed_month(s);
                                                 if let Some(next) = shift_month_str(&base, 1) {
                                                     if s.calendar_mode.get() == "timeline"
@@ -4544,13 +4693,8 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                         );
                                                     }
                                                 }
-                                            })
-                                            .child(
-                                                text("›")
-                                                    .text_size(px(16.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(TEXT)),
-                                            )
+                                            },
+                                        )
                                     },
                                 )),
                         )
@@ -4558,7 +4702,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SP_2))
                                 .child(when(
                                     move || {
                                         let today = s.calendar_today_date.get();
@@ -4571,10 +4715,14 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                     },
                                     move || {
                                         view()
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x10b9811e))
+                                            .h(px(36.0))
+                                            .px(px(SP_3))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(RAD_PILL))
+                                            .border_1()
+                                            .border_color(rgba(p.accent_border))
+                                            .bg(rgba(p.accent_soft))
                                             .active(|style| style.opacity(0.75))
                                             .on_press(move || {
                                                 let today = s.calendar_today_date.get();
@@ -4605,10 +4753,10 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 }
                                             })
                                             .child(
-                                                text("今天")
-                                                    .text_size(px(11.0))
+                                                text(tr(l, "今天", "Today"))
+                                                    .text_size(px(TEXT_SM))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(ACCENT_DARK)),
+                                                    .text_color(rgb(p.accent_text)),
                                             )
                                     },
                                 )),
@@ -4618,96 +4766,92 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                     move || s.calendar_mode.get() != "timeline",
                     move || {
                         view()
-                            .gap(px(10.0))
+                            .gap(px(SP_3))
                             .child(
-                                glass_surface(
-                                    view()
-                                        .mx(px(14.0))
-                                        .p(px(8.0))
-                                        .gap(px(4.0))
-                                        .rounded(px(18.0)),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(3.0))
-                                        .pb(px(2.0))
-                                        .children(
-                                            ["一", "二", "三", "四", "五", "六", "日"]
-                                                .into_iter()
-                                                .map(|label| {
-                                                    view()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .items_center()
-                                                        .child(
-                                                            text(label)
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(MUTED)),
-                                                        )
-                                                }),
-                                        ),
-                                )
-                                .child(each(
-                                    move || {
-                                        calendar_month_weeks(s)
-                                            .into_iter()
-                                            .enumerate()
-                                            .collect::<Vec<_>>()
-                                    },
-                                    |(idx, week)| {
-                                        let mut sig = format!("cal-wk-{idx}");
-                                        for cell in week {
-                                            match cell {
-                                                CalendarGridCell::Current(d) => {
-                                                    sig.push('|');
-                                                    sig.push_str(&d.date);
-                                                    if let Some(first) = d.items.first() {
-                                                        sig.push(':');
-                                                        sig.push_str(&first.title);
-                                                    }
-                                                }
-                                                CalendarGridCell::Adjacent { date, .. } => {
-                                                    sig.push('|');
-                                                    sig.push_str(date);
-                                                }
-                                            }
-                                        }
-                                        sig
-                                    },
-                                    move |row, _| {
-                                        let (_, week) = row.get();
+                                surface_card(dk, SurfaceKind::GlassStrong, RAD_XL, SP_2)
+                                    .mx(px(PAGE_X))
+                                    .gap(px(SP_1))
+                                    .child(
                                         view()
                                             .flex_row()
-                                            .gap(px(3.0))
-                                            .children(
-                                                week.into_iter()
-                                                    .map(|cell| calendar_cell_view(s, cell)),
-                                            )
-                                    },
-                                )),
+                                            .gap(px(SP_1))
+                                            .pb(px(SP_1))
+                                            .children((1..=7).map(|wd| {
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .items_center()
+                                                    .child(
+                                                        text(weekday_short(l, wd))
+                                                            .text_size(px(TEXT_XS))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(p.text_muted)),
+                                                    )
+                                            })),
+                                    )
+                                    .child(each(
+                                        move || {
+                                            calendar_month_weeks(s)
+                                                .into_iter()
+                                                .enumerate()
+                                                .collect::<Vec<_>>()
+                                        },
+                                        |(idx, week)| {
+                                            let mut sig = format!("cal-wk-{idx}");
+                                            for cell in week {
+                                                match cell {
+                                                    CalendarGridCell::Current(d) => {
+                                                        sig.push('|');
+                                                        sig.push_str(&d.date);
+                                                        if let Some(first) = d.items.first() {
+                                                            sig.push(':');
+                                                            sig.push_str(&first.title);
+                                                        }
+                                                    }
+                                                    CalendarGridCell::Adjacent { date, .. } => {
+                                                        sig.push('|');
+                                                        sig.push_str(date);
+                                                    }
+                                                }
+                                            }
+                                            sig
+                                        },
+                                        move |row, _| {
+                                            let (_, week) = row.get();
+                                            view()
+                                                .flex_row()
+                                                .gap(px(SP_1))
+                                                .children(
+                                                    week.into_iter()
+                                                        .map(|cell| calendar_cell_view(s, cell)),
+                                                )
+                                        },
+                                    )),
                             )
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .px(px(18.0))
+                                    .px(px(PAGE_X))
                                     .child(
                                         text(move || {
                                             if let Some(day) = calendar_selected_day(s) {
-                                                let sd = calendar_day_short_date(&day);
-                                                let today_tag =
-                                                    if day.is_today { "（今天）" } else { "" };
-                                                format!("{sd} · {}{today_tag}", day.label)
+                                                let sd = calendar_day_short_date_loc(l, &day);
+                                                let wd = weekday_label(l, day.weekday);
+                                                let today_tag = if day.is_today {
+                                                    tr(l, "（今天）", " (Today)")
+                                                } else {
+                                                    ""
+                                                };
+                                                format!("{sd} · {wd}{today_tag}")
                                             } else {
-                                                String::from("当日更新")
+                                                tr(l, "当日更新", "Releases").to_string()
                                             }
                                         })
-                                        .text_size(px(13.0))
+                                        .text_size(px(TEXT_MD))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT)),
+                                        .text_color(rgb(p.text_primary)),
                                     )
                                     .child(
                                         text(move || {
@@ -4715,13 +4859,17 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 .map(|d| d.items.len())
                                                 .unwrap_or(0);
                                             if count > 0 {
-                                                format!("共 {count} 部")
+                                                if l == Locale::En {
+                                                    format!("{count} titles")
+                                                } else {
+                                                    format!("共 {count} 部")
+                                                }
                                             } else {
                                                 String::new()
                                             }
                                         })
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(MUTED)),
+                                        .text_size(px(TEXT_SM))
+                                        .text_color(rgb(p.text_muted)),
                                     ),
                             )
                             .child(when(
@@ -4731,18 +4879,14 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         .unwrap_or(true)
                                 },
                                 move || {
-                                    glass_surface(
-                                        view()
-                                            .mx(px(18.0))
-                                            .py(px(16.0))
-                                            .items_center()
-                                            .rounded(px(16.0)),
-                                    )
-                                    .child(
-                                        text("当天无更新")
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(SUBTLE)),
-                                    )
+                                    surface_card(dk, SurfaceKind::Glass, RAD_LG, SP_4)
+                                        .mx(px(PAGE_X))
+                                        .items_center()
+                                        .child(
+                                            text(tr(l, "当天无更新", "No releases on this day"))
+                                                .text_size(px(TEXT_SM))
+                                                .text_color(rgb(p.text_muted)),
+                                        )
                                 },
                             ))
                             .child(when(
@@ -4756,12 +4900,12 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         .horizontal()
                                         .scrollbar(false)
                                         .w_full()
-                                        .h(px(214.0))
+                                        .h(px(220.0))
                                         .child(
                                             view()
                                                 .flex_row()
-                                                .gap(px(10.0))
-                                                .px(px(18.0))
+                                                .gap(px(SP_3))
+                                                .px(px(PAGE_X))
                                                 .child(each(
                                                     move || {
                                                         calendar_selected_day(s)
@@ -4789,18 +4933,18 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                             .child(when(
                                 move || calendar_timeline_columns(s).is_empty(),
                                 move || {
-                                    glass_surface(
-                                        view()
-                                            .mx(px(18.0))
-                                            .py(px(18.0))
-                                            .items_center()
-                                            .rounded(px(16.0)),
-                                    )
-                                    .child(
-                                        text("本月暂无排期影视，可切换月份查看")
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(MUTED)),
-                                    )
+                                    surface_card(dk, SurfaceKind::Glass, RAD_LG, SP_5)
+                                        .mx(px(PAGE_X))
+                                        .items_center()
+                                        .child(
+                                            text(tr(
+                                                l,
+                                                "本月暂无排期影视，可切换月份查看",
+                                                "No scheduled releases this month. Switch months to browse.",
+                                            ))
+                                            .text_size(px(TEXT_SM))
+                                            .text_color(rgb(p.text_muted)),
+                                        )
                                 },
                             ))
                             .child(when(
@@ -4811,7 +4955,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                         .horizontal()
                                         .scrollbar(false)
                                         .w_full()
-                                        .h(px(TIMELINE_COLUMN_HEIGHT + 8.0))
+                                        .h(px(TIMELINE_COLUMN_HEIGHT + SP_2))
                                         .on_scroll(move |ev: &ScrollEvent| {
                                             let offset_x = ev.offset.x.0.max(0.0);
                                             if (offset_x - s.calendar_timeline_scroll_x.get()).abs()
@@ -4842,7 +4986,6 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 }
                                             }
 
-                                            // Bidirectional auto-load when approaching either end.
                                             if offset_x <= 420.0
                                                 && !s.calendar_timeline_loading_prev.get()
                                             {
@@ -4862,7 +5005,7 @@ fn home_calendar_section(s: State) -> impl IntoElement {
                                                 .flex_row()
                                                 .items_stretch()
                                                 .gap(px(TIMELINE_COLUMN_GAP))
-                                                .px(px(18.0))
+                                                .px(px(PAGE_X))
                                                 .child(each(
                                                     move || calendar_timeline_columns(s),
                                                     |day| {
@@ -4899,25 +5042,27 @@ fn home_category_rail(
     title: &'static str,
     items: Signal<Vec<Candidate>>,
 ) -> impl IntoElement {
+    let p = pal(s);
+    let l = loc(s);
     view().child(when(
         move || !items.get().is_empty(),
         move || {
             view()
-                .pb(px(18.0))
-                .gap(px(10.0))
+                .pb(px(SP_5))
+                .gap(px(SP_3))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(18.0))
+                        .px(px(PAGE_X))
                         .child(
                             text(title)
-                                .text_size(px(18.0))
+                                .text_size(px(TEXT_XL))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT)),
+                                .text_color(rgb(p.text_primary)),
                         )
-                        .child(chevron_pill("全部", move || {
+                        .child(chevron_pill(s, tr(l, "全部", "All"), move || {
                             open_category_more(s, category)
                         })),
                 )
@@ -4926,12 +5071,12 @@ fn home_category_rail(
                         .horizontal()
                         .scrollbar(false)
                         .w_full()
-                        .h(px(210.0))
+                        .h(px(220.0))
                         .child(
                             view()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .px(px(18.0))
+                                .gap(px(SP_3))
+                                .px(px(PAGE_X))
                                 .child(each(
                                     move || items.get().into_iter().take(10).collect::<Vec<_>>(),
                                     move |item| format!("{category}|{}", candidate_key(item)),
@@ -4944,97 +5089,64 @@ fn home_category_rail(
 }
 
 fn home_screen(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
     view()
         .flex_1()
         .child(page_header(
             s,
-            "热门影视",
+            tr(l, "热门影视", "Discover"),
             move || {
                 if s.home_loading.get() && !s.home_loaded.get() {
-                    String::from("正在同步追剧日历与榜单…")
+                    tr(l, "正在同步追剧日历与榜单…", "Syncing schedule & trending…").to_string()
                 } else {
-                    String::from("追剧日历 · 发现热门电影与剧集")
+                    tr(l, "追剧日历 · 发现热门电影与剧集", "Schedule · Trending movies & series")
+                        .to_string()
                 }
             },
             move || load_home_all(s, true),
         ))
-        .child(error_banner(s.home_error, move || load_home_all(s, true)))
-        .child(isolated(when(
-            move || {
-                s.home_loading.get()
-                    && s.home_all.get().is_empty()
-                    && calendar_effective_days(s).is_empty()
-            },
-            move || loading_hint("正在获取热门影视…"),
-        )))
+        .child(error_banner(s, s.home_error, move || load_home_all(s, true)))
         .child(
             scroll().flex_1().child(
                 view()
-                    .pt(px(4.0))
-                    .pb(px(102.0))
+                    .pt(px(SP_1))
+                    .pb(px(DOCK_CLEARANCE))
+                    .child(isolated(when(
+                        move || {
+                            s.home_loading.get()
+                                && s.home_all.get().is_empty()
+                                && calendar_effective_days(s).is_empty()
+                        },
+                        move || {
+                            view()
+                                .px(px(PAGE_X))
+                                .gap(px(SP_5))
+                                .child(skeleton_home_rail(dk))
+                                .child(skeleton_home_rail(dk))
+                        },
+                    )))
                     .child(isolated(when(
                         move || s.home_unsupported.get(),
                         move || {
-                            glass_surface(
-                                view()
-                                    .mx(px(18.0))
-                                    .gap(px(12.0))
-                                    .rounded(px(20.0))
-                                    .p(px(18.0)),
-                            )
-                            .child(
-                                text("服务端插件待升级")
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT)),
-                            )
-                            .child(
-                                text("更新 MoviePilot 里的「公众号订阅」插件到 v1.0.6 及以上版本后，首页将自动展示追剧日历与热门影视。")
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(rgb(MUTED)),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(
-                                        glass_primary_pill(
-                                            view()
-                                                .h(px(36.0))
-                                                .px(px(16.0))
-                                                .items_center()
-                                                .justify_center(),
-                                        )
-                                        .active(|style| style.opacity(0.8))
-                                        .on_press(move || open_search(s))
-                                        .child(
-                                            text("去搜索订阅")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xffffff)),
-                                        ),
-                                    )
-                                    .child(
-                                        glass_secondary_pill(
-                                            view()
-                                                .h(px(36.0))
-                                                .px(px(16.0))
-                                                .items_center()
-                                                .justify_center(),
-                                        )
-                                        .active(|style| style.opacity(0.75))
-                                        .on_press(move || {
-                                            switch_main_tab(s, Tab::Subscriptions)
-                                        })
-                                        .child(
-                                            text("查看订阅")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT)),
-                                        ),
-                                    ),
-                            )
+                            view().px(px(PAGE_X)).pb(px(SP_4)).child(empty_state_card(
+                                dk,
+                                DuotoneIcon::Upgrade,
+                                tr(l, "服务端插件待升级", "Plugin Upgrade Required"),
+                                tr(
+                                    l,
+                                    "更新 MoviePilot 里的「公众号订阅」插件到 v1.0.6 及以上版本后，首页将自动展示放送日历与热门影视。",
+                                    "Upgrade WechatSubscribe plugin to v1.0.6+ to enable the Broadcast Calendar and Discover rails.",
+                                ),
+                                Some((
+                                    tr(l, "去搜索订阅", "Search & Subscribe").to_string(),
+                                    Box::new(move || open_search(s)),
+                                )),
+                                Some((
+                                    tr(l, "查看订阅", "Subscriptions").to_string(),
+                                    Box::new(move || switch_main_tab(s, Tab::Subscriptions)),
+                                )),
+                            ))
                         },
                     )))
                     .child(isolated(when(
@@ -5050,18 +5162,51 @@ fn home_screen(s: State) -> impl IntoElement {
                                 && s.home_error.get().trim().is_empty()
                         },
                         move || {
-                            empty_state(
-                                "🔥",
-                                "暂无热门影视数据",
-                                "可点击右上角刷新重试，或直接搜索片名订阅。",
-                            )
+                            view().px(px(PAGE_X)).pb(px(SP_4)).child(empty_state_card(
+                                dk,
+                                DuotoneIcon::Flame,
+                                tr(l, "暂无热门影视数据", "Nothing Trending Yet"),
+                                tr(
+                                    l,
+                                    "可点击刷新重新拉取，或直接搜索片名订阅。",
+                                    "Refresh to try again, or search directly to subscribe.",
+                                ),
+                                Some((
+                                    tr(l, "去搜索", "Search").to_string(),
+                                    Box::new(move || open_search(s)),
+                                )),
+                                Some((
+                                    tr(l, "刷新重试", "Refresh").to_string(),
+                                    Box::new(move || load_home_all(s, true)),
+                                )),
+                            ))
                         },
                     )))
                     .child(home_calendar_section(s))
-                    .child(home_category_rail(s, "all", "流行趋势", s.home_all))
-                    .child(home_category_rail(s, "movie", "热门电影", s.home_movie))
-                    .child(home_category_rail(s, "tv", "热门剧集", s.home_tv))
-                    .child(home_category_rail(s, "showing", "正在热映", s.home_showing)),
+                    .child(home_category_rail(
+                        s,
+                        "all",
+                        localize_category_title(l, "all"),
+                        s.home_all,
+                    ))
+                    .child(home_category_rail(
+                        s,
+                        "movie",
+                        localize_category_title(l, "movie"),
+                        s.home_movie,
+                    ))
+                    .child(home_category_rail(
+                        s,
+                        "tv",
+                        localize_category_title(l, "tv"),
+                        s.home_tv,
+                    ))
+                    .child(home_category_rail(
+                        s,
+                        "showing",
+                        localize_category_title(l, "showing"),
+                        s.home_showing,
+                    )),
             ),
         )
 }
@@ -5069,47 +5214,54 @@ fn home_screen(s: State) -> impl IntoElement {
 // ---------- Category "全部" Paginated Grid screen ----------
 
 fn category_more_screen(s: State) -> impl IntoElement {
-    glass_canvas(view().flex_1())
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    view()
+        .flex_1()
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
-                .px(px(18.0))
-                .pt(px(16.0))
-                .pb(px(10.0))
-                .child(header_icon_button("asset:/icons/chevron-left.png", move || {
+                .gap(px(SP_3))
+                .px(px(PAGE_X))
+                .pt(px(SP_4))
+                .pb(px(SP_3))
+                .child(header_kubai_button(s, IconName::ChevronLeft, move || {
                     pop_subpage(s)
                 }))
                 .child(
                     view()
                         .flex_1()
-                        .gap(px(3.0))
+                        .gap(px(SP_1))
                         .child(
-                            text(move || trending_category_label(&s.more_category.get()))
-                                .text_size(px(22.0))
+                            text(move || trending_category_label(s, &s.more_category.get()))
+                                .text_size(px(TEXT_XL))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT)),
+                                .text_color(rgb(p.text_primary)),
                         )
                         .child(
-                            text(move || format!("已加载 {} 部", s.more_items.get().len()))
-                                .number_of_lines(1u32)
-                                .text_size(px(12.0))
-                                .text_color(rgb(MUTED)),
+                            text(move || {
+                                let n = s.more_items.get().len();
+                                if l == Locale::En {
+                                    format!("{n} titles loaded")
+                                } else {
+                                    format!("已加载 {n} 部")
+                                }
+                            })
+                            .number_of_lines(1u32)
+                            .text_size(px(TEXT_SM))
+                            .text_color(rgb(p.text_muted)),
                         ),
                 )
-                .child(refresh_icon_button(move || {
+                .child(refresh_icon_button(s, move || {
                     load_category_more_page(s, s.more_category.get(), 1, false, true);
                 })),
         )
-        .child(error_banner(s.more_error, move || {
+        .child(error_banner(s, s.more_error, move || {
             load_category_more_page(s, s.more_category.get(), 1, false, true);
         }))
-        .child(isolated(when(
-            move || s.more_loading.get() && s.more_items.get().is_empty(),
-            move || loading_hint("正在加载分类内容…"),
-        )))
         .child(
             scroll()
                 .flex_1()
@@ -5123,124 +5275,162 @@ fn category_more_screen(s: State) -> impl IntoElement {
                     }
                 })
                 .child(
-                view()
-                    .px(px(16.0))
-                    .pb(px(102.0))
-                    .gap(px(16.0))
-                    .child(isolated(when(
-                        move || {
-                            !s.more_loading.get()
-                                && s.more_items.get().is_empty()
-                                && s.more_error.get().trim().is_empty()
-                        },
-                        move || empty_state("🎬", "暂无内容", "点击右上角刷新重试。"),
-                    )))
-                    .child(view().gap(px(16.0)).child(each(
-                        move || three_col_rows(s.more_items.get()),
-                        |row| three_col_key(row, candidate_key),
-                        move |row, _| {
-                            let (first, second, third) = row.get();
-                            view()
-                                .flex_row()
-                                .gap(px(10.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(trending_grid_card(s, first)),
+                    view()
+                        .px(px(PAGE_X))
+                        .pb(px(DOCK_CLEARANCE))
+                        .gap(px(SP_4))
+                        .child(isolated(when(
+                            move || s.more_loading.get() && s.more_items.get().is_empty(),
+                            move || skeleton_poster_grid(dk, 3),
+                        )))
+                        .child(isolated(when(
+                            move || {
+                                !s.more_loading.get()
+                                    && s.more_items.get().is_empty()
+                                    && s.more_error.get().trim().is_empty()
+                            },
+                            move || {
+                                empty_state_card(
+                                    dk,
+                                    DuotoneIcon::Clapperboard,
+                                    tr(l, "暂无内容", "No Titles Available"),
+                                    tr(
+                                        l,
+                                        "当前分类还没有可展示的数据，可以刷新重试。",
+                                        "Nothing to show in this category yet. Refresh to retry.",
+                                    ),
+                                    Some((
+                                        tr(l, "刷新重试", "Refresh").to_string(),
+                                        Box::new(move || {
+                                            load_category_more_page(
+                                                s,
+                                                s.more_category.get(),
+                                                1,
+                                                false,
+                                                true,
+                                            );
+                                        }),
+                                    )),
+                                    None,
                                 )
-                                .child(match second {
-                                    Some(item) => view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(trending_grid_card(s, item)),
-                                    None => view().flex_1().min_w(px(0.0)),
-                                })
-                                .child(match third {
-                                    Some(item) => view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(trending_grid_card(s, item)),
-                                    None => view().flex_1().min_w(px(0.0)),
-                                })
-                        },
-                    )))
-                    .child(load_more_footer(
-                        s.more_has_more,
-                        s.more_loading,
-                        move || s.more_items.get().len(),
-                        move || {
-                            let next_page = s.more_page.get() + 1;
-                            load_category_more_page(s, s.more_category.get(), next_page, true, false);
-                        },
-                    )),
-            ),
+                            },
+                        )))
+                        .child(view().gap(px(SP_4)).child(each(
+                            move || three_col_rows(s.more_items.get()),
+                            |row| three_col_key(row, candidate_key),
+                            move |row, _| {
+                                let (first, second, third) = row.get();
+                                view()
+                                    .flex_row()
+                                    .gap(px(SP_3))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(trending_grid_card(s, first)),
+                                    )
+                                    .child(match second {
+                                        Some(item) => view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(trending_grid_card(s, item)),
+                                        None => view().flex_1().min_w(px(0.0)),
+                                    })
+                                    .child(match third {
+                                        Some(item) => view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(trending_grid_card(s, item)),
+                                        None => view().flex_1().min_w(px(0.0)),
+                                    })
+                            },
+                        )))
+                        .child(load_more_footer(
+                            s,
+                            s.more_has_more,
+                            s.more_loading,
+                            move || s.more_items.get().len(),
+                            move || {
+                                let next_page = s.more_page.get() + 1;
+                                load_category_more_page(
+                                    s,
+                                    s.more_category.get(),
+                                    next_page,
+                                    true,
+                                    false,
+                                );
+                            },
+                        )),
+                ),
         )
 }
 
 fn trending_grid_card(s: State, candidate: Candidate) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     let mut meta_parts: Vec<String> = Vec::new();
     if !candidate.year.trim().is_empty() {
         meta_parts.push(candidate.year.clone());
     }
-    let media_label = localize_media_type(&candidate.media_type);
+    let media_label = i18n::localize_media_type(l, &candidate.media_type);
     if !media_label.is_empty() && media_label != "未知" {
         meta_parts.push(media_label);
     }
     let meta = meta_parts.join(" · ");
-    let score = vote_short(candidate.vote);
+    let vote_val = vote_positive(candidate.vote);
 
     let cand_for_press = candidate.clone();
     let cand_for_sub = candidate.clone();
 
     let mut poster_wrap = view()
         .relative()
-        .child(grid_poster(candidate.poster.as_deref(), &candidate.title))
+        .child(grid_poster(dk, candidate.poster.as_deref(), &candidate.title))
         .child(when(
             move || is_candidate_subscribed(s, &cand_for_sub),
             move || {
                 view()
                     .absolute()
-                    .top(px(5.0))
-                    .left(px(5.0))
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(rgb(ACCENT))
+                    .top(px(SP_2))
+                    .left(px(SP_2))
+                    .px(px(SP_2))
+                    .py(px(SP_1))
+                    .rounded(px(inner_radius(RAD_MD, SP_2)))
+                    .bg(rgb(p.accent_strong))
                     .child(
-                        text("已订")
-                            .text_size(px(10.0))
+                        text(tr(l, "已订", "Sub"))
+                            .text_size(px(TEXT_XS))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff)),
+                            .text_color(rgb(p.text_on_accent)),
                     )
             },
         ));
-    if !score.is_empty() {
-        poster_wrap = poster_wrap.child(poster_score_badge(score));
+    if let Some(v) = vote_val {
+        poster_wrap = poster_wrap.child(poster_score_badge(dk, v));
     }
 
     view()
-        .gap(px(6.0))
+        .gap(px(SP_2))
         .active(|style| style.opacity(0.8))
         .on_press(move || open_candidate_detail(s, cand_for_press.clone()))
         .child(poster_wrap)
         .child(
             view()
-                .gap(px(2.0))
+                .gap(px(SP_1))
                 .child(
                     text(candidate.title.clone())
-                        .number_of_lines(1u32)
-                        .text_size(px(13.0))
-                        .line_height(px(17.0))
+                        .number_of_lines(2u32)
+                        .text_size(px(TEXT_MD))
+                        .line_height(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT)),
+                        .text_color(rgb(p.text_primary)),
                 )
                 .child(
                     text(meta)
                         .number_of_lines(1u32)
-                        .text_size(px(11.0))
+                        .text_size(px(TEXT_XS))
                         .line_height(px(15.0))
-                        .text_color(rgb(MUTED)),
+                        .text_color(rgb(p.text_muted)),
                 ),
         )
 }
@@ -5503,29 +5693,28 @@ fn submit_detail_subscribe(s: State) {
 }
 
 fn detail_hero_icon_button(
-    asset_uri: &'static str,
+    icon: IconName,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
-        .w(px(36.0))
-        .h(px(36.0))
+        .w(px(SP_10))
+        .h(px(SP_10))
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(999.0))
+        .rounded(px(RAD_PILL))
         .border_1()
         .border_color(rgba(0xffffff36))
-        .bg(rgba(0x1419237a))
+        .bg(rgba(0x14192388))
         .backdrop_blur(px(12.0))
         .backdrop_saturate(1.4)
         .shadow_sm()
+        .active(|style| style.opacity(0.75))
         .on_press(on_press)
-        .child(icon_img(asset_uri, 18.0))
+        .child(kubai_icon(icon, 18.0, IconTone::OnSolid, true))
 }
 
-
-
-fn copy_external_link(url: &str, toast: &str) {
+fn copy_external_link(s: State, url: &str, toast: &str) {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return;
@@ -5536,6 +5725,7 @@ fn copy_external_link(url: &str, toast: &str) {
     })
     .to_string();
     let _ = Storage::set_item("__nsh_clipboard__", payload);
+    show_toast(s, ToastTone::Success, toast);
 }
 
 fn imdb_external_url(imdb_id: &str) -> String {
@@ -5617,14 +5807,16 @@ fn detail_screen(s: State) -> impl IntoElement {
         }
     });
 
+    let l = loc(s);
+
     view()
         .flex_1()
         .bg(rgb(DETAIL_BG))
         .child(
             scroll().flex_1().child(
                 view()
-                    .pb(px(108.0))
-                    .gap(px(18.0))
+                    .pb(px(DOCK_CLEARANCE))
+                    .gap(px(SP_4))
                     // 1. Full-bleed Immersive Hero Backdrop + Floating Controls + Centered Title & Actions
                     .child(
                         view()
@@ -5700,18 +5892,18 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     .child(
                                         view()
                                             .absolute()
-                                            .top(px(14.0))
-                                            .left(px(16.0))
-                                            .right(px(16.0))
+                                            .top(px(SP_4))
+                                            .left(px(PAGE_X))
+                                            .right(px(PAGE_X))
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
                                             .child(detail_hero_icon_button(
-                                                "asset:/icons/chevron-left-white.png",
+                                                IconName::ChevronLeft,
                                                 move || pop_subpage(s),
                                             ))
                                             .child(detail_hero_icon_button(
-                                                "asset:/icons/refresh-white.png",
+                                                IconName::Refresh,
                                                 move || {
                                                     if let Some(target) = s.detail_target.get() {
                                                         let next_seq =
@@ -5736,16 +5928,16 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     .child(
                                         view()
                                             .absolute()
-                                            .left(px(18.0))
-                                            .right(px(18.0))
-                                            .bottom(px(12.0))
+                                            .left(px(PAGE_X))
+                                            .right(px(PAGE_X))
+                                            .bottom(px(SP_3))
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SP_2))
                                             .child(
                                                 text(move || resolve_detail(s).title)
                                                     .number_of_lines(2u32)
                                                     .text_center()
-                                                    .text_size(px(24.0))
+                                                    .text_size(px(TEXT_2XL))
                                                     .line_height(px(30.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0xffffff)),
@@ -5761,18 +5953,18 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     text(move || resolve_detail(s).original_title)
                                                         .number_of_lines(1u32)
                                                         .text_center()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(TEXT_SM))
                                                         .text_color(rgba(0xffffffa8))
                                                 },
                                             ))
-                                            // Pipe-separated metadata line: ★ 8.9 | 2023-09-29 | Madhouse | 动画, 奇幻
+                                            // Pipe-separated metadata line with Kubai Star icon
                                             .child(
                                                 view()
                                                     .flex_row()
                                                     .flex_wrap()
                                                     .items_center()
                                                     .justify_center()
-                                                    .gap(px(6.0))
+                                                    .gap(px(SP_2))
                                                     .child(when(
                                                         move || {
                                                             resolve_detail(s)
@@ -5780,12 +5972,28 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 .is_some_and(|v| v > 0.0)
                                                         },
                                                         move || {
-                                                            text(move || {
-                                                                vote_text(resolve_detail(s).vote)
-                                                            })
-                                                            .text_size(px(12.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(rgb(0xfbbf24))
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(SP_1))
+                                                                .child(kubai_icon_filled(
+                                                                    IconName::Star,
+                                                                    12.0,
+                                                                    IconTone::Amber,
+                                                                    true,
+                                                                ))
+                                                                .child(
+                                                                    text(move || {
+                                                                        vote_positive(
+                                                                            resolve_detail(s).vote,
+                                                                        )
+                                                                        .map(|v| format!("{v:.1}"))
+                                                                        .unwrap_or_default()
+                                                                    })
+                                                                    .text_size(px(TEXT_SM))
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(rgb(0xfbbf24)),
+                                                                )
                                                         },
                                                     ))
                                                     .child(
@@ -5830,7 +6038,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         })
                                                         .number_of_lines(1u32)
                                                         .text_center()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(TEXT_SM))
                                                         .text_color(rgba(0xffffffd8)),
                                                     ),
                                             )
@@ -5844,17 +6052,23 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                             .number_of_seasons
                                                             .filter(|v| *v > 0)
                                                         {
-                                                            parts.push(format!("共 {sc} 季"));
+                                                            parts.push(match l {
+                                                                Locale::Zh => format!("共 {sc} 季"),
+                                                                Locale::En => format!("{sc} Seasons"),
+                                                            });
                                                         }
                                                         if let Some(ep) = info
                                                             .number_of_episodes
                                                             .filter(|v| *v > 0)
                                                         {
-                                                            parts.push(format!("{ep} 集"));
+                                                            parts.push(match l {
+                                                                Locale::Zh => format!("{ep} 集"),
+                                                                Locale::En => format!("{ep} Eps"),
+                                                            });
                                                         }
                                                     } else {
                                                         let label =
-                                                            localize_media_type(&info.media_type);
+                                                            localize_media_type(l, &info.media_type);
                                                         if !label.is_empty() && label != "未知" {
                                                             parts.push(label);
                                                         }
@@ -5862,20 +6076,28 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     if let Some(rt) =
                                                         info.runtime.filter(|v| *v > 0)
                                                     {
-                                                        parts.push(format!("{rt} 分钟"));
+                                                        parts.push(match l {
+                                                            Locale::Zh => format!("{rt} 分钟"),
+                                                            Locale::En => format!("{rt} min"),
+                                                        });
                                                     }
                                                     if !info.status.trim().is_empty() {
                                                         parts.push(info.status);
                                                     }
                                                     if parts.is_empty() && s.detail_loading.get() {
-                                                        String::from("正在获取完整资料…")
+                                                        tr(
+                                                            l,
+                                                            "正在获取完整资料…",
+                                                            "Loading details…",
+                                                        )
+                                                        .to_owned()
                                                     } else {
                                                         parts.join(" · ")
                                                     }
                                                 })
                                                 .number_of_lines(1u32)
                                                 .text_center()
-                                                .text_size(px(12.0))
+                                                .text_size(px(TEXT_SM))
                                                 .text_color(rgba(0xffffffa8)),
                                             )
                                             .child(when(
@@ -5886,32 +6108,19 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                 },
                                                 move || {
                                                     view()
-                                                        .mt(px(2.0))
                                                         .flex_row()
                                                         .flex_wrap()
                                                         .items_center()
                                                         .justify_center()
-                                                        .gap(px(6.0))
+                                                        .gap(px(SP_2))
                                                         .child(when(
                                                             move || resolve_detail(s).in_library,
                                                             move || {
-                                                                view()
-                                                                    .px(px(10.0))
-                                                                    .py(px(3.0))
-                                                                    .rounded(px(999.0))
-                                                                    .bg(rgba(0x10b98138))
-                                                                    .border_1()
-                                                                    .border_color(rgba(0x34d39966))
-                                                                    .child(
-                                                                        text("已入库")
-                                                                            .text_size(px(11.0))
-                                                                            .font_weight(
-                                                                                FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(rgb(
-                                                                                0x6ee7b7,
-                                                                            )),
-                                                                    )
+                                                                status_badge(
+                                                                    true,
+                                                                    tr(l, "已入库", "In Library"),
+                                                                    BadgeTone::Accent,
+                                                                )
                                                             },
                                                         ))
                                                         .child(when(
@@ -5922,25 +6131,11 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                     .is_empty()
                                                             },
                                                             move || {
-                                                                view()
-                                                                    .px(px(10.0))
-                                                                    .py(px(3.0))
-                                                                    .rounded(px(999.0))
-                                                                    .bg(rgba(0x10b98126))
-                                                                    .border_1()
-                                                                    .border_color(rgba(0x34d39948))
-                                                                    .child(
-                                                                        text(move || {
-                                                                            resolve_detail(s)
-                                                                                .context_badge
-                                                                        })
-                                                                        .number_of_lines(1u32)
-                                                                        .text_size(px(11.0))
-                                                                        .font_weight(
-                                                                            FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(rgb(0x6ee7b7)),
-                                                                    )
+                                                                status_badge(
+                                                                    true,
+                                                                    resolve_detail(s).context_badge,
+                                                                    BadgeTone::Info,
+                                                                )
                                                             },
                                                         ))
                                                 },
@@ -5948,27 +6143,27 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     ),
                             ),
                     )
-                    // 2. Centered Primary Wide Action Pill + Centered Secondary Action Row (modeled on IMG_1847)
+                    // 2. Centered Primary Wide Action Pill + Centered Secondary Action Row
                     .child(
                         view()
-                            .px(px(18.0))
+                            .px(px(PAGE_X))
                             .items_center()
-                            .gap(px(12.0))
-                            .child(error_banner(s.detail_error, move || {
+                            .gap(px(SP_3))
+                            .child(error_banner(s, s.detail_error, move || {
                                 if let Some(target) = s.detail_target.get() {
                                     let next_seq = s.detail_req_seq.get().wrapping_add(1);
                                     s.detail_req_seq.set(next_seq);
                                     fetch_detail_for_current(s, target, next_seq, None);
                                 }
                             }))
-                            // Wide centered primary Liquid Glass CTA pill (unified with Login & Search CTAs)
+                            // Wide centered primary Liquid Glass CTA pill
                             .child(
                                 view()
                                     .w(px(268.0))
-                                    .h(px(46.0))
+                                    .h(px(SP_11))
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(999.0))
+                                    .rounded(px(RAD_PILL))
                                     .border_1()
                                     .border_color(move || {
                                         let info = resolve_detail(s);
@@ -6017,13 +6212,14 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     .child(
                                         text(move || {
                                             if s.detail_sub_busy.get() {
-                                                return String::from("提交中…");
+                                                return tr(l, "提交中…", "Saving…").to_owned();
                                             }
                                             let info = resolve_detail(s);
                                             let can_sub = !info.media_id.trim().is_empty()
                                                 && !info.media_source.trim().is_empty();
                                             if !can_sub {
-                                                return String::from("搜片订阅");
+                                                return tr(l, "搜片订阅", "Search & Subscribe")
+                                                    .to_owned();
                                             }
                                             let multi = detail_is_tv(&info)
                                                 && detail_season_numbers(&info).len() > 1;
@@ -6038,21 +6234,32 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             if multi {
                                                 let sn = s.detail_season.get().max(1);
                                                 if my_sub {
-                                                    format!("第 {sn} 季已订阅")
+                                                    match l {
+                                                        Locale::Zh => format!("第 {sn} 季已订阅"),
+                                                        Locale::En => format!("S{sn} Subscribed"),
+                                                    }
                                                 } else if global_sub {
-                                                    format!("第 {sn} 季加入我的订阅")
+                                                    match l {
+                                                        Locale::Zh => {
+                                                            format!("第 {sn} 季加入我的订阅")
+                                                        }
+                                                        Locale::En => format!("Add S{sn} to Mine"),
+                                                    }
                                                 } else {
-                                                    format!("订阅第 {sn} 季")
+                                                    match l {
+                                                        Locale::Zh => format!("订阅第 {sn} 季"),
+                                                        Locale::En => format!("Subscribe S{sn}"),
+                                                    }
                                                 }
                                             } else if my_sub {
-                                                String::from("已订阅")
+                                                tr(l, "已订阅", "Subscribed").to_owned()
                                             } else if global_sub {
-                                                String::from("加入我的订阅")
+                                                tr(l, "加入我的订阅", "Add to Mine").to_owned()
                                             } else {
-                                                String::from("订阅")
+                                                tr(l, "订阅", "Subscribe").to_owned()
                                             }
                                         })
-                                        .text_size(px(15.0))
+                                        .text_size(px(TEXT_BASE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || {
                                             let info = resolve_detail(s);
@@ -6089,17 +6296,21 @@ fn detail_screen(s: State) -> impl IntoElement {
                                 },
                                 move || {
                                     view()
-                                        .px(px(12.0))
-                                        .py(px(4.0))
-                                        .rounded(px(999.0))
+                                        .px(px(SP_3))
+                                        .py(px(SP_1))
+                                        .rounded(px(RAD_PILL))
                                         .border_1()
                                         .border_color(rgba(0x38bdf844))
                                         .bg(rgba(0x38bdf81c))
                                         .child(
-                                            text("全站追更中 · 点击加入我的订阅列表")
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(0xbae6fd)),
+                                            text(tr(
+                                                l,
+                                                "全站追更中 · 点击加入我的订阅列表",
+                                                "Tracked site-wide · Tap to add to your list",
+                                            ))
+                                            .text_size(px(TEXT_XS))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xbae6fd)),
                                         )
                                 },
                             ))
@@ -6109,7 +6320,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(12.0))
+                                    .gap(px(SP_3))
                                     .child(when(
                                         move || {
                                             let info = resolve_detail(s);
@@ -6119,13 +6330,12 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         move || {
                                             view()
                                                 .h(px(36.0))
-                                                .pl(px(15.0))
-                                                .pr(px(11.0))
+                                                .px(px(SP_4))
                                                 .flex_row()
                                                 .items_center()
                                                 .justify_center()
-                                                .gap(px(4.0))
-                                                .rounded(px(999.0))
+                                                .gap(px(SP_1))
+                                                .rounded(px(RAD_PILL))
                                                 .border_1()
                                                 .border_color(move || {
                                                     if season_drawer.get() {
@@ -6141,36 +6351,41 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         rgba(0xffffff18)
                                                     }
                                                 })
+                                                .active(|style| style.opacity(0.75))
                                                 .on_press(move || {
                                                     season_drawer.set(!season_drawer.get());
                                                 })
                                                 .child(
                                                     text(move || {
                                                         if season_drawer.get() {
-                                                            String::from("收起选季")
+                                                            tr(l, "收起选季", "Hide").to_owned()
                                                         } else {
-                                                            String::from("选季")
+                                                            tr(l, "选季", "Seasons").to_owned()
                                                         }
                                                     })
-                                                    .text_size(px(12.0))
+                                                    .text_size(px(TEXT_SM))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(0xffffff)),
                                                 )
                                                 .child(when(
                                                     move || season_drawer.get(),
                                                     move || {
-                                                        icon_img(
-                                                            "asset:/icons/chevron-up-white.png",
-                                                            12.0,
+                                                        kubai_icon(
+                                                            IconName::ChevronUp,
+                                                            13.0,
+                                                            IconTone::OnSolid,
+                                                            true,
                                                         )
                                                     },
                                                 ))
                                                 .child(when(
                                                     move || !season_drawer.get(),
                                                     move || {
-                                                        icon_img(
-                                                            "asset:/icons/chevron-down-white.png",
-                                                            12.0,
+                                                        kubai_icon(
+                                                            IconName::ChevronDown,
+                                                            13.0,
+                                                            IconTone::OnSolid,
+                                                            true,
                                                         )
                                                     },
                                                 ))
@@ -6180,21 +6395,26 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         glass_dark_pill(
                                             view()
                                                 .h(px(36.0))
-                                                .px(px(16.0))
+                                                .px(px(SP_4))
                                                 .flex_row()
                                                 .items_center()
                                                 .justify_center()
-                                                .gap(px(5.0)),
+                                                .gap(px(SP_2)),
                                         )
                                         .active(|style| style.opacity(0.75))
                                         .on_press(move || {
                                             let title = resolve_detail(s).title;
                                             open_in_search(s, title);
                                         })
-                                        .child(icon_img("asset:/icons/search-white.png", 14.0))
+                                        .child(kubai_icon(
+                                            IconName::Search,
+                                            14.0,
+                                            IconTone::OnSolid,
+                                            true,
+                                        ))
                                         .child(
-                                            text("搜索")
-                                                .text_size(px(12.0))
+                                            text(tr(l, "搜索", "Search"))
+                                                .text_size(px(TEXT_SM))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0xffffff)),
                                         ),
@@ -6210,20 +6430,24 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     glass_dark_card(
                                         view()
                                             .w_full()
-                                            .rounded(px(20.0))
-                                            .p(px(14.0))
-                                            .gap(px(10.0)),
+                                            .rounded(px(RAD_XL))
+                                            .p(px(SP_4))
+                                            .gap(px(SP_3)),
                                     )
                                         .child(
-                                            text("选择季数（同步切换分集与订阅目标）")
-                                                .text_size(px(11.0))
-                                                .text_color(rgba(0xffffff99)),
+                                            text(tr(
+                                                l,
+                                                "选择季数（同步切换分集与订阅目标）",
+                                                "Select a season to switch episodes & subscribe target",
+                                            ))
+                                            .text_size(px(TEXT_XS))
+                                            .text_color(rgba(0xffffff99)),
                                         )
                                         .child(
                                             view()
                                                 .flex_row()
                                                 .flex_wrap()
-                                                .gap(px(7.0))
+                                                .gap(px(SP_2))
                                                 .child(each(
                                                     move || {
                                                         detail_season_numbers(&resolve_detail(s))
@@ -6231,16 +6455,24 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     |num| format!("dseason-{num}"),
                                                     move |num, _| {
                                                         let season_num = num.get();
+                                                        let sn_label = match l {
+                                                            Locale::Zh => {
+                                                                format!("第 {season_num} 季")
+                                                            }
+                                                            Locale::En => format!("S{season_num}"),
+                                                        };
                                                         view()
-                                                            .px(px(11.0))
-                                                            .py(px(5.0))
-                                                            .rounded(px(999.0))
+                                                            .h(px(32.0))
+                                                            .px(px(SP_3))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(px(RAD_PILL))
                                                             .border_1()
                                                             .border_color(move || {
                                                                 if s.detail_season.get()
                                                                     == season_num
                                                                 {
-                                                                    rgb(ACCENT)
+                                                                    rgb(DARK_PALETTE.accent)
                                                                 } else {
                                                                     rgba(0xffffff24)
                                                                 }
@@ -6249,7 +6481,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 if s.detail_season.get()
                                                                     == season_num
                                                                 {
-                                                                    rgb(ACCENT)
+                                                                    rgb(DARK_PALETTE.accent_strong)
                                                                 } else {
                                                                     rgba(0xffffff12)
                                                                 }
@@ -6265,8 +6497,8 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 season_drawer.set(false);
                                                             })
                                                             .child(
-                                                                text(format!("第 {season_num} 季"))
-                                                                    .text_size(px(12.0))
+                                                                text(sn_label)
+                                                                    .text_size(px(TEXT_SM))
                                                                     .font_weight(
                                                                         FontWeight::MEDIUM,
                                                                     )
@@ -6365,12 +6597,11 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         .child(
                                                             glass_dark_pill(
                                                                 view()
-                                                                    .h(px(26.0))
-                                                                    .pl(px(11.0))
-                                                                    .pr(px(8.0))
+                                                                    .h(px(32.0))
+                                                                    .px(px(SP_3))
                                                                     .flex_row()
                                                                     .items_center()
-                                                                    .gap(px(2.0)),
+                                                                    .gap(px(SP_1)),
                                                             )
                                                             .active(|style| style.opacity(0.7))
                                                                 .on_press(move || {
@@ -6381,12 +6612,12 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 .child(
                                                                     text(move || {
                                                                         if synopsis_expanded.get() {
-                                                                            "收起"
+                                                                            tr(l, "收起", "Less")
                                                                         } else {
-                                                                            "展开全部"
+                                                                            tr(l, "展开全部", "More")
                                                                         }
                                                                     })
-                                                                    .text_size(px(11.0))
+                                                                    .text_size(px(TEXT_XS))
                                                                     .font_weight(
                                                                         FontWeight::MEDIUM,
                                                                     )
@@ -6395,9 +6626,11 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 .child(when(
                                                                     move || synopsis_expanded.get(),
                                                                     move || {
-                                                                        icon_img(
-                                                                            "asset:/icons/chevron-up-white.png",
-                                                                            11.0,
+                                                                        kubai_icon(
+                                                                            IconName::ChevronUp,
+                                                                            12.0,
+                                                                            IconTone::OnSolid,
+                                                                            true,
                                                                         )
                                                                     },
                                                                 ))
@@ -6406,9 +6639,11 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                         !synopsis_expanded.get()
                                                                     },
                                                                     move || {
-                                                                        icon_img(
-                                                                            "asset:/icons/chevron-down-white.png",
-                                                                            11.0,
+                                                                        kubai_icon(
+                                                                            IconName::ChevronDown,
+                                                                            12.0,
+                                                                            IconTone::OnSolid,
+                                                                            true,
                                                                         )
                                                                     },
                                                                 )),
@@ -6417,120 +6652,178 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             ))
                                     },
                                 ))
-                                // Ratings, external IDs & genre chips strip (modeled on IMDb/score strip in IMG_1847)
+                                // Ratings, external IDs & genre chips strip
                                 .child(
                                     view()
                                         .flex_row()
                                         .flex_wrap()
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SP_2))
                                         .child(when(
                                             move || {
                                                 resolve_detail(s).vote.is_some_and(|v| v > 0.0)
                                             },
                                             move || {
                                                 view()
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(SP_1))
+                                                    .px(px(SP_2))
+                                                    .py(px(SP_1))
+                                                    .rounded(px(RAD_SM))
                                                     .border_1()
                                                     .border_color(rgba(0xfbbf2438))
                                                     .bg(rgba(0xfbbf2426))
+                                                    .active(|style| style.opacity(0.75))
                                                     .on_press(move || {
                                                         let info = resolve_detail(s);
                                                         if let Some(tid) = effective_tmdb_id(&info) {
                                                             copy_external_link(
+                                                                s,
                                                                 &tmdb_external_url(tid, &info.media_type),
-                                                                "已复制 TMDB 链接，粘贴到浏览器打开",
+                                                                tr(
+                                                                    l,
+                                                                    "已复制 TMDB 链接",
+                                                                    "TMDB link copied",
+                                                                ),
                                                             );
                                                         }
                                                     })
                                                     .child(
                                                         text(move || {
                                                             let info = resolve_detail(s);
-                                                            let score = vote_short(info.vote);
-                                                            let suffix = if effective_tmdb_id(&info).is_some() {
-                                                                " ↗"
-                                                            } else {
-                                                                ""
-                                                            };
+                                                            let score = vote_positive(info.vote)
+                                                                .map(|v| format!("{v:.1}"))
+                                                                .unwrap_or_default();
                                                             if let Some(cnt) =
                                                                 info.vote_count.filter(|c| *c > 0)
                                                             {
-                                                                format!("TMDB {score} · {cnt} 评{suffix}")
+                                                                match l {
+                                                                    Locale::Zh => format!(
+                                                                        "TMDB {score} · {cnt} 评"
+                                                                    ),
+                                                                    Locale::En => format!(
+                                                                        "TMDB {score} · {cnt}"
+                                                                    ),
+                                                                }
                                                             } else {
-                                                                format!("TMDB {score}{suffix}")
+                                                                format!("TMDB {score}")
                                                             }
                                                         })
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(TEXT_XS))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0xfcd34d)),
                                                     )
+                                                    .child(when(
+                                                        move || {
+                                                            effective_tmdb_id(&resolve_detail(s))
+                                                                .is_some()
+                                                        },
+                                                        move || {
+                                                            kubai_icon(
+                                                                IconName::ArrowUpRight,
+                                                                11.0,
+                                                                IconTone::Warning,
+                                                                true,
+                                                            )
+                                                        },
+                                                    ))
                                             },
                                         ))
                                         .child(when(
                                             move || !resolve_detail(s).imdb_id.trim().is_empty(),
                                             move || {
                                                 view()
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(SP_1))
+                                                    .px(px(SP_2))
+                                                    .py(px(SP_1))
+                                                    .rounded(px(RAD_SM))
                                                     .border_1()
                                                     .border_color(rgba(0xf59e0b44))
                                                     .bg(rgba(0xf59e0b26))
+                                                    .active(|style| style.opacity(0.75))
                                                     .on_press(move || {
                                                         let imdb_id = resolve_detail(s).imdb_id;
                                                         if !imdb_id.trim().is_empty() {
                                                             copy_external_link(
+                                                                s,
                                                                 &imdb_external_url(&imdb_id),
-                                                                "已复制 IMDb 链接，粘贴到浏览器打开",
+                                                                tr(
+                                                                    l,
+                                                                    "已复制 IMDb 链接",
+                                                                    "IMDb link copied",
+                                                                ),
                                                             );
                                                         }
                                                     })
                                                     .child(
                                                         text(move || {
                                                             format!(
-                                                                "IMDb {} ↗",
+                                                                "IMDb {}",
                                                                 resolve_detail(s).imdb_id
                                                             )
                                                         })
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(TEXT_XS))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0xfde68a)),
                                                     )
+                                                    .child(kubai_icon(
+                                                        IconName::ArrowUpRight,
+                                                        11.0,
+                                                        IconTone::Warning,
+                                                        true,
+                                                    ))
                                             },
                                         ))
                                         .child(when(
                                             move || !resolve_detail(s).douban_id.trim().is_empty(),
                                             move || {
                                                 view()
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(SP_1))
+                                                    .px(px(SP_2))
+                                                    .py(px(SP_1))
+                                                    .rounded(px(RAD_SM))
                                                     .border_1()
                                                     .border_color(rgba(0x10b98144))
                                                     .bg(rgba(0x10b98126))
+                                                    .active(|style| style.opacity(0.75))
                                                     .on_press(move || {
                                                         let douban_id = resolve_detail(s).douban_id;
                                                         if !douban_id.trim().is_empty() {
                                                             copy_external_link(
+                                                                s,
                                                                 &douban_external_url(&douban_id),
-                                                                "已复制豆瓣链接，粘贴到浏览器打开",
+                                                                tr(
+                                                                    l,
+                                                                    "已复制豆瓣链接",
+                                                                    "Douban link copied",
+                                                                ),
                                                             );
                                                         }
                                                     })
                                                     .child(
                                                         text(move || {
                                                             format!(
-                                                                "豆瓣 {} ↗",
+                                                                "{} {}",
+                                                                tr(l, "豆瓣", "Douban"),
                                                                 resolve_detail(s).douban_id
                                                             )
                                                         })
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(TEXT_XS))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(rgb(0x6ee7b7)),
                                                     )
+                                                    .child(kubai_icon(
+                                                        IconName::ArrowUpRight,
+                                                        11.0,
+                                                        IconTone::Accent,
+                                                        true,
+                                                    ))
                                             },
                                         ))
                                         .child(each(
@@ -6586,19 +6879,29 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     text(move || {
                                                         let info = resolve_detail(s);
                                                         if !info.episodes.is_empty() {
-                                                            format!(
-                                                                "第 {} 季 · {} 集",
-                                                                s.detail_season.get().max(1),
-                                                                info.episodes.len()
-                                                            )
+                                                            let sn = s.detail_season.get().max(1);
+                                                            let n = info.episodes.len();
+                                                            match l {
+                                                                Locale::Zh => {
+                                                                    format!("第 {sn} 季 · {n} 集")
+                                                                }
+                                                                Locale::En => {
+                                                                    format!("Season {sn} · {n} Eps")
+                                                                }
+                                                            }
                                                         } else {
-                                                            format!(
-                                                                "分季信息 · 共 {} 季",
-                                                                info.seasons.len()
-                                                            )
+                                                            let n = info.seasons.len();
+                                                            match l {
+                                                                Locale::Zh => {
+                                                                    format!("分季信息 · 共 {n} 季")
+                                                                }
+                                                                Locale::En => {
+                                                                    format!("Seasons · {n} Total")
+                                                                }
+                                                            }
                                                         }
                                                     })
-                                                    .text_size(px(17.0))
+                                                    .text_size(px(TEXT_LG))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0xffffff)),
                                                 )
@@ -6609,9 +6912,11 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                             > 1
                                                     },
                                                     move || {
-                                                        icon_img(
-                                                            "asset:/icons/chevron-down-white.png",
+                                                        kubai_icon(
+                                                            IconName::ChevronDown,
                                                             14.0,
+                                                            IconTone::OnSolid,
+                                                            true,
                                                         )
                                                     },
                                                 )),
@@ -6621,12 +6926,11 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             move || {
                                                 glass_dark_pill(
                                                     view()
-                                                        .h(px(30.0))
+                                                        .h(px(32.0))
                                                         .flex_row()
                                                         .items_center()
-                                                        .gap(px(2.0))
-                                                        .pl(px(11.0))
-                                                        .pr(px(8.0)),
+                                                        .gap(px(SP_1))
+                                                        .px(px(SP_3)),
                                                 )
                                                 .active(|style| style.opacity(0.7))
                                                     .on_press(move || {
@@ -6637,30 +6941,34 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     .child(
                                                         text(move || {
                                                             if all_seasons_expanded.get() {
-                                                                "收起分季"
+                                                                tr(l, "收起分季", "Hide")
                                                             } else {
-                                                                "全部分季"
+                                                                tr(l, "全部分季", "All Seasons")
                                                             }
                                                         })
-                                                        .text_size(px(13.0))
+                                                        .text_size(px(TEXT_SM))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(rgba(0xffffffd8)),
                                                     )
                                                     .child(when(
                                                         move || all_seasons_expanded.get(),
                                                         move || {
-                                                            icon_img(
-                                                                "asset:/icons/chevron-up-white.png",
+                                                            kubai_icon(
+                                                                IconName::ChevronUp,
                                                                 13.0,
+                                                                IconTone::OnSolid,
+                                                                true,
                                                             )
                                                         },
                                                     ))
                                                     .child(when(
                                                         move || !all_seasons_expanded.get(),
                                                         move || {
-                                                            icon_img(
-                                                                "asset:/icons/chevron-right-white.png",
+                                                            kubai_icon(
+                                                                IconName::ChevronRight,
                                                                 13.0,
+                                                                IconTone::OnSolid,
+                                                                true,
                                                             )
                                                         },
                                                     ))
@@ -6972,7 +7280,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                 .border_color(move || {
                                                                     if s.detail_season.get() == snum
                                                                     {
-                                                                        rgb(ACCENT)
+                                                                        rgb(DARK_PALETTE.accent)
                                                                     } else {
                                                                         rgba(0xffffff1a)
                                                                     }
@@ -7194,8 +7502,8 @@ fn detail_screen(s: State) -> impl IntoElement {
                                 .px(px(18.0))
                                 .gap(px(10.0))
                                 .child(
-                                    text("主创团队")
-                                        .text_size(px(17.0))
+                                    text(tr(l, "主创团队", "Crew"))
+                                        .text_size(px(TEXT_LG))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0xffffff)),
                                 )
@@ -7281,16 +7589,20 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         .justify_between()
                                         .px(px(18.0))
                                         .child(
-                                            text("演员阵容")
-                                                .text_size(px(17.0))
+                                            text(tr(l, "演员阵容", "Cast"))
+                                                .text_size(px(TEXT_LG))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(0xffffff)),
                                         )
                                         .child(
                                             text(move || {
-                                                format!("共 {} 人", resolve_detail(s).credits.len())
+                                                let n = resolve_detail(s).credits.len();
+                                                match l {
+                                                    Locale::Zh => format!("共 {n} 人"),
+                                                    Locale::En => format!("{n}"),
+                                                }
                                             })
-                                            .text_size(px(12.0))
+                                            .text_size(px(TEXT_SM))
                                             .text_color(rgba(0xffffff78)),
                                         ),
                                 )
@@ -7390,9 +7702,9 @@ fn detail_screen(s: State) -> impl IntoElement {
                                     .gap(px(4.0)),
                             )
                                 .child(
-                                    text("详细信息")
-                                        .pb(px(4.0))
-                                        .text_size(px(15.0))
+                                    text(tr(l, "详细信息", "Details"))
+                                        .pb(px(SP_1))
+                                        .text_size(px(TEXT_LG))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0xffffff)),
                                 )
@@ -7402,31 +7714,57 @@ fn detail_screen(s: State) -> impl IntoElement {
                                         let is_tv = detail_is_tv(&info);
                                         let mut rows: Vec<(&'static str, String)> = Vec::new();
                                         if !info.original_title.trim().is_empty() {
-                                            rows.push(("原名", info.original_title));
+                                            rows.push((
+                                                tr(l, "原名", "Original Title"),
+                                                info.original_title,
+                                            ));
                                         }
                                         if !info.release_date.trim().is_empty() {
                                             rows.push((
-                                                if is_tv { "首播日期" } else { "上映日期" },
+                                                if is_tv {
+                                                    tr(l, "首播日期", "First Aired")
+                                                } else {
+                                                    tr(l, "上映日期", "Release Date")
+                                                },
                                                 info.release_date,
                                             ));
                                         } else if !info.year.trim().is_empty() {
-                                            rows.push(("年份", info.year));
+                                            rows.push((tr(l, "年份", "Year"), info.year));
                                         }
                                         if !info.studios.is_empty() {
-                                            rows.push(("出品 / 制片", info.studios.join(" · ")));
+                                            rows.push((
+                                                tr(l, "出品 / 制片", "Studios"),
+                                                info.studios.join(" · "),
+                                            ));
                                         }
                                         if !info.countries.is_empty() {
-                                            rows.push(("国家 / 地区", info.countries.join(" · ")));
+                                            rows.push((
+                                                tr(l, "国家 / 地区", "Countries"),
+                                                info.countries.join(" · "),
+                                            ));
                                         }
                                         if !info.languages.is_empty() {
-                                            rows.push(("语言", info.languages.join(" · ")));
+                                            rows.push((
+                                                tr(l, "语言", "Languages"),
+                                                info.languages.join(" · "),
+                                            ));
                                         } else if !info.original_language.trim().is_empty() {
-                                            rows.push(("原声语言", info.original_language));
+                                            rows.push((
+                                                tr(l, "原声语言", "Original Language"),
+                                                info.original_language,
+                                            ));
                                         }
                                         if let Some(rt) = info.runtime.filter(|v| *v > 0) {
                                             rows.push((
-                                                if is_tv { "单集片长" } else { "片长" },
-                                                format!("{rt} 分钟"),
+                                                if is_tv {
+                                                    tr(l, "单集片长", "Episode Runtime")
+                                                } else {
+                                                    tr(l, "片长", "Runtime")
+                                                },
+                                                match l {
+                                                    Locale::Zh => format!("{rt} 分钟"),
+                                                    Locale::En => format!("{rt} min"),
+                                                },
                                             ));
                                         }
                                         if is_tv {
@@ -7434,19 +7772,28 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             if let Some(sc) =
                                                 info.number_of_seasons.filter(|v| *v > 0)
                                             {
-                                                scale.push(format!("共 {sc} 季"));
+                                                scale.push(match l {
+                                                    Locale::Zh => format!("共 {sc} 季"),
+                                                    Locale::En => format!("{sc} Seasons"),
+                                                });
                                             }
                                             if let Some(ep) =
                                                 info.number_of_episodes.filter(|v| *v > 0)
                                             {
-                                                scale.push(format!("{ep} 集"));
+                                                scale.push(match l {
+                                                    Locale::Zh => format!("{ep} 集"),
+                                                    Locale::En => format!("{ep} Eps"),
+                                                });
                                             }
                                             if !scale.is_empty() {
-                                                rows.push(("剧集规模", scale.join(" · ")));
+                                                rows.push((
+                                                    tr(l, "剧集规模", "Series Length"),
+                                                    scale.join(" · "),
+                                                ));
                                             }
                                         }
                                         if !info.status.trim().is_empty() {
-                                            rows.push(("播出状态", info.status));
+                                            rows.push((tr(l, "播出状态", "Status"), info.status));
                                         }
                                         rows
                                     },
@@ -7468,15 +7815,15 @@ fn detail_screen(s: State) -> impl IntoElement {
                                             .flex_row()
                                             .items_start()
                                             .justify_between()
-                                            .gap(px(12.0))
-                                            .py(px(7.0))
+                                            .gap(px(SP_3))
+                                            .py(px(SP_2))
                                             .border_t_1()
                                             .border_t_color(rgba(0xffffff12))
                                             .child(
-                                                text("外部链接")
+                                                text(tr(l, "外部链接", "External Links"))
                                                     .flex_shrink_0()
-                                                    .pt(px(2.0))
-                                                    .text_size(px(12.0))
+                                                    .pt(px(SP_1))
+                                                    .text_size(px(TEXT_SM))
                                                     .text_color(rgba(0xffffff80)),
                                             )
                                             .child(
@@ -7485,7 +7832,7 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                     .flex_row()
                                                     .flex_wrap()
                                                     .justify_end()
-                                                    .gap(px(6.0))
+                                                    .gap(px(SP_2))
                                                     .child(when(
                                                         move || {
                                                             effective_tmdb_id(&resolve_detail(s))
@@ -7493,23 +7840,32 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         },
                                                         move || {
                                                             view()
-                                                                .px(px(8.0))
-                                                                .py(px(3.0))
-                                                                .rounded(px(6.0))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(SP_1))
+                                                                .px(px(SP_2))
+                                                                .py(px(SP_1))
+                                                                .rounded(px(RAD_SM))
                                                                 .border_1()
                                                                 .border_color(rgba(0xfbbf2438))
                                                                 .bg(rgba(0xfbbf241e))
+                                                                .active(|style| style.opacity(0.75))
                                                                 .on_press(move || {
                                                                     let info = resolve_detail(s);
                                                                     if let Some(tid) =
                                                                         effective_tmdb_id(&info)
                                                                     {
                                                                         copy_external_link(
+                                                                            s,
                                                                             &tmdb_external_url(
                                                                                 tid,
                                                                                 &info.media_type,
                                                                             ),
-                                                                            "已复制 TMDB 链接，粘贴到浏览器打开",
+                                                                            tr(
+                                                                                l,
+                                                                                "已复制 TMDB 链接",
+                                                                                "TMDB link copied",
+                                                                            ),
                                                                         );
                                                                     }
                                                                 })
@@ -7519,11 +7875,17 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                                             &resolve_detail(s),
                                                                         )
                                                                         .unwrap_or_default();
-                                                                        format!("TMDB #{tid} ↗")
+                                                                        format!("TMDB #{tid}")
                                                                     })
-                                                                    .text_size(px(11.0))
+                                                                    .text_size(px(TEXT_XS))
                                                                     .text_color(rgb(0xfcd34d)),
                                                                 )
+                                                                .child(kubai_icon(
+                                                                    IconName::ArrowUpRight,
+                                                                    11.0,
+                                                                    IconTone::Warning,
+                                                                    true,
+                                                                ))
                                                         },
                                                     ))
                                                     .child(when(
@@ -7535,35 +7897,50 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         },
                                                         move || {
                                                             view()
-                                                                .px(px(8.0))
-                                                                .py(px(3.0))
-                                                                .rounded(px(6.0))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(SP_1))
+                                                                .px(px(SP_2))
+                                                                .py(px(SP_1))
+                                                                .rounded(px(RAD_SM))
                                                                 .border_1()
                                                                 .border_color(rgba(0xf59e0b44))
                                                                 .bg(rgba(0xf59e0b1e))
+                                                                .active(|style| style.opacity(0.75))
                                                                 .on_press(move || {
                                                                     let imdb_id =
                                                                         resolve_detail(s).imdb_id;
                                                                     if !imdb_id.trim().is_empty() {
                                                                         copy_external_link(
+                                                                            s,
                                                                             &imdb_external_url(
                                                                                 &imdb_id,
                                                                             ),
-                                                                            "已复制 IMDb 链接，粘贴到浏览器打开",
+                                                                            tr(
+                                                                                l,
+                                                                                "已复制 IMDb 链接",
+                                                                                "IMDb link copied",
+                                                                            ),
                                                                         );
                                                                     }
                                                                 })
                                                                 .child(
                                                                     text(move || {
                                                                         format!(
-                                                                            "IMDb {} ↗",
+                                                                            "IMDb {}",
                                                                             resolve_detail(s)
                                                                                 .imdb_id
                                                                         )
                                                                     })
-                                                                    .text_size(px(11.0))
+                                                                    .text_size(px(TEXT_XS))
                                                                     .text_color(rgb(0xfde68a)),
                                                                 )
+                                                                .child(kubai_icon(
+                                                                    IconName::ArrowUpRight,
+                                                                    11.0,
+                                                                    IconTone::Warning,
+                                                                    true,
+                                                                ))
                                                         },
                                                     ))
                                                     .child(when(
@@ -7575,35 +7952,51 @@ fn detail_screen(s: State) -> impl IntoElement {
                                                         },
                                                         move || {
                                                             view()
-                                                                .px(px(8.0))
-                                                                .py(px(3.0))
-                                                                .rounded(px(6.0))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(SP_1))
+                                                                .px(px(SP_2))
+                                                                .py(px(SP_1))
+                                                                .rounded(px(RAD_SM))
                                                                 .border_1()
                                                                 .border_color(rgba(0x10b98144))
                                                                 .bg(rgba(0x10b9811e))
+                                                                .active(|style| style.opacity(0.75))
                                                                 .on_press(move || {
                                                                     let douban_id =
                                                                         resolve_detail(s).douban_id;
                                                                     if !douban_id.trim().is_empty() {
                                                                         copy_external_link(
+                                                                            s,
                                                                             &douban_external_url(
                                                                                 &douban_id,
                                                                             ),
-                                                                            "已复制豆瓣链接，粘贴到浏览器打开",
+                                                                            tr(
+                                                                                l,
+                                                                                "已复制豆瓣链接",
+                                                                                "Douban link copied",
+                                                                            ),
                                                                         );
                                                                     }
                                                                 })
                                                                 .child(
                                                                     text(move || {
                                                                         format!(
-                                                                            "豆瓣 {} ↗",
+                                                                            "{} {}",
+                                                                            tr(l, "豆瓣", "Douban"),
                                                                             resolve_detail(s)
                                                                                 .douban_id
                                                                         )
                                                                     })
-                                                                    .text_size(px(11.0))
+                                                                    .text_size(px(TEXT_XS))
                                                                     .text_color(rgb(0x6ee7b7)),
                                                                 )
+                                                                .child(kubai_icon(
+                                                                    IconName::ArrowUpRight,
+                                                                    11.0,
+                                                                    IconTone::Accent,
+                                                                    true,
+                                                                ))
                                                         },
                                                     )),
                                             )
@@ -7617,41 +8010,24 @@ fn detail_screen(s: State) -> impl IntoElement {
 
 // ---------- Subscriptions screen ----------
 
-fn format_subscription_state(raw: &str) -> Option<(String, u32, u32)> {
+fn format_subscription_state(l: Locale, raw: &str) -> Option<(String, BadgeTone)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mapped = match trimmed.to_ascii_uppercase().as_str() {
-        "R" | "RUNNING" | "ACTIVE" => ("订阅中", ACCENT_SOFT, ACCENT_DARK),
-        "N" | "NEW" => ("未开始", 0xeff6ff, 0x2563eb),
-        "P" | "PENDING" => ("待定", 0xfffbeb, 0xb45309),
-        "S" | "STOPPED" | "PAUSED" | "SUSPENDED" => ("已暂停", 0xf3f4f6, 0x4b5563),
-        "C" | "COMPLETED" | "DONE" => ("已入库", ACCENT_SOFT, ACCENT_DARK),
-        _ => return Some((trimmed.to_owned(), ACCENT_SOFT, ACCENT_DARK)),
+    let (label, tone) = match trimmed.to_ascii_uppercase().as_str() {
+        "R" | "RUNNING" | "ACTIVE" => (tr(l, "订阅中", "Active").to_string(), BadgeTone::Accent),
+        "N" | "NEW" => (tr(l, "未开始", "New").to_string(), BadgeTone::Info),
+        "P" | "PENDING" => (tr(l, "待定", "Pending").to_string(), BadgeTone::Warning),
+        "S" | "STOPPED" | "PAUSED" | "SUSPENDED" => {
+            (tr(l, "已暂停", "Paused").to_string(), BadgeTone::Neutral)
+        }
+        "C" | "COMPLETED" | "DONE" => {
+            (tr(l, "已入库", "In Library").to_string(), BadgeTone::Success)
+        }
+        _ => (i18n::localize_sub_state(l, trimmed), BadgeTone::Accent),
     };
-    Some((String::from(mapped.0), mapped.1, mapped.2))
-}
-
-fn subscription_state_badge(
-    label: String,
-    bg_hex: u32,
-    fg_hex: u32,
-    px_pad: f32,
-    py_pad: f32,
-) -> impl IntoElement {
-    view()
-        .flex_shrink_0()
-        .px(px(px_pad))
-        .py(px(py_pad))
-        .rounded(px(999.0))
-        .bg(rgb(bg_hex))
-        .child(
-            text(label)
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(fg_hex)),
-        )
+    Some((label, tone))
 }
 
 fn subscription_key(item: &Subscription) -> String {
@@ -7669,13 +8045,20 @@ fn is_completed_subscription(sub: &Subscription) -> bool {
 }
 
 fn subscriptions_subtitle(s: State) -> String {
+    let l = loc(s);
     let active = s.subs_total.get().max(s.subs.get().len() as i64);
     let done = s
         .subs_history_total
         .get()
         .max(s.subs_history.get().len() as i64);
     if !s.subs_history_unsupported.get() && (done > 0 || !s.subs_history_loading.get()) {
-        format!("追更中 {active} · 已入库 {done}")
+        if l == Locale::En {
+            format!("Active {active} · Library {done}")
+        } else {
+            format!("追更中 {active} · 已入库 {done}")
+        }
+    } else if l == Locale::En {
+        format!("{active} subscriptions")
     } else {
         format!("共 {active} 部订阅")
     }
@@ -7687,33 +8070,42 @@ fn subs_segment_button(
     label: impl Fn() -> String + 'static,
     badge_count: impl Fn() -> i64 + Clone + 'static,
 ) -> impl IntoElement {
+    let p = pal(s);
+    let inner_r = inner_radius(RAD_MD, SP_1);
     let badge_show = badge_count.clone();
     view()
         .flex_1()
-        .h(px(34.0))
+        .h(px(36.0))
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(5.0))
-        .rounded(px(999.0))
-        .bg(move || {
+        .gap(px(SP_1))
+        .rounded(px(inner_r))
+        .border_1()
+        .border_color(move || {
             if s.subs_tab.get() == tab_value {
-                rgb(CARD)
+                rgba(p.accent_border)
             } else {
                 rgba(0x00000000)
             }
         })
-        .style_when(move || s.subs_tab.get() == tab_value, |st| st.shadow_xs())
+        .bg(move || {
+            if s.subs_tab.get() == tab_value {
+                rgba(p.surface_elevated)
+            } else {
+                rgba(0x00000000)
+            }
+        })
         .on_press(move || switch_subs_tab(s, tab_value))
         .child(
             text(label)
-                .text_size(px(13.0))
+                .text_size(px(TEXT_MD))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if s.subs_tab.get() == tab_value {
-                        rgb(TEXT)
+                        rgb(p.accent_text)
                     } else {
-                        rgb(MUTED)
+                        rgb(p.text_muted)
                     }
                 }),
         )
@@ -7722,10 +8114,10 @@ fn subs_segment_button(
             move || {
                 let badge_text = badge_count.clone();
                 view()
-                    .px(px(6.0))
+                    .px(px(SP_2))
                     .py(px(1.0))
-                    .rounded(px(999.0))
-                    .bg(rgb(0xef4444))
+                    .rounded(px(RAD_PILL))
+                    .bg(rgb(p.danger_text))
                     .child(
                         text(move || {
                             let n = badge_text();
@@ -7735,45 +8127,18 @@ fn subs_segment_button(
                                 format!("+{n}")
                             }
                         })
-                        .text_size(px(10.0))
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xffffff)),
+                        .text_color(rgb(p.text_on_accent)),
                     )
             },
         ))
 }
 
-fn subs_scope_button(s: State, scope_value: &'static str, label: &'static str) -> impl IntoElement {
-    view()
-        .h(px(34.0))
-        .px(px(12.0))
-        .items_center()
-        .justify_center()
-        .rounded(px(999.0))
-        .bg(move || {
-            if s.subs_scope.get() == scope_value {
-                rgb(CARD)
-            } else {
-                rgba(0x00000000)
-            }
-        })
-        .style_when(move || s.subs_scope.get() == scope_value, |st| st.shadow_xs())
-        .on_press(move || switch_subs_scope(s, scope_value))
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if s.subs_scope.get() == scope_value {
-                        rgb(ACCENT_DARK)
-                    } else {
-                        rgb(MUTED)
-                    }
-                }),
-        )
-}
-
 fn subscriptions_screen(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     view()
         .flex_1()
         .child(
@@ -7781,71 +8146,68 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
-                .px(px(18.0))
-                .pt(px(16.0))
-                .pb(px(10.0))
+                .gap(px(SP_3))
+                .px(px(PAGE_X))
+                .pt(px(SP_4))
+                .pb(px(SP_3))
                 .child(
                     view()
                         .flex_1()
-                        .gap(px(3.0))
+                        .gap(px(SP_1))
                         .child(
                             text(move || {
                                 if s.subs_scope.get() == "all" {
-                                    "全站订阅"
+                                    tr(l, "全站订阅", "All Subscriptions")
                                 } else {
-                                    "我的订阅"
+                                    tr(l, "我的订阅", "My Subscriptions")
                                 }
                             })
-                            .text_size(px(24.0))
+                            .text_size(px(TEXT_2XL))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT)),
+                            .text_color(rgb(p.text_primary)),
                         )
                         .child(
                             text(move || subscriptions_subtitle(s))
                                 .number_of_lines(1u32)
-                                .text_size(px(12.0))
-                                .text_color(rgb(MUTED)),
+                                .text_size(px(TEXT_SM))
+                                .text_color(rgb(p.text_muted)),
                         ),
                 )
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SP_2))
                         .child(
-                            glass_secondary_pill(
-                                view()
-                                    .h(px(36.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(12.0)),
-                            )
-                            .on_press(move || toggle_subs_view(s))
-                            .child(when(
-                                move || s.subs_grid.get(),
-                                move || icon_img("asset:/icons/layout-list.png", 13.0),
-                            ))
-                            .child(when(
-                                move || !s.subs_grid.get(),
-                                move || icon_img("asset:/icons/layout-grid.png", 13.0),
-                            ))
-                            .child(
-                                text(move || {
-                                    if s.subs_grid.get() {
-                                        "列表视图"
-                                    } else {
-                                        "网格视图"
-                                    }
-                                })
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT)),
-                            ),
+                            // Intuitive 2-state icon segmented control showing current active mode (Tip 020)
+                            segment_track(dk)
+                                .child(segment_item(
+                                    dk,
+                                    "",
+                                    Some(IconName::LayoutGrid),
+                                    move || s.subs_grid.get(),
+                                    false,
+                                    move || {
+                                        if !s.subs_grid.get() {
+                                            toggle_subs_view(s);
+                                        }
+                                    },
+                                ))
+                                .child(segment_item(
+                                    dk,
+                                    "",
+                                    Some(IconName::LayoutList),
+                                    move || !s.subs_grid.get(),
+                                    false,
+                                    move || {
+                                        if s.subs_grid.get() {
+                                            toggle_subs_view(s);
+                                        }
+                                    },
+                                )),
                         )
-                        .child(refresh_icon_button(move || refresh_all_subscriptions(s)))
-                        .child(search_icon_button(move || open_search(s))),
+                        .child(refresh_icon_button(s, move || refresh_all_subscriptions(s)))
+                        .child(search_icon_button(s, move || open_search(s))),
                 ),
         )
         // Segmented controls: (追更中 | 已入库) + (我的 | 全部)
@@ -7853,22 +8215,22 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .px(px(18.0))
-                .pb(px(10.0))
+                .gap(px(SP_2))
+                .px(px(PAGE_X))
+                .pb(px(SP_3))
                 .child(
-                    view()
+                    segment_track(dk)
                         .flex_1()
-                        .flex_row()
-                        .p(px(3.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(0xe8edf3))
                         .child(subs_segment_button(
                             s,
                             "active",
                             move || {
                                 let n = s.subs_total.get().max(s.subs.get().len() as i64);
-                                format!("追更中 {n}")
+                                if l == Locale::En {
+                                    format!("Active {n}")
+                                } else {
+                                    format!("追更中 {n}")
+                                }
                             },
                             || 0,
                         ))
@@ -7881,7 +8243,9 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                                     .get()
                                     .max(s.subs_history.get().len() as i64);
                                 if s.subs_history_unsupported.get() {
-                                    String::from("已入库")
+                                    tr(l, "已入库", "Library").to_string()
+                                } else if l == Locale::En {
+                                    format!("Library {n}")
                                 } else {
                                     format!("已入库 {n}")
                                 }
@@ -7896,51 +8260,60 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                         )),
                 )
                 .child(
-                    view()
+                    segment_track(dk)
                         .flex_shrink_0()
-                        .flex_row()
-                        .p(px(3.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(0xe8edf3))
-                        .child(subs_scope_button(s, "mine", "我的"))
-                        .child(subs_scope_button(s, "all", "全部")),
+                        .child(segment_item(
+                            dk,
+                            tr(l, "我的", "Mine"),
+                            None,
+                            move || s.subs_scope.get() != "all",
+                            false,
+                            move || switch_subs_scope(s, "mine"),
+                        ))
+                        .child(segment_item(
+                            dk,
+                            tr(l, "全部", "All"),
+                            None,
+                            move || s.subs_scope.get() == "all",
+                            false,
+                            move || switch_subs_scope(s, "all"),
+                        )),
                 ),
         )
         .child(isolated(when(
             move || s.subs_scope_unsupported.get() && s.subs_scope.get() == "mine",
             move || {
-                view()
-                    .mx(px(18.0))
-                    .mb(px(8.0))
-                    .rounded(px(14.0))
-                    .border_1()
-                    .border_color(rgba(0xf59e0b55))
-                    .bg(rgba(0xf59e0b1a))
-                    .px(px(12.0))
-                    .py(px(8.0))
+                styled_surface(view().p(px(SP_3)), dk, SurfaceKind::Warning, RAD_LG)
+                    .mx(px(PAGE_X))
+                    .mb(px(SP_3))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_2))
+                    .child(kubai_icon(IconName::Info, 16.0, IconTone::Warning, dk))
                     .child(
-                        text("服务端插件版本过旧，暂未启用个人订阅隔离（当前为全站订阅）。请在 MoviePilot 将「公众号订阅」升级至 v1.0.9+。")
-                            .text_size(px(12.0))
-                            .text_color(rgb(0xb45309)),
+                        text(tr(
+                            l,
+                            "服务端插件版本过旧，暂未启用个人订阅隔离（当前为全站订阅）。请升级「公众号订阅」至 v1.0.9+。",
+                            "Plugin version does not support personal scope isolation yet (showing all). Upgrade to v1.0.9+.",
+                        ))
+                        .flex_1()
+                        .text_size(px(TEXT_SM))
+                        .line_height(px(18.0))
+                        .text_color(rgb(p.warning_text)),
                     )
             },
         )))
         .child(isolated(when(
             move || s.subs_tab.get() == "active",
-            move || error_banner(s.subs_error, move || load_subscriptions(s)),
+            move || error_banner(s, s.subs_error, move || load_subscriptions(s)),
         )))
         .child(isolated(when(
             move || s.subs_tab.get() == "completed",
-            move || error_banner(s.subs_history_error, move || load_subscription_history(s)),
-        )))
-        .child(isolated(when(
             move || {
-                (s.subs_tab.get() == "active" && s.subs_loading.get() && s.subs.get().is_empty())
-                    || (s.subs_tab.get() == "completed"
-                        && s.subs_history_loading.get()
-                        && s.subs_history.get().is_empty())
+                error_banner(s, s.subs_history_error, move || {
+                    load_subscription_history(s)
+                })
             },
-            move || loading_hint("正在读取订阅…"),
         )))
         .child(
             scroll()
@@ -7956,295 +8329,350 @@ fn subscriptions_screen(s: State) -> impl IntoElement {
                     }
                 })
                 .child(
-                view()
-                    .px(px(18.0))
-                    .pb(px(116.0))
-                    .gap(px(10.0))
-                    // Actionable new-arrivals banner on active tab when completed items arrived
-                    .child(when(
-                        move || {
-                            s.subs_scope.get() == "mine"
-                                && s.subs_tab.get() == "active"
-                                && s.subs_history_unseen.get() > 0
-                        },
-                        move || {
-                            view()
+                    view()
+                        .px(px(PAGE_X))
+                        .pb(px(DOCK_CLEARANCE))
+                        .gap(px(SP_3))
+                        // Skeleton loading matching grid vs list geometry (Tip 017 + Tip 028)
+                        .child(isolated(when(
+                            move || {
+                                (s.subs_tab.get() == "active"
+                                    && s.subs_loading.get()
+                                    && s.subs.get().is_empty())
+                                    || (s.subs_tab.get() == "completed"
+                                        && s.subs_history_loading.get()
+                                        && s.subs_history.get().is_empty())
+                            },
+                            move || {
+                                if s.subs_grid.get() {
+                                    skeleton_poster_grid(dk, 3)
+                                } else {
+                                    skeleton_media_list(dk, 4)
+                                }
+                            },
+                        )))
+                        // Actionable new-arrivals banner on active tab
+                        .child(when(
+                            move || {
+                                s.subs_scope.get() == "mine"
+                                    && s.subs_tab.get() == "active"
+                                    && s.subs_history_unseen.get() > 0
+                            },
+                            move || {
+                                styled_surface(
+                                    view().p(px(SP_3)),
+                                    dk,
+                                    SurfaceKind::GlassTint,
+                                    RAD_LG,
+                                )
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(10.0))
-                                .rounded(px(16.0))
-                                .border_1()
-                                .border_color(rgba(0x10b98138))
-                                .bg(rgba(0x10b98114))
-                                .px(px(14.0))
-                                .py(px(10.0))
+                                .gap(px(SP_3))
+                                .active(|st| st.opacity(0.78))
                                 .on_press(move || switch_subs_tab(s, "completed"))
+                                .child(kubai_icon(IconName::CheckCircle, 18.0, IconTone::Accent, dk))
                                 .child(
                                     text(move || {
-                                        format!(
-                                            "最近有 {} 部订阅已完成入库",
-                                            s.subs_history_unseen.get()
-                                        )
+                                        let n = s.subs_history_unseen.get();
+                                        if l == Locale::En {
+                                            format!("{n} subscriptions added to library")
+                                        } else {
+                                            format!("最近有 {n} 部订阅已完成入库")
+                                        }
                                     })
                                     .flex_1()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_SM))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ACCENT_DARK)),
+                                    .text_color(rgb(p.accent_text)),
                                 )
                                 .child(
                                     view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(2.0))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(999.0))
-                                        .bg(rgb(0x059669))
+                                        .px(px(SP_3))
+                                        .py(px(SP_1))
+                                        .rounded(px(RAD_PILL))
+                                        .bg(rgb(p.accent_strong))
                                         .child(
-                                            text("查看已入库")
-                                                .text_size(px(11.0))
+                                            text(tr(l, "查看", "View"))
+                                                .text_size(px(TEXT_XS))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xffffff)),
+                                                .text_color(rgb(p.text_on_accent)),
                                         ),
                                 )
-                        },
-                    ))
-                    // Active subscriptions tab body
-                    .child(when(
-                        move || s.subs_tab.get() == "active",
-                        move || {
-                            view()
-                                .gap(px(10.0))
-                                .child(when(
-                                    move || {
-                                        !s.subs_loading.get()
-                                            && s.subs.get().is_empty()
-                                            && s.subs_error.get().trim().is_empty()
-                                    },
-                                    move || {
-                                        view()
-                                            .items_center()
-                                            .child(empty_state(
-                                                "🍿",
-                                                "当前没有追更中的订阅",
-                                                "已入库的影片可切换到上方「已入库」查看，或去搜索添加新订阅。",
-                                            ))
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        glass_primary_pill(
-                                                            view()
-                                                                .h(px(42.0))
-                                                                .px(px(22.0))
-                                                                .items_center()
-                                                                .justify_center(),
-                                                        )
-                                                        .on_press(move || open_search(s))
-                                                        .child(
-                                                            text("去搜索")
-                                                                .text_size(px(14.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(0xffffff)),
-                                                        ),
-                                                    )
-                                                    .child(when(
-                                                        move || s.subs_scope.get() == "mine",
-                                                        move || {
-                                                            glass_secondary_pill(
-                                                                view()
-                                                                    .h(px(42.0))
-                                                                    .px(px(18.0))
-                                                                    .items_center()
-                                                                    .justify_center(),
-                                                            )
-                                                            .on_press(move || {
-                                                                switch_subs_scope(s, "all")
-                                                            })
-                                                            .child(
-                                                                text("看全站订阅")
-                                                                    .text_size(px(13.0))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(rgb(TEXT)),
-                                                            )
-                                                        },
-                                                    )),
+                            },
+                        ))
+                        // Active subscriptions tab body
+                        .child(when(
+                            move || s.subs_tab.get() == "active",
+                            move || {
+                                view()
+                                    .gap(px(SP_3))
+                                    .child(when(
+                                        move || {
+                                            !s.subs_loading.get()
+                                                && s.subs.get().is_empty()
+                                                && s.subs_error.get().trim().is_empty()
+                                        },
+                                        move || {
+                                            let secondary: Option<(String, Box<dyn Fn() + 'static>)> =
+                                                if s.subs_scope.get() == "mine" {
+                                                    Some((
+                                                        tr(l, "看全站订阅", "View All").to_string(),
+                                                        Box::new(move || {
+                                                            switch_subs_scope(s, "all")
+                                                        }),
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
+                                            empty_state_card(
+                                                dk,
+                                                DuotoneIcon::Popcorn,
+                                                tr(l, "当前没有追更中的订阅", "No Active Subscriptions"),
+                                                tr(
+                                                    l,
+                                                    "已入库的影片可切换到上方「已入库」查看，或去搜索添加新订阅。",
+                                                    "Completed items appear under Library, or search to add a new subscription.",
+                                                ),
+                                                Some((
+                                                    tr(l, "去搜索", "Search Titles").to_string(),
+                                                    Box::new(move || open_search(s)),
+                                                )),
+                                                secondary,
                                             )
-                                    },
-                                ))
-                                .child(when(
-                                    move || s.subs_grid.get(),
-                                    move || {
-                                        view().gap(px(16.0)).child(each(
-                                            move || three_col_rows(s.subs.get()),
-                                            |row| three_col_key(row, subscription_key),
-                                            move |row, _| {
-                                                let (first, second, third) = row.get();
-                                                view()
-                                                    .flex_row()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .child(subscription_grid_card(s, first)),
-                                                    )
-                                                    .child(match second {
-                                                        Some(item) => view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .child(subscription_grid_card(s, item)),
-                                                        None => view().flex_1().min_w(px(0.0)),
-                                                    })
-                                                    .child(match third {
-                                                        Some(item) => view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .child(subscription_grid_card(s, item)),
-                                                        None => view().flex_1().min_w(px(0.0)),
-                                                    })
-                                            },
-                                        ))
-                                    },
-                                ))
-                                .child(when(
-                                    move || !s.subs_grid.get(),
-                                    move || {
-                                        view().gap(px(10.0)).child(each(
-                                            move || s.subs.get(),
-                                            subscription_key,
-                                            move |item, _| subscription_card(s, item.get()),
-                                        ))
-                                    },
-                                ))
-                                .child(load_more_footer(
-                                    s.subs_has_more,
-                                    s.subs_loading_more,
-                                    move || s.subs.get().len(),
-                                    move || load_more_subscriptions(s),
-                                ))
-                        },
-                    ))
-                    // Completed (已入库) subscriptions tab body
-                    .child(when(
-                        move || s.subs_tab.get() == "completed",
-                        move || {
-                            view()
-                                .gap(px(10.0))
-                                .child(when(
-                                    move || s.subs_history_unsupported.get(),
-                                    move || {
-                                        empty_state(
-                                            "⬆️",
-                                            "请更新后端插件",
-                                            "当前 MoviePilot 后端插件暂不支持已入库历史，请升级 WechatSubscribe 插件至 v1.0.7 及以上版本。",
-                                        )
-                                    },
-                                ))
-                                .child(when(
-                                    move || {
-                                        !s.subs_history_unsupported.get()
-                                            && !s.subs_history_loading.get()
-                                            && s.subs_history.get().is_empty()
-                                            && s.subs_history_error.get().trim().is_empty()
-                                    },
-                                    move || {
-                                        empty_state(
-                                            "✅",
-                                            "暂无已入库记录",
-                                            "订阅的电影或剧集完成整理入库后会自动展示在这里。",
-                                        )
-                                    },
-                                ))
-                                .child(when(
-                                    move || {
-                                        !s.subs_history_unsupported.get() && s.subs_grid.get()
-                                    },
-                                    move || {
-                                        view().gap(px(16.0)).child(each(
-                                            move || three_col_rows(s.subs_history.get()),
-                                            |row| three_col_key(row, subscription_key),
-                                            move |row, _| {
-                                                let (first, second, third) = row.get();
-                                                view()
-                                                    .flex_row()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .child(subscription_grid_card(s, first)),
-                                                    )
-                                                    .child(match second {
-                                                        Some(item) => view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .child(subscription_grid_card(s, item)),
-                                                        None => view().flex_1().min_w(px(0.0)),
-                                                    })
-                                                    .child(match third {
-                                                        Some(item) => view()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .child(subscription_grid_card(s, item)),
-                                                        None => view().flex_1().min_w(px(0.0)),
-                                                    })
-                                            },
-                                        ))
-                                    },
-                                ))
-                                .child(when(
-                                    move || {
-                                        !s.subs_history_unsupported.get() && !s.subs_grid.get()
-                                    },
-                                    move || {
-                                        view().gap(px(10.0)).child(each(
-                                            move || s.subs_history.get(),
-                                            subscription_key,
-                                            move |item, _| subscription_card(s, item.get()),
-                                        ))
-                                    },
-                                ))
-                                .child(load_more_footer(
-                                    s.subs_history_has_more,
-                                    s.subs_history_loading_more,
-                                    move || s.subs_history.get().len(),
-                                    move || load_more_subscription_history(s),
-                                ))
-                        },
-                    )),
-            ),
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || s.subs_grid.get(),
+                                        move || {
+                                            view().gap(px(SP_4)).child(each(
+                                                move || three_col_rows(s.subs.get()),
+                                                |row| three_col_key(row, subscription_key),
+                                                move |row, _| {
+                                                    let (first, second, third) = row.get();
+                                                    view()
+                                                        .flex_row()
+                                                        .gap(px(SP_3))
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .child(subscription_grid_card(
+                                                                    s, first,
+                                                                )),
+                                                        )
+                                                        .child(match second {
+                                                            Some(item) => view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .child(subscription_grid_card(
+                                                                    s, item,
+                                                                )),
+                                                            None => view().flex_1().min_w(px(0.0)),
+                                                        })
+                                                        .child(match third {
+                                                            Some(item) => view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .child(subscription_grid_card(
+                                                                    s, item,
+                                                                )),
+                                                            None => view().flex_1().min_w(px(0.0)),
+                                                        })
+                                                },
+                                            ))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || !s.subs_grid.get(),
+                                        move || {
+                                            view().gap(px(SP_3)).child(each(
+                                                move || s.subs.get(),
+                                                subscription_key,
+                                                move |item, _| subscription_card(s, item.get()),
+                                            ))
+                                        },
+                                    ))
+                                    .child(load_more_footer(
+                                        s,
+                                        s.subs_has_more,
+                                        s.subs_loading_more,
+                                        move || s.subs.get().len(),
+                                        move || load_more_subscriptions(s),
+                                    ))
+                            },
+                        ))
+                        // Completed (已入库) subscriptions tab body
+                        .child(when(
+                            move || s.subs_tab.get() == "completed",
+                            move || {
+                                view()
+                                    .gap(px(SP_3))
+                                    .child(when(
+                                        move || s.subs_history_unsupported.get(),
+                                        move || {
+                                            empty_state_card(
+                                                dk,
+                                                DuotoneIcon::Upgrade,
+                                                tr(l, "请更新后端插件", "Plugin Upgrade Required"),
+                                                tr(
+                                                    l,
+                                                    "当前 MoviePilot 后端插件暂不支持已入库历史，请升级 WechatSubscribe 插件至 v1.0.7 及以上版本。",
+                                                    "Upgrade WechatSubscribe plugin to v1.0.7+ to view completed library history.",
+                                                ),
+                                                None,
+                                                None,
+                                            )
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            !s.subs_history_unsupported.get()
+                                                && !s.subs_history_loading.get()
+                                                && s.subs_history.get().is_empty()
+                                                && s.subs_history_error.get().trim().is_empty()
+                                        },
+                                        move || {
+                                            empty_state_card(
+                                                dk,
+                                                DuotoneIcon::Inbox,
+                                                tr(l, "暂无已入库记录", "No Completed Items Yet"),
+                                                tr(
+                                                    l,
+                                                    "订阅的电影或剧集完成整理入库后会自动展示在这里。",
+                                                    "Movies and series will appear here once downloaded and organized into your library.",
+                                                ),
+                                                Some((
+                                                    tr(l, "去搜索订阅", "Search & Subscribe")
+                                                        .to_string(),
+                                                    Box::new(move || open_search(s)),
+                                                )),
+                                                Some((
+                                                    tr(l, "查看追更中", "View Active").to_string(),
+                                                    Box::new(move || switch_subs_tab(s, "active")),
+                                                )),
+                                            )
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            !s.subs_history_unsupported.get() && s.subs_grid.get()
+                                        },
+                                        move || {
+                                            view().gap(px(SP_4)).child(each(
+                                                move || three_col_rows(s.subs_history.get()),
+                                                |row| three_col_key(row, subscription_key),
+                                                move |row, _| {
+                                                    let (first, second, third) = row.get();
+                                                    view()
+                                                        .flex_row()
+                                                        .gap(px(SP_3))
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .child(subscription_grid_card(
+                                                                    s, first,
+                                                                )),
+                                                        )
+                                                        .child(match second {
+                                                            Some(item) => view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .child(subscription_grid_card(
+                                                                    s, item,
+                                                                )),
+                                                            None => view().flex_1().min_w(px(0.0)),
+                                                        })
+                                                        .child(match third {
+                                                            Some(item) => view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .child(subscription_grid_card(
+                                                                    s, item,
+                                                                )),
+                                                            None => view().flex_1().min_w(px(0.0)),
+                                                        })
+                                                },
+                                            ))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            !s.subs_history_unsupported.get() && !s.subs_grid.get()
+                                        },
+                                        move || {
+                                            view().gap(px(SP_3)).child(each(
+                                                move || s.subs_history.get(),
+                                                subscription_key,
+                                                move |item, _| subscription_card(s, item.get()),
+                                            ))
+                                        },
+                                    ))
+                                    .child(load_more_footer(
+                                        s,
+                                        s.subs_history_has_more,
+                                        s.subs_history_loading_more,
+                                        move || s.subs_history.get().len(),
+                                        move || load_more_subscription_history(s),
+                                    ))
+                            },
+                        )),
+                ),
         )
 }
 
 fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     let completed = is_completed_subscription(&sub);
     let title = if sub.name.trim().is_empty() {
-        String::from("未命名订阅")
+        tr(l, "未命名订阅", "Untitled").to_string()
     } else {
         sub.name.clone()
     };
     let subtitle = if completed {
         let date_short = short_date_text(&sub.date);
         if !date_short.is_empty() {
-            format!("入库 {date_short}")
+            if l == Locale::En {
+                format!("Added {date_short}")
+            } else {
+                format!("入库 {date_short}")
+            }
         } else if let Some(total) = sub.total_episode.filter(|v| *v > 0) {
-            format!("全 {total} 集")
+            if l == Locale::En {
+                format!("{total} eps")
+            } else {
+                format!("全 {total} 集")
+            }
         } else {
             sub.year.clone()
         }
     } else {
         let progress = match (sub.total_episode, sub.lack_episode) {
             (Some(total), Some(lack)) if total > 0 => {
-                format!("已入库 {}/{} 集", (total - lack).max(0), total)
+                let have = (total - lack).max(0);
+                if l == Locale::En {
+                    format!("{have}/{total} eps")
+                } else {
+                    format!("已入库 {have}/{total} 集")
+                }
             }
-            (Some(total), _) if total > 0 => format!("目标 {total} 集"),
-            (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
+            (Some(total), _) if total > 0 => {
+                if l == Locale::En {
+                    format!("Target {total} eps")
+                } else {
+                    format!("目标 {total} 集")
+                }
+            }
+            (_, Some(lack)) if lack > 0 => {
+                if l == Locale::En {
+                    format!("{lack} eps left")
+                } else {
+                    format!("还差 {lack} 集")
+                }
+            }
             _ => String::new(),
         };
         if !progress.is_empty() {
@@ -8254,107 +8682,114 @@ fn subscription_grid_card(s: State, sub: Subscription) -> impl IntoElement {
             if !sub.year.trim().is_empty() {
                 parts.push(sub.year.clone());
             }
-            if sub.media_type == "电视剧" {
+            if sub.media_type == "电视剧" || sub.media_type.eq_ignore_ascii_case("tv") {
                 if let Some(season) = sub.season {
-                    parts.push(format!("第 {season} 季"));
+                    parts.push(if l == Locale::En {
+                        format!("S{season}")
+                    } else {
+                        format!("第 {season} 季")
+                    });
                 } else {
-                    parts.push(sub.media_type.clone());
+                    parts.push(i18n::localize_media_type(l, &sub.media_type));
                 }
             } else if !sub.media_type.trim().is_empty() {
-                parts.push(sub.media_type.clone());
+                parts.push(i18n::localize_media_type(l, &sub.media_type));
             }
             parts.join(" · ")
         }
     };
 
-    let score = vote_short(sub.vote);
+    let vote_val = vote_positive(sub.vote);
     let mut poster_wrap = view()
         .relative()
-        .child(grid_poster(sub.poster.as_deref(), &title));
-    if let Some((label, bg, fg)) = format_subscription_state(&sub.state) {
+        .child(grid_poster(dk, sub.poster.as_deref(), &title));
+    if let Some((label, tone)) = format_subscription_state(l, &sub.state) {
         poster_wrap = poster_wrap.child(
             view()
                 .absolute()
-                .top(px(5.0))
-                .left(px(5.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(rgb(bg))
-                .child(
-                    text(label)
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(fg)),
-                ),
+                .top(px(SP_2))
+                .left(px(SP_2))
+                .child(status_badge(dk, label, tone)),
         );
     }
     if sub.my_subscribed && s.subs_scope.get() == "all" {
         poster_wrap = poster_wrap.child(
             view()
                 .absolute()
-                .bottom(px(5.0))
-                .left(px(5.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(rgba(0x059669e6))
+                .bottom(px(SP_2))
+                .left(px(SP_2))
+                .px(px(SP_2))
+                .py(px(SP_1))
+                .rounded(px(RAD_XS))
+                .bg(rgb(p.accent_strong))
                 .child(
-                    text("我的")
-                        .text_size(px(9.0))
+                    text(tr(l, "我的", "Mine"))
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xffffff)),
+                        .text_color(rgb(p.text_on_accent)),
                 ),
         );
     }
-    if !score.is_empty() {
-        poster_wrap = poster_wrap.child(poster_score_badge(score));
+    if let Some(v) = vote_val {
+        poster_wrap = poster_wrap.child(poster_score_badge(dk, v));
     }
 
-    let mut info = view().gap(px(2.0)).child(
+    let mut info = view().gap(px(SP_1)).child(
         text(title)
-            .number_of_lines(1u32)
-            .text_size(px(13.0))
-            .line_height(px(17.0))
+            .number_of_lines(2u32)
+            .text_size(px(TEXT_MD))
+            .line_height(px(18.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT)),
+            .text_color(rgb(p.text_primary)),
     );
     if !subtitle.is_empty() {
         info = info.child(
             text(subtitle)
                 .number_of_lines(1u32)
-                .text_size(px(11.0))
+                .text_size(px(TEXT_XS))
                 .line_height(px(15.0))
-                .text_color(if completed { rgb(ACCENT_DARK) } else { rgb(MUTED) }),
+                .text_color(if completed {
+                    rgb(p.accent_text)
+                } else {
+                    rgb(p.text_muted)
+                }),
         );
     }
 
     let sub_for_press = sub.clone();
     view()
-        .gap(px(6.0))
+        .gap(px(SP_2))
+        .active(|st| st.opacity(0.8))
         .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
         .child(poster_wrap)
         .child(info)
 }
 
 fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     let completed = is_completed_subscription(&sub);
     let mut meta_parts: Vec<String> = Vec::new();
     if !sub.year.trim().is_empty() {
         meta_parts.push(sub.year.clone());
     }
     meta_parts.push(if sub.media_type.trim().is_empty() {
-        String::from("未知")
+        tr(l, "未知", "Unknown").to_string()
     } else {
-        sub.media_type.clone()
+        i18n::localize_media_type(l, &sub.media_type)
     });
-    if sub.media_type == "电视剧" {
+    if sub.media_type == "电视剧" || sub.media_type.eq_ignore_ascii_case("tv") {
         if let Some(season) = sub.season {
-            meta_parts.push(format!("第 {season} 季"));
+            meta_parts.push(if l == Locale::En {
+                format!("Season {season}")
+            } else {
+                format!("第 {season} 季")
+            });
         }
     }
     let meta = meta_parts.join(" · ");
-    let vote = vote_text(sub.vote);
+    let vote_val = vote_positive(sub.vote);
 
     let progress_ratio = if completed {
         None
@@ -8370,68 +8805,88 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
     let progress = if completed {
         sub.total_episode
             .filter(|v| *v > 0)
-            .map(|total| format!("全 {total} 集已入库"))
+            .map(|total| {
+                if l == Locale::En {
+                    format!("All {total} episodes in library")
+                } else {
+                    format!("全 {total} 集已入库")
+                }
+            })
             .unwrap_or_default()
     } else {
         match (sub.total_episode, sub.lack_episode) {
             (Some(total), Some(lack)) if total > 0 => {
-                format!("已入库 {}/{} 集", (total - lack).max(0), total)
+                let have = (total - lack).max(0);
+                if l == Locale::En {
+                    format!("{have}/{total} episodes downloaded")
+                } else {
+                    format!("已入库 {have}/{total} 集")
+                }
             }
-            (Some(total), _) if total > 0 => format!("目标 {total} 集"),
-            (_, Some(lack)) if lack > 0 => format!("还差 {lack} 集"),
+            (Some(total), _) if total > 0 => {
+                if l == Locale::En {
+                    format!("Target {total} episodes")
+                } else {
+                    format!("目标 {total} 集")
+                }
+            }
+            (_, Some(lack)) if lack > 0 => {
+                if l == Locale::En {
+                    format!("{lack} episodes remaining")
+                } else {
+                    format!("还差 {lack} 集")
+                }
+            }
             _ => String::new(),
         }
     };
 
-    let mut header_row = view().flex_row().items_start().gap(px(8.0)).child(
+    let mut header_row = view().flex_row().items_start().gap(px(SP_2)).child(
         text(if sub.name.is_empty() {
-            String::from("未命名订阅")
+            tr(l, "未命名订阅", "Untitled").to_string()
         } else {
             sub.name.clone()
         })
         .flex_1()
         .number_of_lines(2u32)
-        .text_size(px(15.0))
-        .line_height(px(20.0))
+        .text_size(px(TEXT_LG))
+        .line_height(px(22.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT)),
+        .text_color(rgb(p.text_primary)),
     );
     if sub.my_subscribed && s.subs_scope.get() == "all" {
-        header_row = header_row.child(subscription_state_badge(
-            String::from("我的"),
-            ACCENT_SOFT,
-            ACCENT_DARK,
-            7.0,
-            3.0,
-        ));
+        header_row = header_row.child(status_badge(dk, tr(l, "我的", "Mine"), BadgeTone::Accent));
     }
-    if let Some((label, bg, fg)) = format_subscription_state(&sub.state) {
-        header_row = header_row.child(subscription_state_badge(label, bg, fg, 8.0, 3.0));
+    if let Some((label, tone)) = format_subscription_state(l, &sub.state) {
+        header_row = header_row.child(status_badge(dk, label, tone));
     }
 
     let mut meta_row = view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
-        .child(text(meta).text_size(px(11.0)).text_color(rgb(MUTED)));
-    if !vote.is_empty() {
-        meta_row = meta_row.child(
-            text(vote)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(AMBER)),
+        .gap(px(SP_2))
+        .child(
+            text(meta)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(p.text_muted)),
         );
+    if let Some(v) = vote_val {
+        meta_row = meta_row.child(rating_inline(dk, v));
     }
 
-    let mut info = view().flex_1().gap(px(5.0)).child(header_row).child(meta_row);
+    let mut info = view()
+        .flex_1()
+        .gap(px(SP_2))
+        .child(header_row)
+        .child(meta_row);
 
     if !progress.is_empty() {
         info = info.child(
             text(progress)
-                .text_size(px(11.0))
+                .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT_DARK)),
+                .text_color(rgb(p.accent_text)),
         );
     }
     if let Some((have, total)) = progress_ratio {
@@ -8439,12 +8894,17 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
         info = info.child(
             view()
                 .w_full()
-                .h(px(4.0))
+                .h(px(SP_1))
                 .flex_row()
-                .rounded(px(999.0))
+                .rounded(px(RAD_PILL))
                 .overflow_hidden()
-                .bg(rgb(0xe2e8f0))
-                .child(view().h_full().bg(rgb(0x059669)).flex_grow(have as f32))
+                .bg(rgba(p.surface_muted))
+                .child(
+                    view()
+                        .h_full()
+                        .bg(rgb(p.accent_strong))
+                        .flex_grow(have as f32),
+                )
                 .child(view().h_full().flex_grow(remain as f32)),
         );
     }
@@ -8452,9 +8912,9 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
         info = info.child(
             text(sub.description.clone())
                 .number_of_lines(2u32)
-                .text_size(px(11.0))
+                .text_size(px(TEXT_XS))
                 .line_height(px(16.0))
-                .text_color(rgb(MUTED)),
+                .text_color(rgb(p.text_secondary)),
         );
     }
     let updated = if completed {
@@ -8465,132 +8925,187 @@ fn subscription_card(s: State, sub: Subscription) -> impl IntoElement {
         sub.date.clone()
     };
     if !updated.is_empty() {
-        let prefix = if completed { "入库于" } else { "更新于" };
+        let prefix = if completed {
+            tr(l, "入库于", "Added")
+        } else {
+            tr(l, "更新于", "Updated")
+        };
         info = info.child(
             text(format!("{prefix} {updated}"))
-                .text_size(px(11.0))
-                .text_color(rgb(SUBTLE)),
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(p.text_muted)),
         );
     }
 
     let sub_for_press = sub.clone();
+    let card_r = RAD_XL;
+    let card_pad = SP_3;
+    let poster_r = inner_radius(card_r, card_pad);
     glass_list_card(
+        dk,
         view()
             .flex_row()
-            .gap(px(12.0))
-            .rounded(px(20.0))
-            .p(px(12.0)),
+            .gap(px(SP_3))
+            .rounded(px(card_r))
+            .p(px(card_pad)),
     )
+    .active(|st| st.opacity(0.8))
     .on_press(move || open_subscription_detail(s, sub_for_press.clone()))
-    .child(poster_box(sub.poster.as_deref(), 72.0, 108.0))
+    .child(poster_box(dk, sub.poster.as_deref(), 72.0, 108.0, poster_r))
     .child(info)
 }
 
 // ---------- Emby screen ----------
 
 fn emby_subtitle(s: State) -> String {
+    let l = loc(s);
     if s.emby_search_mode.get() {
-        return format!("“{}”的搜索结果", s.emby_search_keyword.get());
+        let kw = s.emby_search_keyword.get();
+        return if l == Locale::En {
+            format!("Results for \"{kw}\"")
+        } else {
+            format!("“{kw}”的库内搜索结果")
+        };
     }
     if s.selected_server.get().is_empty() {
-        return String::from("Emby 资源");
+        return tr(l, "Emby 媒体资源", "Emby Media").to_string();
     }
     let library_id = s.selected_library.get();
     let library_name = if library_id == "latest" {
-        String::from("最近入库")
+        tr(l, "最近入库", "Recently Added").to_string()
     } else {
         s.emby_libraries
             .get()
             .into_iter()
             .find(|library| library.id == library_id)
             .map(|library| library.name)
-            .unwrap_or_else(|| String::from("媒体库"))
+            .unwrap_or_else(|| tr(l, "媒体库", "Library").to_string())
     };
     format!("{} · {}", s.selected_server.get(), library_name)
 }
 
 fn emby_screen(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     view()
         .flex_1()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .px(px(18.0))
-                .pt(px(16.0))
-                .pb(px(10.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .gap(px(3.0))
-                        .child(
-                            text("媒体库")
-                                .text_size(px(24.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT)),
-                        )
-                        .child(
-                            text(move || emby_subtitle(s))
-                                .number_of_lines(1u32)
-                                .text_size(px(12.0))
-                                .text_color(rgb(MUTED)),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(refresh_icon_button(move || refresh_emby(s)))
-                        .child(
-                            view()
-                                .w(px(36.0))
-                                .h(px(36.0))
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(999.0))
-                                .border_1()
-                                .border_color(move || {
-                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
-                                        rgba(0x10b98155)
-                                    } else {
-                                        rgba(0x0f172a16)
-                                    }
-                                })
-                                .bg(move || {
-                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
-                                        rgba(0x10b9811a)
-                                    } else {
-                                        rgb(CARD)
-                                    }
-                                })
-                                .shadow_xs()
-                                .on_press(move || {
-                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
-                                        if s.emby_search_mode.get() {
-                                            clear_emby_search(s);
-                                        } else {
-                                            s.emby_search_open.set(false);
-                                            s.emby_query.set(String::new());
-                                        }
-                                    } else {
-                                        s.emby_search_open.set(true);
-                                    }
-                                })
-                                .child(icon_img("asset:/icons/search.png", 18.0)),
-                        ),
-                ),
-        )
-        .child(error_banner(s.emby_error, move || refresh_emby(s)))
+        // Consistent header across all main tabs: Refresh + Global Search Subscribe (fixes Tip 023 conflict)
+        .child(page_header(
+            s,
+            tr(l, "媒体库", "Library"),
+            move || emby_subtitle(s),
+            move || refresh_emby(s),
+        ))
+        .child(error_banner(s, s.emby_error, move || refresh_emby(s)))
+        // Dedicated in-library Emby search bar (clearly scoped to Emby server)
         .child(isolated(when(
             move || !s.selected_server.get().is_empty(),
             move || {
                 view()
-                    .gap(px(6.0))
-                    .pb(px(8.0))
+                    .gap(px(SP_2))
+                    .pb(px(SP_3))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SP_2))
+                            .px(px(PAGE_X))
+                            .child(
+                                glass_input_surface(
+                                    dk,
+                                    view()
+                                        .flex_1()
+                                        .h(px(SP_11))
+                                        .pl(px(SP_3))
+                                        .pr(px(SP_2))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(SP_2)),
+                                )
+                                .child(kubai_icon(IconName::Search, 16.0, IconTone::Muted, dk))
+                                .child(
+                                    input()
+                                        .value(s.emby_query)
+                                        .on_change(move |text: &str| {
+                                            s.emby_query.set(text.to_owned())
+                                        })
+                                        .on_submit(move |text: &str| {
+                                            run_emby_search(s, text.to_owned())
+                                        })
+                                        .placeholder(tr(
+                                            l,
+                                            "筛选当前 Emby 媒体库…",
+                                            "Search inside Emby library…",
+                                        ))
+                                        .placeholder_color(rgb(p.text_muted))
+                                        .caret_color(rgb(p.accent))
+                                        .text_color(rgb(p.text_primary))
+                                        .text_size(px(TEXT_BASE))
+                                        .flex_1()
+                                        .h(px(SP_11)),
+                                )
+                                .child(when(
+                                    move || {
+                                        !s.emby_query.get().is_empty() || s.emby_search_mode.get()
+                                    },
+                                    move || {
+                                        compact_icon_button(
+                                            dk,
+                                            IconName::Close,
+                                            IconTone::Muted,
+                                            RAD_PILL,
+                                            move || {
+                                                if s.emby_search_mode.get() {
+                                                    clear_emby_search(s);
+                                                } else {
+                                                    s.emby_query.set(String::new());
+                                                }
+                                            },
+                                        )
+                                    },
+                                )),
+                            )
+                            .child(
+                                // Fixed width prevents horizontal jitter on loading (Tip 028)
+                                glass_primary_pill(
+                                    dk,
+                                    view()
+                                        .w(px(76.0))
+                                        .h(px(SP_11))
+                                        .items_center()
+                                        .justify_center(),
+                                )
+                                .opacity(move || {
+                                    if s.emby_loading.get() {
+                                        0.6_f32
+                                    } else {
+                                        1.0_f32
+                                    }
+                                })
+                                .active(|style| style.opacity(0.82))
+                                .on_press(move || {
+                                    let keyword = s.emby_query.get();
+                                    if s.emby_search_mode.get() && keyword.trim().is_empty() {
+                                        clear_emby_search(s);
+                                    } else {
+                                        run_emby_search(s, keyword);
+                                    }
+                                })
+                                .child(
+                                    text(move || {
+                                        if s.emby_loading.get() && s.emby_search_mode.get() {
+                                            tr(l, "查询中", "…").to_string()
+                                        } else {
+                                            tr(l, "搜库", "Find").to_string()
+                                        }
+                                    })
+                                    .text_size(px(TEXT_MD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text_on_accent)),
+                                ),
+                            ),
+                    )
                     .child(when(
                         move || s.emby_servers.get().len() > 1,
                         move || {
@@ -8598,14 +9113,14 @@ fn emby_screen(s: State) -> impl IntoElement {
                                 .horizontal()
                                 .scrollbar(false)
                                 .w_full()
-                                .h(px(40.0))
+                                .h(px(SP_11))
                                 .child(
                                     view()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(7.0))
-                                        .px(px(18.0))
-                                        .py(px(2.0))
+                                        .gap(px(SP_2))
+                                        .px(px(PAGE_X))
+                                        .py(px(SP_1))
                                         .child(each(
                                             move || s.emby_servers.get(),
                                             |server| server.name.clone(),
@@ -8628,16 +9143,16 @@ fn emby_screen(s: State) -> impl IntoElement {
                             .horizontal()
                             .scrollbar(false)
                             .w_full()
-                            .h(px(40.0))
+                            .h(px(SP_11))
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(7.0))
-                                    .px(px(18.0))
-                                    .py(px(2.0))
+                                    .gap(px(SP_2))
+                                    .px(px(PAGE_X))
+                                    .py(px(SP_1))
                                     .child(choice_chip(
-                                        String::from("最近入库"),
+                                        tr(l, "最近入库", "Recently Added").to_string(),
                                         s.selected_library,
                                         String::from("latest"),
                                         move || {
@@ -8671,99 +9186,31 @@ fn emby_screen(s: State) -> impl IntoElement {
             },
         )))
         .child(isolated(when(
-            move || s.emby_search_open.get() || s.emby_search_mode.get(),
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(18.0))
-                    .pb(px(10.0))
-                    .child(
-                        glass_input_surface(
-                            input()
-                                .value(s.emby_query)
-                                .on_change(move |text: &str| s.emby_query.set(text.to_owned()))
-                                .on_submit(move |text: &str| run_emby_search(s, text.to_owned()))
-                                .placeholder("在媒体库中搜索…")
-                                .placeholder_color(rgb(SUBTLE))
-                                .caret_color(rgb(ACCENT_DARK))
-                                .text_color(rgb(TEXT))
-                                .text_size(px(14.0))
-                                .w_full()
-                                .flex_1()
-                                .h(px(44.0))
-                                .px(px(16.0)),
-                        ),
-                )
-                .child(
-                    glass_primary_pill(
-                        view()
-                            .h(px(44.0))
-                            .px(px(18.0))
-                            .items_center()
-                            .justify_center(),
-                    )
-                    .opacity(move || if s.emby_loading.get() { 0.6_f32 } else { 1.0_f32 })
-                    .active(|style| style.opacity(0.82))
-                        .on_press(move || {
-                            let keyword = s.emby_query.get();
-                            if s.emby_search_mode.get() && keyword.trim().is_empty() {
-                                clear_emby_search(s);
-                            } else {
-                                run_emby_search(s, keyword);
-                            }
-                        })
-                        .child(
-                            text(move || {
-                                if s.emby_loading.get() {
-                                    String::from("查询中")
-                                } else if s.emby_search_mode.get()
-                                    && s.emby_query.get().trim().is_empty()
-                                {
-                                    String::from("返回")
-                                } else {
-                                    String::from("搜索")
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff)),
-                        ),
-                )
-            },
-        )))
-        .child(isolated(when(
             move || s.emby_search_mode.get(),
             move || {
                 view()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px(px(20.0))
-                    .pb(px(8.0))
+                    .px(px(PAGE_X))
+                    .pb(px(SP_2))
                     .child(
                         text(move || {
-                            format!("在全部媒体库中搜索“{}”", s.emby_search_keyword.get())
+                            let kw = s.emby_search_keyword.get();
+                            if l == Locale::En {
+                                format!("Searching \"{kw}\" in Emby")
+                            } else {
+                                format!("在全部媒体库中搜索“{kw}”")
+                            }
                         })
-                        .text_size(px(11.0))
-                        .text_color(rgb(MUTED)),
+                        .text_size(px(TEXT_SM))
+                        .text_color(rgb(p.text_muted)),
                     )
-                    .child(text_link("返回媒体库", move || clear_emby_search(s)))
-            },
-        )))
-        .child(isolated(when(
-            move || {
-                s.emby_loading.get()
-                    && s.emby_items.get().is_empty()
-                    && s.emby_error.get().trim().is_empty()
-            },
-            move || {
-                loading_hint(if s.emby_search_mode.get() {
-                    "正在搜索 Emby…"
-                } else {
-                    "正在读取 Emby 媒体库…"
-                })
+                    .child(text_link(
+                        s,
+                        tr(l, "返回媒体库", "Back to Library"),
+                        move || clear_emby_search(s),
+                    ))
             },
         )))
         .child(
@@ -8775,109 +9222,140 @@ fn emby_screen(s: State) -> impl IntoElement {
                     }
                 })
                 .child(
-                view()
-                    .px(px(16.0))
-                    .pb(px(102.0))
-                    .gap(px(16.0))
-                    .child(when(
-                        move || {
-                            s.emby_loaded.get()
-                                && !s.emby_loading.get()
-                                && s.emby_servers.get().is_empty()
-                                && s.emby_error.get().trim().is_empty()
-                        },
-                        move || {
-                            empty_state(
-                                "📚",
-                                "还没有可用的 Emby 媒体库",
-                                "请在 MoviePilot 中配置并启用 Emby 媒体服务器后重试。",
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || {
-                            !s.emby_loading.get()
-                                && !s.emby_search_mode.get()
-                                && !s.selected_server.get().is_empty()
-                                && s.emby_items.get().is_empty()
-                                && s.emby_error.get().trim().is_empty()
-                        },
-                        move || empty_state("🍿", "这里还没有内容", "换一个媒体库看看，或刷新重试。"),
-                    ))
-                    .child(when(
-                        move || {
-                            !s.emby_loading.get()
-                                && s.emby_search_mode.get()
-                                && s.emby_items.get().is_empty()
-                                && s.emby_error.get().trim().is_empty()
-                        },
-                        move || {
-                            view()
-                                .gap(px(10.0))
-                                .items_center()
-                                .child(empty_state(
-                                    "🔎",
-                                    "媒体库里没有找到",
-                                    "换个关键词试试，也可以直接去搜片订阅。",
-                                ))
-                                .child(
-                                    glass_primary_pill(
-                                        view()
-                                            .h(px(40.0))
-                                            .px(px(20.0))
-                                            .items_center()
-                                            .justify_center(),
-                                    )
-                                    .active(|style| style.opacity(0.8))
-                                    .on_press(move || {
-                                        open_in_search(s, s.emby_search_keyword.get())
-                                    })
-                                    .child(
-                                        text("去搜片订阅")
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xffffff)),
+                    view()
+                        .px(px(PAGE_X))
+                        .pb(px(DOCK_CLEARANCE))
+                        .gap(px(SP_4))
+                        .child(isolated(when(
+                            move || {
+                                s.emby_loading.get()
+                                    && s.emby_items.get().is_empty()
+                                    && s.emby_error.get().trim().is_empty()
+                            },
+                            move || skeleton_poster_grid(dk, 3),
+                        )))
+                        .child(when(
+                            move || {
+                                s.emby_loaded.get()
+                                    && !s.emby_loading.get()
+                                    && s.emby_servers.get().is_empty()
+                                    && s.emby_error.get().trim().is_empty()
+                            },
+                            move || {
+                                empty_state_card(
+                                    dk,
+                                    DuotoneIcon::Server,
+                                    tr(l, "还没有可用的 Emby 媒体库", "No Emby Servers Configured"),
+                                    tr(
+                                        l,
+                                        "请在 MoviePilot 中配置并启用 Emby 媒体服务器后重试。",
+                                        "Configure and enable an Emby server in MoviePilot, then refresh.",
                                     ),
+                                    Some((
+                                        tr(l, "刷新重试", "Refresh").to_string(),
+                                        Box::new(move || refresh_emby(s)),
+                                    )),
+                                    None,
                                 )
-                        },
-                    ))
-                    .child(view().gap(px(16.0)).child(each(
-                        move || three_col_rows(s.emby_items.get()),
-                        |row| three_col_key(row, emby_item_key),
-                        move |row, _| {
-                            let (first, second, third) = row.get();
-                            view()
-                                .flex_row()
-                                .gap(px(10.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(emby_grid_card(s, first)),
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                !s.emby_loading.get()
+                                    && !s.emby_search_mode.get()
+                                    && !s.selected_server.get().is_empty()
+                                    && s.emby_items.get().is_empty()
+                                    && s.emby_error.get().trim().is_empty()
+                            },
+                            move || {
+                                empty_state_card(
+                                    dk,
+                                    DuotoneIcon::Popcorn,
+                                    tr(l, "这里还没有内容", "This Library is Empty"),
+                                    tr(
+                                        l,
+                                        "换一个媒体库看看，或者去搜索添加新影片。",
+                                        "Switch to another library, or search to subscribe new titles.",
+                                    ),
+                                    Some((
+                                        tr(l, "去搜索订阅", "Search Titles").to_string(),
+                                        Box::new(move || open_search(s)),
+                                    )),
+                                    Some((
+                                        tr(l, "刷新", "Refresh").to_string(),
+                                        Box::new(move || refresh_emby(s)),
+                                    )),
                                 )
-                                .child(match second {
-                                    Some(item) => view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(emby_grid_card(s, item)),
-                                    None => view().flex_1().min_w(px(0.0)),
-                                })
-                                .child(match third {
-                                    Some(item) => view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(emby_grid_card(s, item)),
-                                    None => view().flex_1().min_w(px(0.0)),
-                                })
-                        },
-                    )))
-                    .child(load_more_footer(
-                        s.emby_has_more,
-                        s.emby_loading_more,
-                        move || s.emby_items.get().len(),
-                        move || load_more_emby(s),
-                    )),
-            ),
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                !s.emby_loading.get()
+                                    && s.emby_search_mode.get()
+                                    && s.emby_items.get().is_empty()
+                                    && s.emby_error.get().trim().is_empty()
+                            },
+                            move || {
+                                empty_state_card(
+                                    dk,
+                                    DuotoneIcon::Search,
+                                    tr(l, "媒体库里没有找到", "Not Found in Library"),
+                                    tr(
+                                        l,
+                                        "换个关键词试试，也可以直接去全站搜索订阅这部影片。",
+                                        "Try another keyword, or search globally to subscribe this title.",
+                                    ),
+                                    Some((
+                                        tr(l, "去全站搜片订阅", "Search & Subscribe").to_string(),
+                                        Box::new(move || {
+                                            open_in_search(s, s.emby_search_keyword.get())
+                                        }),
+                                    )),
+                                    Some((
+                                        tr(l, "清空筛选", "Clear Search").to_string(),
+                                        Box::new(move || clear_emby_search(s)),
+                                    )),
+                                )
+                            },
+                        ))
+                        .child(view().gap(px(SP_4)).child(each(
+                            move || three_col_rows(s.emby_items.get()),
+                            |row| three_col_key(row, emby_item_key),
+                            move |row, _| {
+                                let (first, second, third) = row.get();
+                                view()
+                                    .flex_row()
+                                    .gap(px(SP_3))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(emby_grid_card(s, first)),
+                                    )
+                                    .child(match second {
+                                        Some(item) => view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(emby_grid_card(s, item)),
+                                        None => view().flex_1().min_w(px(0.0)),
+                                    })
+                                    .child(match third {
+                                        Some(item) => view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(emby_grid_card(s, item)),
+                                        None => view().flex_1().min_w(px(0.0)),
+                                    })
+                            },
+                        )))
+                        .child(load_more_footer(
+                            s,
+                            s.emby_has_more,
+                            s.emby_loading_more,
+                            move || s.emby_items.get().len(),
+                            move || load_more_emby(s),
+                        )),
+                ),
         )
 }
 
@@ -8895,17 +9373,11 @@ fn emby_item_key(item: &EmbyCard) -> String {
     )
 }
 
-fn localize_media_type(raw: &str) -> String {
-    match raw.trim() {
-        "Movie" | "movie" => String::from("电影"),
-        "Series" | "series" => String::from("剧集"),
-        "Episode" | "episode" => String::from("单集"),
-        "Season" | "season" => String::from("季"),
-        other => other.to_owned(),
-    }
-}
 
 fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
     let mut meta_parts: Vec<String> = Vec::new();
     if !item.year.trim().is_empty() {
         meta_parts.push(item.year.clone());
@@ -8918,11 +9390,19 @@ fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
             item.season_number.filter(|v| *v > 0),
             item.episode_number.filter(|v| *v > 0),
         ) {
-            (Some(s), Some(e)) => meta_parts.push(format!("S{s}E{e}")),
-            (Some(s), None) => meta_parts.push(format!("第 {s} 季")),
-            (None, Some(e)) => meta_parts.push(format!("第 {e} 集")),
+            (Some(s_num), Some(e_num)) => meta_parts.push(format!("S{s_num}E{e_num}")),
+            (Some(s_num), None) => meta_parts.push(if l == Locale::En {
+                format!("S{s_num}")
+            } else {
+                format!("第 {s_num} 季")
+            }),
+            (None, Some(e_num)) => meta_parts.push(if l == Locale::En {
+                format!("E{e_num}")
+            } else {
+                format!("第 {e_num} 集")
+            }),
             (None, None) => {
-                let media_label = localize_media_type(&item.media_type);
+                let media_label = i18n::localize_media_type(l, &item.media_type);
                 if !media_label.is_empty() {
                     meta_parts.push(media_label);
                 }
@@ -8930,76 +9410,83 @@ fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
         }
     }
     let meta = meta_parts.join(" · ");
-    let score = vote_short(item.rating);
+    let vote_val = vote_positive(item.rating);
     let progress = item
         .played_percentage
         .or(item.percent)
         .filter(|value| *value > 0.0)
-        .map(|value| format!("已看 {}%", value.round() as i64));
+        .map(|value| {
+            let pct = value.round() as i64;
+            if l == Locale::En {
+                format!("{pct}%")
+            } else {
+                format!("已看 {pct}%")
+            }
+        });
 
     let mut poster_wrap = view()
         .relative()
-        .child(grid_poster(item.image.as_deref(), &item.title));
+        .child(grid_poster(dk, item.image.as_deref(), &item.title));
     if let Some(progress_label) = progress {
         poster_wrap = poster_wrap.child(
             view()
                 .absolute()
-                .top(px(5.0))
-                .left(px(5.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(rgba(0x059669dc))
+                .top(px(SP_2))
+                .left(px(SP_2))
+                .px(px(SP_2))
+                .py(px(SP_1))
+                .rounded(px(inner_radius(RAD_MD, SP_2)))
+                .bg(rgb(p.accent_strong))
                 .child(
                     text(progress_label)
-                        .text_size(px(10.0))
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff)),
+                        .text_color(rgb(p.text_on_accent)),
                 ),
         );
     } else if item.played == Some(true) {
         poster_wrap = poster_wrap.child(
             view()
                 .absolute()
-                .top(px(5.0))
-                .left(px(5.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(rgba(0x000000ba))
+                .top(px(SP_2))
+                .left(px(SP_2))
+                .px(px(SP_2))
+                .py(px(SP_1))
+                .rounded(px(inner_radius(RAD_MD, SP_2)))
+                .bg(rgba(p.scrim_strong))
                 .child(
-                    text("已看")
-                        .text_size(px(10.0))
+                    text(tr(l, "已看", "Watched"))
+                        .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff)),
+                        .text_color(rgb(p.text_on_accent)),
                 ),
         );
     }
-    if !score.is_empty() {
-        poster_wrap = poster_wrap.child(poster_score_badge(score));
+    if let Some(v) = vote_val {
+        poster_wrap = poster_wrap.child(poster_score_badge(dk, v));
     }
 
-    let mut info = view().gap(px(2.0)).child(
+    let mut info = view().gap(px(SP_1)).child(
         text(item.title.clone())
-            .number_of_lines(1u32)
-            .text_size(px(13.0))
-            .line_height(px(17.0))
+            .number_of_lines(2u32)
+            .text_size(px(TEXT_MD))
+            .line_height(px(18.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT)),
+            .text_color(rgb(p.text_primary)),
     );
     if !meta.is_empty() {
         info = info.child(
             text(meta)
                 .number_of_lines(1u32)
-                .text_size(px(11.0))
+                .text_size(px(TEXT_XS))
                 .line_height(px(15.0))
-                .text_color(rgb(MUTED)),
+                .text_color(rgb(p.text_muted)),
         );
     }
 
     let item_for_press = item.clone();
     view()
-        .gap(px(6.0))
+        .gap(px(SP_2))
         .active(|style| style.opacity(0.8))
         .on_press(move || open_emby_detail(s, item_for_press.clone()))
         .child(poster_wrap)
@@ -9009,17 +9496,30 @@ fn emby_grid_card(s: State, item: EmbyCard) -> impl IntoElement {
 // ---------- Search screen ----------
 
 fn search_subtitle(s: State) -> String {
+    let l = loc(s);
     if s.search_searched.get() {
         let total = s.search_results.get().len();
         let filter = s.search_filter.get();
         let shown = filtered_search_results(s).len();
+        let kw = s.search_keyword.get();
         if filter != "all" && shown != total {
-            format!("“{}” · 当前 {} / 共 {} 个结果", s.search_keyword.get(), shown, total)
+            match l {
+                Locale::Zh => format!("“{kw}” · 当前 {shown} / 共 {total} 个结果"),
+                Locale::En => format!("\"{kw}\" · {shown} of {total} results"),
+            }
         } else {
-            format!("“{}” · 找到 {} 个结果", s.search_keyword.get(), total)
+            match l {
+                Locale::Zh => format!("“{kw}” · 找到 {total} 个结果"),
+                Locale::En => format!("\"{kw}\" · {total} results"),
+            }
         }
     } else {
-        String::from("输入电影或剧集片名，一键添加追更")
+        tr(
+            l,
+            "输入电影或剧集片名，一键添加追更",
+            "Search movies or series to subscribe in one tap",
+        )
+        .to_owned()
     }
 }
 
@@ -9056,7 +9556,18 @@ fn search_hot_keywords(s: State) -> Vec<String> {
             }
         }
     }
-    for fallback in ["三体", "沙丘", "繁花", "奥本海默", "星际穿越", "庆余年"] {
+    let fallbacks = match loc(s) {
+        Locale::Zh => ["三体", "沙丘", "繁花", "奥本海默", "星际穿越", "庆余年"],
+        Locale::En => [
+            "Dune",
+            "Oppenheimer",
+            "Interstellar",
+            "3 Body Problem",
+            "Frieren",
+            "Shogun",
+        ],
+    };
+    for fallback in fallbacks {
         if out.len() >= 6 {
             break;
         }
@@ -9075,34 +9586,38 @@ fn clean_overview_snippet(raw: &str) -> String {
 }
 
 fn search_screen(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
+
     view()
         .flex_1()
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(12.0))
-                .px(px(18.0))
-                .pt(px(16.0))
-                .pb(px(10.0))
-                .child(header_icon_button("asset:/icons/chevron-left.png", move || {
+                .gap(px(SP_3))
+                .px(px(PAGE_X))
+                .pt(px(SP_4))
+                .pb(px(SP_3))
+                .child(icon_button(dk, IconName::ChevronLeft, IconTone::Primary, move || {
                     close_search(s)
                 }))
                 .child(
                     view()
                         .flex_1()
-                        .gap(px(2.0))
+                        .gap(px(SP_1))
                         .child(
-                            text("搜索订阅")
-                                .text_size(px(22.0))
+                            text(tr(l, "搜索订阅", "Search"))
+                                .text_size(px(TEXT_2XL))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT)),
+                                .text_color(rgb(p.text_primary)),
                         )
                         .child(
                             text(move || search_subtitle(s))
                                 .number_of_lines(1u32)
-                                .text_size(px(12.0))
-                                .text_color(rgb(MUTED)),
+                                .text_size(px(TEXT_SM))
+                                .text_color(rgb(p.text_muted)),
                         ),
                 ),
         )
@@ -9110,94 +9625,94 @@ fn search_screen(s: State) -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .px(px(18.0))
-                .pb(px(10.0))
+                .gap(px(SP_2))
+                .px(px(PAGE_X))
+                .pb(px(SP_3))
                 .child(
-                    glass_input_surface(
+                    styled_surface(
                         view()
                             .flex_1()
-                            .h(px(44.0))
+                            .h(px(SP_11))
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
-                            .pl(px(14.0))
-                            .pr(px(10.0)),
+                            .gap(px(SP_2))
+                            .pl(px(SP_4))
+                            .pr(px(SP_2)),
+                        dk,
+                        SurfaceKind::GlassStrong,
+                        RAD_PILL,
                     )
-                    .child(
-                        view()
-                            .opacity(0.45)
-                            .child(icon_img("asset:/icons/search.png", 16.0)),
-                    )
+                    .child(kubai_icon(IconName::Search, 16.0, IconTone::Muted, dk))
                     .child(
                         input()
                             .value(s.search_query)
                             .on_change(move |text: &str| s.search_query.set(text.to_owned()))
                             .on_submit(move |text: &str| run_search(s, text.to_owned()))
-                            .placeholder("输入片名，例如：三体")
-                            .placeholder_color(rgb(SUBTLE))
-                            .caret_color(rgb(ACCENT_DARK))
-                            .text_color(rgb(TEXT))
-                            .text_size(px(14.0))
+                            .placeholder(tr(l, "输入片名，例如：三体", "Search title, e.g. Dune"))
+                            .placeholder_color(rgb(p.text_muted))
+                            .caret_color(rgb(p.accent))
+                            .text_color(rgb(p.text_primary))
+                            .text_size(px(TEXT_BASE))
                             .flex_1()
-                            .h(px(40.0)),
+                            .h(px(SP_10)),
                     )
                     .child(when(
-                        move || {
-                            !s.search_query.get().is_empty() || s.search_searched.get()
-                        },
+                        move || !s.search_query.get().is_empty() || s.search_searched.get(),
                         move || {
                             view()
-                                .w(px(22.0))
-                                .h(px(22.0))
+                                .w(px(32.0))
+                                .h(px(32.0))
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(999.0))
-                                .bg(rgb(0xe2e8f0))
+                                .rounded(px(RAD_PILL))
+                                .bg(rgba(p.surface_subtle))
+                                .active(|style| style.opacity(0.7))
                                 .on_press(move || reset_search_input(s))
-                                .child(
-                                    text("×")
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(MUTED)),
-                                )
+                                .child(kubai_icon(IconName::Close, 14.0, IconTone::Muted, dk))
                         },
                     )),
                 )
                 .child(
-                    glass_primary_pill(
-                        view()
-                            .h(px(44.0))
-                            .px(px(18.0))
-                            .items_center()
-                            .justify_center(),
-                    )
-                    .opacity(move || if s.search_loading.get() { 0.6_f32 } else { 1.0_f32 })
-                    .on_press(move || {
-                        if !s.search_loading.get() {
-                            run_search(s, s.search_query.get());
-                        }
-                    })
-                    .child(
-                        text(move || {
-                            if s.search_loading.get() {
-                                String::from("搜索中")
-                            } else {
-                                String::from("搜索")
+                    view()
+                        .w(px(80.0))
+                        .h(px(SP_11))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RAD_PILL))
+                        .border_1()
+                        .border_color(rgba(p.accent_border))
+                        .bg_linear_to_b()
+                        .gradient_from(rgba(p.accent_grad_from))
+                        .gradient_to(rgba(p.accent_grad_to))
+                        .shadow_sm()
+                        .opacity(move || if s.search_loading.get() { 0.6_f32 } else { 1.0_f32 })
+                        .active(|style| style.opacity(0.78))
+                        .on_press(move || {
+                            if !s.search_loading.get() {
+                                run_search(s, s.search_query.get());
                             }
                         })
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff)),
-                    ),
+                        .child(
+                            text(move || {
+                                if s.search_loading.get() {
+                                    tr(l, "搜索中", "Busy").to_owned()
+                                } else {
+                                    tr(l, "搜索", "Search").to_owned()
+                                }
+                            })
+                            .text_size(px(TEXT_MD))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text_on_accent)),
+                        ),
                 ),
         )
         .child(isolated(when(
             move || s.search_searched.get() && !s.search_results.get().is_empty(),
             move || search_filter_bar(s),
         )))
-        .child(error_banner(s.search_error, move || {
+        .child(error_banner(s, s.search_error, move || {
             let keyword = s.search_query.get();
             let keyword = if keyword.trim().is_empty() {
                 s.search_keyword.get()
@@ -9208,18 +9723,18 @@ fn search_screen(s: State) -> impl IntoElement {
                 run_search(s, keyword);
             }
         }))
-        .child(isolated(when(
-            move || s.search_loading.get() && s.search_results.get().is_empty(),
-            move || loading_hint("正在搜索影视信息…"),
-        )))
         .child(
             scroll().flex_1().child(
                 view()
-                    .px(px(18.0))
-                    .pb(px(116.0))
-                    .gap(px(12.0))
+                    .px(px(PAGE_X))
+                    .pb(px(DOCK_CLEARANCE))
+                    .gap(px(SP_3))
                     .child(when(
-                        move || !s.search_searched.get(),
+                        move || s.search_loading.get() && s.search_results.get().is_empty(),
+                        move || skeleton_media_list(dk, 4),
+                    ))
+                    .child(when(
+                        move || !s.search_searched.get() && !s.search_loading.get(),
                         move || search_discovery(s),
                     ))
                     .child(when(
@@ -9230,10 +9745,20 @@ fn search_screen(s: State) -> impl IntoElement {
                                 && s.search_error.get().trim().is_empty()
                         },
                         move || {
-                            empty_state(
-                                "🔎",
-                                "没有找到匹配的影片",
-                                "试试完整片名、英文名，或换一个关键词。",
+                            empty_state_card(
+                                dk,
+                                DuotoneIcon::Search,
+                                tr(l, "没有找到匹配的影片", "No Matching Titles"),
+                                tr(
+                                    l,
+                                    "试试完整片名、英文原名，或换一个关键词重新搜索。",
+                                    "Try the full title, original name, or a different keyword.",
+                                ),
+                                Some((
+                                    tr(l, "清空重试", "Clear Search").to_owned(),
+                                    Box::new(move || reset_search_input(s)),
+                                )),
+                                None,
                             )
                         },
                     ))
@@ -9245,14 +9770,24 @@ fn search_screen(s: State) -> impl IntoElement {
                                 && filtered_search_results(s).is_empty()
                         },
                         move || {
-                            empty_state(
-                                "🎬",
-                                "当前分类下暂无匹配结果",
-                                "点击上方「全部」可查看全部搜索结果。",
+                            empty_state_card(
+                                dk,
+                                DuotoneIcon::Clapperboard,
+                                tr(l, "当前分类下暂无结果", "No Matches in This Category"),
+                                tr(
+                                    l,
+                                    "切换回「全部」可查看所有匹配的电影与剧集。",
+                                    "Switch back to All to see every matching movie and series.",
+                                ),
+                                Some((
+                                    tr(l, "查看全部", "Show All").to_owned(),
+                                    Box::new(move || s.search_filter.set(String::from("all"))),
+                                )),
+                                None,
                             )
                         },
                     ))
-                    .child(view().gap(px(12.0)).child(each(
+                    .child(view().gap(px(SP_3)).child(each(
                         move || filtered_search_results(s),
                         |item| {
                             format!(
@@ -9271,6 +9806,7 @@ fn search_screen(s: State) -> impl IntoElement {
 }
 
 fn search_filter_bar(s: State) -> impl IntoElement {
+    let l = loc(s);
     let counts = move || {
         let items = s.search_results.get();
         let total = items.len();
@@ -9281,24 +9817,26 @@ fn search_filter_bar(s: State) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
-        .px(px(18.0))
-        .pb(px(10.0))
-        .child(search_filter_pill(
-            s,
-            "all",
-            move || format!("全部 {}", counts().0),
-        ))
+        .gap(px(SP_2))
+        .px(px(PAGE_X))
+        .pb(px(SP_3))
+        .child(search_filter_pill(s, "all", move || {
+            format!("{} {}", tr(l, "全部", "All"), counts().0)
+        }))
         .child(when(
             move || counts().1 > 0,
             move || {
-                search_filter_pill(s, "movie", move || format!("电影 {}", counts().1))
+                search_filter_pill(s, "movie", move || {
+                    format!("{} {}", tr(l, "电影", "Movies"), counts().1)
+                })
             },
         ))
         .child(when(
             move || counts().2 > 0,
             move || {
-                search_filter_pill(s, "tv", move || format!("电视剧 {}", counts().2))
+                search_filter_pill(s, "tv", move || {
+                    format!("{} {}", tr(l, "剧集", "Series"), counts().2)
+                })
             },
         ))
 }
@@ -9308,133 +9846,146 @@ fn search_filter_pill(
     value: &'static str,
     label: impl Fn() -> String + 'static,
 ) -> impl IntoElement {
+    let p = pal(s);
     view()
-        .h(px(30.0))
-        .px(px(13.0))
+        .h(px(36.0))
+        .px(px(SP_4))
         .items_center()
         .justify_center()
-        .rounded(px(999.0))
+        .rounded(px(RAD_PILL))
         .border_1()
         .border_color(move || {
             if s.search_filter.get() == value {
-                rgb(0x059669)
+                rgba(p.accent_border)
             } else {
-                rgba(0x0f172a14)
+                rgba(p.border)
             }
         })
         .bg(move || {
             if s.search_filter.get() == value {
-                rgb(0x059669)
+                rgba(p.accent_soft_strong)
             } else {
-                rgb(CARD)
+                rgba(p.surface_glass)
             }
         })
+        .active(|style| style.opacity(0.75))
         .on_press(move || s.search_filter.set(String::from(value)))
         .child(
             text(label)
-                .text_size(px(12.0))
+                .text_size(px(TEXT_MD))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if s.search_filter.get() == value {
-                        rgb(0xffffff)
+                        rgb(p.accent_text)
                     } else {
-                        rgb(TEXT)
+                        rgb(p.text_secondary)
                     }
                 }),
         )
 }
 
 fn search_discovery(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
+
     view()
-        .gap(px(14.0))
+        .gap(px(SP_4))
         .child(when(
             move || !s.search_history.get().is_empty(),
             move || {
-                glass_surface(
-                    view()
-                        .gap(px(10.0))
-                        .rounded(px(20.0))
-                        .px(px(16.0))
-                        .py(px(14.0)),
-                )
+                surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+                    .gap(px(SP_3))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(SP_2))
+                                    .child(kubai_icon(IconName::Clock, 15.0, IconTone::Muted, dk))
+                                    .child(
+                                        text(tr(l, "最近搜索", "Recent Searches"))
+                                            .text_size(px(TEXT_MD))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.text_primary)),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .h(px(32.0))
+                                    .px(px(SP_2))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RAD_SM))
+                                    .active(|style| style.opacity(0.7))
+                                    .on_press(move || clear_search_history(s))
+                                    .child(
+                                        text(tr(l, "清空", "Clear"))
+                                            .text_size(px(TEXT_SM))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(p.text_muted)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(SP_2))
+                            .child(each(
+                                move || s.search_history.get(),
+                                |kw| kw.clone(),
+                                move |kw, _| quick_search_chip(s, kw.get(), false),
+                            )),
+                    )
+            },
+        ))
+        .child(
+            surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+                .gap(px(SP_3))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .justify_between()
+                        .gap(px(SP_2))
+                        .child(kubai_icon(IconName::Search, 15.0, IconTone::Accent, dk))
                         .child(
-                            text("最近搜索")
-                                .text_size(px(13.0))
+                            text(tr(l, "热门搜索", "Trending Searches"))
+                                .text_size(px(TEXT_MD))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT)),
-                        )
-                        .child(
-                            view()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .on_press(move || clear_search_history(s))
-                                .child(
-                                    text("清空")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(MUTED)),
-                                ),
+                                .text_color(rgb(p.text_primary)),
                         ),
                 )
                 .child(
                     view()
                         .flex_row()
                         .flex_wrap()
-                        .gap(px(8.0))
+                        .gap(px(SP_2))
                         .child(each(
-                            move || s.search_history.get(),
+                            move || search_hot_keywords(s),
                             |kw| kw.clone(),
-                            move |kw, _| quick_search_chip(s, kw.get(), false),
+                            move |kw, _| quick_search_chip(s, kw.get(), true),
                         )),
-                )
-            },
-        ))
-        .child(
-            glass_surface(
-                view()
-                    .gap(px(10.0))
-                    .rounded(px(20.0))
-                    .px(px(16.0))
-                    .py(px(14.0)),
-            )
-            .child(
-                text("热门搜索")
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(each(
-                        move || search_hot_keywords(s),
-                        |kw| kw.clone(),
-                        move |kw, _| quick_search_chip(s, kw.get(), true),
-                    )),
-            ),
+                ),
         )
         .child(when(
             move || !s.home_all.get().is_empty(),
             move || {
                 view()
-                    .gap(px(10.0))
+                    .gap(px(SP_3))
                     .child(
-                        text("热门发现")
-                            .px(px(2.0))
-                            .text_size(px(15.0))
+                        text(tr(l, "热门发现", "Popular Right Now"))
+                            .text_size(px(TEXT_LG))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT)),
+                            .text_color(rgb(p.text_primary)),
                     )
                     .child(
                         view()
-                            .gap(px(10.0))
+                            .gap(px(SP_3))
                             .child(each(
                                 move || {
                                     let top: Vec<Candidate> =
@@ -9446,7 +9997,7 @@ fn search_discovery(s: State) -> impl IntoElement {
                                     let (first, second, third) = row.get();
                                     view()
                                         .flex_row()
-                                        .gap(px(10.0))
+                                        .gap(px(SP_3))
                                         .child(
                                             view()
                                                 .flex_1()
@@ -9475,42 +10026,49 @@ fn search_discovery(s: State) -> impl IntoElement {
 }
 
 fn quick_search_chip(s: State, keyword: String, accent: bool) -> impl IntoElement {
+    let p = pal(s);
     let kw_press = keyword.clone();
-    let chip = view()
-        .h(px(32.0))
-        .px(px(13.0))
+    view()
+        .h(px(36.0))
+        .px(px(SP_3))
         .items_center()
         .justify_center()
-        .rounded(px(999.0))
+        .rounded(px(RAD_PILL))
         .border_1()
         .border_color(if accent {
-            rgba(0x10b98130)
+            rgba(p.accent_border)
         } else {
-            rgba(0x0f172a12)
+            rgba(p.border_subtle)
         })
         .bg(if accent {
-            rgba(0x10b98112)
+            rgba(p.accent_soft)
         } else {
-            rgb(0xf4f6f9)
-        });
-    chip.on_press(move || {
-        s.search_query.set(kw_press.clone());
-        run_search(s, kw_press.clone());
-    })
-    .child(
-        text(keyword)
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if accent { rgb(ACCENT_DARK) } else { rgb(TEXT) }),
-    )
+            rgba(p.surface_subtle)
+        })
+        .active(|style| style.opacity(0.74))
+        .on_press(move || {
+            s.search_query.set(kw_press.clone());
+            run_search(s, kw_press.clone());
+        })
+        .child(
+            text(keyword)
+                .text_size(px(TEXT_SM))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if accent {
+                    rgb(p.accent_text)
+                } else {
+                    rgb(p.text_primary)
+                }),
+        )
 }
 
 fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
+
     let is_tv = candidate.media_type == "电视剧";
-    let season_count = candidate
-        .number_of_seasons
-        .unwrap_or(1)
-        .clamp(1, 30);
+    let season_count = candidate.number_of_seasons.unwrap_or(1).clamp(1, 30);
     let selected_season = signal(1_i64);
     let show_seasons = signal(false);
     let busy = signal(false);
@@ -9518,11 +10076,12 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     let feedback_ok = signal(true);
 
     let type_label = if candidate.media_type.trim().is_empty() {
-        String::from("影视")
+        tr(l, "影视", "Media").to_owned()
     } else {
-        candidate.media_type.clone()
+        localize_media_type(l, &candidate.media_type)
     };
-    let vote = vote_text(candidate.vote);
+    let vote_val = vote_positive(candidate.vote);
+
     let sub_media_id = candidate.media_id.clone();
     let sub_title = candidate.title.clone();
     let sub_media_id_global = sub_media_id.clone();
@@ -9542,50 +10101,30 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
-        .child(
-            view()
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .bg(rgb(0xf1f5f9))
-                .child(
-                    text(type_label)
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(MUTED)),
-                ),
-        );
+        .gap(px(SP_2))
+        .child(status_badge(dk, type_label, BadgeTone::Neutral));
     if !candidate.year.trim().is_empty() {
         meta_row = meta_row.child(
             text(candidate.year.clone())
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED)),
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(p.text_muted)),
         );
     }
     if is_tv && season_count > 1 {
+        let seasons_text = match l {
+            Locale::Zh => format!("共 {season_count} 季"),
+            Locale::En => format!("{season_count} Seasons"),
+        };
         meta_row = meta_row.child(
-            text(format!("共 {season_count} 季"))
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED)),
+            text(seasons_text)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(p.text_muted)),
         );
     }
     meta_row = meta_row
         .child(when(
             move || cand_my_sub || is_media_subscribed(s, &sub_media_id, &sub_title),
-            move || {
-                view()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(rgba(0x10b9811a))
-                    .child(
-                        text("已订阅")
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT_DARK)),
-                    )
-            },
+            move || status_badge(dk, tr(l, "已订阅", "Subscribed"), BadgeTone::Accent),
         ))
         .child(when(
             move || {
@@ -9593,19 +10132,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                     cand_my_sub || is_media_subscribed(s, &sub_media_id_global, &sub_title_global);
                 cand_global_sub && !my_sub
             },
-            move || {
-                view()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(rgba(0x0284c718))
-                    .child(
-                        text("全站追更中")
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x0369a1)),
-                    )
-            },
+            move || status_badge(dk, tr(l, "全站追更中", "Site Tracking"), BadgeTone::Info),
         ));
 
     let cand_for_head = candidate.clone();
@@ -9613,28 +10140,24 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     let cand_for_button = candidate.clone();
 
     let mut top_clickable = view()
-        .gap(px(5.0))
+        .gap(px(SP_2))
         .on_press(move || open_candidate_detail(s, cand_for_head.clone()))
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(SP_2))
                 .child(
                     text(candidate.title.clone())
                         .flex_1()
                         .number_of_lines(1u32)
-                        .text_size(px(15.0))
-                        .line_height(px(21.0))
+                        .text_size(px(TEXT_LG))
+                        .line_height(px(22.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT)),
+                        .text_color(rgb(p.text_primary)),
                 )
-                .child(
-                    view()
-                        .opacity(0.4)
-                        .child(icon_img("asset:/icons/chevron-right.png", 14.0)),
-                ),
+                .child(kubai_icon(IconName::ChevronRight, 14.0, IconTone::Muted, dk)),
         )
         .child(meta_row);
 
@@ -9643,9 +10166,9 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         top_clickable = top_clickable.child(
             text(overview)
                 .number_of_lines(2u32)
-                .text_size(px(12.0))
-                .line_height(px(17.0))
-                .text_color(rgb(MUTED)),
+                .text_size(px(TEXT_SM))
+                .line_height(px(18.0))
+                .text_color(rgb(p.text_muted)),
         );
     }
 
@@ -9653,36 +10176,39 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
-        .pt(px(4.0))
+        .gap(px(SP_2))
+        .pt(px(SP_1))
         .child(
             view()
-                .h(px(32.0))
-                .px(px(16.0))
+                .h(px(36.0))
+                .px(px(SP_4))
                 .items_center()
                 .justify_center()
-                .rounded(px(999.0))
+                .rounded(px(RAD_PILL))
                 .border_1()
                 .border_color(move || {
                     let my_sub = !(is_tv && season_count > 1)
-                        && (cand_my_sub || is_media_subscribed(s, &sub_media_id_bd, &sub_title_bd));
+                        && (cand_my_sub
+                            || is_media_subscribed(s, &sub_media_id_bd, &sub_title_bd));
                     if my_sub {
-                        rgba(0x10b98140)
+                        rgba(p.accent_border)
                     } else {
-                        rgb(0x059669)
+                        rgb(p.accent_strong)
                     }
                 })
                 .bg(move || {
                     let my_sub = !(is_tv && season_count > 1)
-                        && (cand_my_sub || is_media_subscribed(s, &sub_media_id_bg, &sub_title_bg));
+                        && (cand_my_sub
+                            || is_media_subscribed(s, &sub_media_id_bg, &sub_title_bg));
                     if my_sub {
-                        rgba(0x10b9811c)
+                        rgba(p.accent_soft)
                     } else {
-                        rgb(0x059669)
+                        rgb(p.accent_strong)
                     }
                 })
                 .shadow_xs()
                 .opacity(move || if busy.get() { 0.55_f32 } else { 1.0_f32 })
+                .active(|style| style.opacity(0.76))
                 .on_press(move || {
                     if busy.get() {
                         return;
@@ -9704,34 +10230,41 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
                 .child(
                     text(move || {
                         if busy.get() {
-                            return String::from("提交中…");
+                            return tr(l, "提交中…", "Saving…").to_owned();
                         }
-                        let my_sub =
-                            cand_my_sub || is_media_subscribed(s, &sub_media_id_btn, &sub_title_btn);
+                        let my_sub = cand_my_sub
+                            || is_media_subscribed(s, &sub_media_id_btn, &sub_title_btn);
                         if is_tv && season_count > 1 {
+                            let sn = selected_season.get();
                             if cand_global_sub && !my_sub {
-                                format!("第 {} 季加入我的订阅", selected_season.get())
+                                match l {
+                                    Locale::Zh => format!("第 {sn} 季加入我的订阅"),
+                                    Locale::En => format!("Add S{sn} to Mine"),
+                                }
                             } else {
-                                format!("订阅第 {} 季", selected_season.get())
+                                match l {
+                                    Locale::Zh => format!("订阅第 {sn} 季"),
+                                    Locale::En => format!("Subscribe S{sn}"),
+                                }
                             }
                         } else if my_sub {
-                            String::from("已订阅")
+                            tr(l, "已订阅", "Subscribed").to_owned()
                         } else if cand_global_sub {
-                            String::from("加入我的订阅")
+                            tr(l, "加入我的订阅", "Add to Mine").to_owned()
                         } else {
-                            String::from("订阅")
+                            tr(l, "订阅", "Subscribe").to_owned()
                         }
                     })
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_SM))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || {
                         let my_sub = !(is_tv && season_count > 1)
                             && (cand_my_sub
                                 || is_media_subscribed(s, &sub_media_id_fg, &sub_title_fg));
                         if my_sub {
-                            rgb(ACCENT_DARK)
+                            rgb(p.accent_text)
                         } else {
-                            rgb(0xffffff)
+                            rgb(p.text_on_accent)
                         }
                     }),
                 ),
@@ -9740,55 +10273,55 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     if is_tv && season_count > 1 {
         action_row = action_row.child(
             view()
-                .h(px(32.0))
-                .pl(px(12.0))
-                .pr(px(9.0))
+                .h(px(36.0))
+                .px(px(SP_3))
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(2.0))
-                .rounded(px(999.0))
+                .gap(px(SP_1))
+                .rounded(px(RAD_PILL))
                 .border_1()
                 .border_color(move || {
                     if show_seasons.get() {
-                        rgba(0x10b98144)
+                        rgba(p.accent_border)
                     } else {
-                        rgba(0x0f172a16)
+                        rgba(p.border)
                     }
                 })
                 .bg(move || {
                     if show_seasons.get() {
-                        rgba(0x10b98118)
+                        rgba(p.accent_soft)
                     } else {
-                        rgb(0xf8fafc)
+                        rgba(p.surface_subtle)
                     }
                 })
+                .active(|style| style.opacity(0.75))
                 .on_press(move || show_seasons.set(!show_seasons.get()))
                 .child(
                     text(move || {
                         if show_seasons.get() {
-                            String::from("收起选季")
+                            tr(l, "收起选季", "Hide").to_owned()
                         } else {
-                            String::from("选季")
+                            tr(l, "选季", "Seasons").to_owned()
                         }
                     })
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_SM))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
                         if show_seasons.get() {
-                            rgb(ACCENT_DARK)
+                            rgb(p.accent_text)
                         } else {
-                            rgb(TEXT)
+                            rgb(p.text_primary)
                         }
                     }),
                 )
                 .child(when(
                     move || show_seasons.get(),
-                    move || icon_img("asset:/icons/chevron-up.png", 12.0),
+                    move || kubai_icon(IconName::ChevronUp, 13.0, IconTone::Accent, dk),
                 ))
                 .child(when(
                     move || !show_seasons.get(),
-                    move || icon_img("asset:/icons/chevron-down.png", 12.0),
+                    move || kubai_icon(IconName::ChevronDown, 13.0, IconTone::Muted, dk),
                 )),
         );
     }
@@ -9796,7 +10329,7 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
     let mut info = view()
         .flex_1()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(SP_2))
         .child(top_clickable)
         .child(action_row);
 
@@ -9805,44 +10338,51 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
             move || show_seasons.get(),
             move || {
                 view()
-                    .pt(px(4.0))
+                    .pt(px(SP_1))
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(6.0))
+                    .gap(px(SP_2))
                     .child(each(
                         move || (1..=season_count).collect::<Vec<i64>>(),
                         |season| season.to_string(),
                         move |season, _| {
                             let season_number = season.get();
+                            let sn_label = match l {
+                                Locale::Zh => format!("第 {season_number} 季"),
+                                Locale::En => format!("S{season_number}"),
+                            };
                             view()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(999.0))
+                                .h(px(32.0))
+                                .px(px(SP_3))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RAD_PILL))
                                 .border_1()
                                 .border_color(move || {
                                     if selected_season.get() == season_number {
-                                        rgb(0x059669)
+                                        rgba(p.accent_border)
                                     } else {
-                                        rgb(BORDER)
+                                        rgba(p.border)
                                     }
                                 })
                                 .bg(move || {
                                     if selected_season.get() == season_number {
-                                        rgb(0x059669)
+                                        rgb(p.accent_strong)
                                     } else {
-                                        rgb(CARD)
+                                        rgba(p.surface_elevated)
                                     }
                                 })
+                                .active(|style| style.opacity(0.75))
                                 .on_press(move || selected_season.set(season_number))
                                 .child(
-                                    text(format!("第 {season_number} 季"))
-                                        .text_size(px(11.0))
+                                    text(sn_label)
+                                        .text_size(px(TEXT_XS))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || {
                                             if selected_season.get() == season_number {
-                                                rgb(0xffffff)
+                                                rgb(p.text_on_accent)
                                             } else {
-                                                rgb(TEXT)
+                                                rgb(p.text_primary)
                                             }
                                         }),
                                 )
@@ -9856,51 +10396,39 @@ fn search_result_card(s: State, candidate: Candidate) -> impl IntoElement {
         move || !feedback.get().trim().is_empty(),
         move || {
             text(move || feedback.get())
-                .text_size(px(11.0))
+                .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if feedback_ok.get() {
-                        rgb(ACCENT_DARK)
+                        rgb(p.accent_text)
                     } else {
-                        rgb(DANGER)
+                        rgb(p.danger_text)
                     }
                 })
         },
     ));
 
+    let poster_r = inner_radius(RAD_XL, SP_3);
     let mut poster_wrap = view()
         .relative()
         .flex_shrink_0()
         .on_press(move || open_candidate_detail(s, cand_for_poster.clone()))
-        .child(poster_box(candidate.poster.as_deref(), 86.0, 126.0));
-    if !vote.is_empty() {
+        .child(poster_box(dk, candidate.poster.as_deref(), 84.0, 124.0, poster_r));
+    if let Some(v) = vote_val {
         poster_wrap = poster_wrap.child(
             view()
                 .absolute()
-                .left(px(5.0))
-                .bottom(px(5.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .bg(rgba(0x0f172acc))
-                .child(
-                    text(vote)
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xfbbf24)),
-                ),
+                .left(px(SP_1))
+                .bottom(px(SP_1))
+                .child(rating_pill(dk, v)),
         );
     }
 
-    glass_list_card(
-        view()
-            .flex_row()
-            .gap(px(12.0))
-            .rounded(px(20.0))
-            .p(px(12.0)),
-    )
-    .child(poster_wrap)
-    .child(info)
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_3)
+        .flex_row()
+        .gap(px(SP_3))
+        .child(poster_wrap)
+        .child(info)
 }
 
 // ---------- Profile screen ----------
@@ -9929,227 +10457,317 @@ fn resolved_server_name(s: State) -> String {
 }
 
 fn profile_stat_card(
+    s: State,
     value: impl IntoReactive<SharedString> + 'static,
     label: impl IntoReactive<SharedString> + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    glass_surface(
-        view()
-            .flex_1()
-            .gap(px(4.0))
-            .rounded(px(20.0))
-            .px(px(15.0))
-            .py(px(15.0)),
-    )
-    .active(|style| style.opacity(0.75))
-    .on_press(on_press)
-    .child(
-        text(value)
-            .text_size(px(22.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(TEXT)),
-    )
-    .child(
-        text(label)
-            .text_size(px(12.0))
-            .text_color(rgb(MUTED)),
-    )
+    let dk = is_dark(s);
+    let p = pal(s);
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(SP_3))
+        .active(|style| style.opacity(0.76))
+        .on_press(on_press)
+        .child(
+            view()
+                .gap(px(SP_1))
+                .child(
+                    text(value)
+                        .text_size(px(TEXT_2XL))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(p.text_primary)),
+                )
+                .child(
+                    text(label)
+                        .text_size(px(TEXT_SM))
+                        .text_color(rgb(p.text_muted)),
+                ),
+        )
+        .child(kubai_icon(IconName::ChevronRight, 16.0, IconTone::Muted, dk))
 }
 
 fn profile_info_row(
+    s: State,
     label: &'static str,
     value: impl IntoReactive<SharedString> + 'static,
     accent: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
+    let p = pal(s);
     view()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .py(px(9.0))
+        .gap(px(SP_3))
+        .py(px(SP_3))
         .child(
             text(label)
-                .text_size(px(13.0))
-                .text_color(rgb(MUTED)),
+                .text_size(px(TEXT_MD))
+                .text_color(rgb(p.text_muted)),
         )
         .child(
             text(value)
                 .number_of_lines(1u32)
-                .text_size(px(13.0))
+                .text_size(px(TEXT_MD))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || if accent() { rgb(ACCENT_DARK) } else { rgb(TEXT) }),
+                .text_color(move || {
+                    if accent() {
+                        rgb(p.accent_text)
+                    } else {
+                        rgb(p.text_primary)
+                    }
+                }),
         )
 }
 
 fn wechat_account(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
     let confirming = signal(false);
     let error = signal(String::new());
-    glass_surface(
-        view()
-            .gap(px(10.0))
-            .rounded(px(20.0))
-            .px(px(16.0))
-            .py(px(15.0)),
-    )
-    .child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                text("微信一键登录")
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT)),
-            )
-            .child(
-                view()
-                    .px(px(9.0))
-                    .py(px(3.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgba(0x10b98144))
-                    .bg(rgba(0xd1fae5cc))
-                    .child(
-                        text("已开启")
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT_DARK)),
-                    ),
-            ),
-    )
-    .child(
-        text(move || {
-            if confirming.get() {
-                "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。"
-            } else {
-                "下次打开免绑定码登录；退出登录会保留微信关联。"
-            }
-        })
-        .text_size(px(12.0))
-        .line_height(px(18.0))
-        .text_color(rgb(MUTED)),
-    )
-    .child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                glass_danger_pill(
-                    view()
-                        .h(px(34.0))
-                        .px(px(14.0))
-                        .items_center()
-                        .justify_center(),
-                )
-                .active(|style| style.opacity(0.7))
-                .on_press(move || {
-                    if s.logout_busy.get() {
-                        return;
-                    }
-                    if !confirming.get() {
-                        confirming.set(true);
-                        return;
-                    }
-                    s.logout_busy.set(true);
-                    error.set(String::new());
-                    let token = s.token.get();
-                    let _ = spawn(async move {
-                        match api::unlink(&token).await {
-                            Ok(_) => clear_session(s),
-                            Err(err) if err.unauthorized => {
-                                handle_unauthorized(s, err);
-                            }
-                            Err(err) => {
-                                s.logout_busy.set(false);
-                                error.set(err.message);
-                            }
-                        }
-                    });
-                })
+
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+        .gap(px(SP_3))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .child(
-                    text(move || {
-                        if confirming.get() {
-                            "确认解除"
-                        } else {
-                            "解除微信关联"
+                    text(tr(l, "微信一键登录", "WeChat One-Tap Sign-In"))
+                        .text_size(px(TEXT_BASE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text_primary)),
+                )
+                .child(status_badge(dk, tr(l, "已开启", "Enabled"), BadgeTone::Accent)),
+        )
+        .child(
+            text(tr(
+                l,
+                "下次打开免绑定码登录；普通退出登录会保留微信关联。",
+                "Skip the bind code next time. Regular sign-out keeps your WeChat link.",
+            ))
+            .text_size(px(TEXT_SM))
+            .line_height(px(18.0))
+            .text_color(rgb(p.text_muted)),
+        )
+        .child(when(
+            move || !confirming.get(),
+            move || {
+                view().flex_row().child(action_button(
+                    dk,
+                    tr(l, "解除微信关联", "Unlink WeChat"),
+                    None,
+                    ButtonVariant::Danger,
+                    true,
+                    move || {
+                        if !s.logout_busy.get() {
+                            confirming.set(true);
                         }
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(DANGER)),
-                ),
-            )
-            .child(when(
-                move || confirming.get(),
-                move || {
-                    text_link("取消", move || {
+                    },
+                ))
+            },
+        ))
+        .child(when(
+            move || confirming.get(),
+            move || {
+                confirm_panel(
+                    dk,
+                    tr(
+                        l,
+                        "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。",
+                        "Unlinking signs out all linked devices. You will need a bind code next time.",
+                    ),
+                    tr(l, "确认解除", "Unlink"),
+                    tr(l, "取消", "Cancel"),
+                    s.logout_busy.get(),
+                    move || {
                         if !s.logout_busy.get() {
                             confirming.set(false);
                             error.set(String::new());
                         }
-                    })
-                },
-            )),
-    )
-    .child(when(
-        move || !error.get().is_empty(),
-        move || {
-            text(move || error.get())
-                .text_size(px(12.0))
-                .text_color(rgb(DANGER))
-        },
-    ))
+                    },
+                    move || {
+                        if s.logout_busy.get() {
+                            return;
+                        }
+                        s.logout_busy.set(true);
+                        error.set(String::new());
+                        let token = s.token.get();
+                        spawn_app(async move {
+                            match api::unlink(&token).await {
+                                Ok(_) => clear_session(s),
+                                Err(err) if err.unauthorized => {
+                                    handle_unauthorized(s, err);
+                                }
+                                Err(err) => {
+                                    s.logout_busy.set(false);
+                                    error.set(err.message.clone());
+                                    show_toast(s, ToastTone::Error, err.message);
+                                }
+                            }
+                        });
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || !error.get().is_empty(),
+            move || {
+                text(move || error.get())
+                    .text_size(px(TEXT_SM))
+                    .text_color(rgb(p.danger_text))
+            },
+        ))
+}
+
+fn profile_preferences_card(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
+
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+        .gap(px(SP_4))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(SP_2))
+                .child(kubai_icon(IconName::Sliders, 16.0, IconTone::Accent, dk))
+                .child(
+                    text(tr(l, "显示与语言", "Appearance & Language"))
+                        .text_size(px(TEXT_BASE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text_primary)),
+                ),
+        )
+        .child(
+            view()
+                .gap(px(SP_2))
+                .child(
+                    text(tr(l, "外观主题", "Appearance"))
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text_muted)),
+                )
+                .child(
+                    segment_track(dk)
+                        .child(segment_item(
+                            dk,
+                            tr(l, "跟随系统", "System"),
+                            Some(IconName::Monitor),
+                            move || s.theme_pref.get() == ThemePref::System,
+                            true,
+                            move || set_theme_pref(s, ThemePref::System),
+                        ))
+                        .child(segment_item(
+                            dk,
+                            tr(l, "浅色", "Light"),
+                            Some(IconName::Sun),
+                            move || s.theme_pref.get() == ThemePref::Light,
+                            true,
+                            move || set_theme_pref(s, ThemePref::Light),
+                        ))
+                        .child(segment_item(
+                            dk,
+                            tr(l, "深色", "Dark"),
+                            Some(IconName::Moon),
+                            move || s.theme_pref.get() == ThemePref::Dark,
+                            true,
+                            move || set_theme_pref(s, ThemePref::Dark),
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .gap(px(SP_2))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_1))
+                        .child(kubai_icon(IconName::Globe, 13.0, IconTone::Muted, dk))
+                        .child(
+                            text(tr(l, "界面语言", "Language"))
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text_muted)),
+                        ),
+                )
+                .child(
+                    segment_track(dk)
+                        .child(segment_item(
+                            dk,
+                            "中文",
+                            None,
+                            move || s.locale.get() == Locale::Zh,
+                            true,
+                            move || set_locale(s, Locale::Zh),
+                        ))
+                        .child(segment_item(
+                            dk,
+                            "English",
+                            None,
+                            move || s.locale.get() == Locale::En,
+                            true,
+                            move || set_locale(s, Locale::En),
+                        )),
+                ),
+        )
 }
 
 fn profile_screen(s: State) -> impl IntoElement {
-    cleanup(move || s.logout_busy.set(false));
+    cleanup(move || {
+        s.logout_busy.set(false);
+        s.logout_confirm.set(false);
+    });
+    let dk = is_dark(s);
+    let l = loc(s);
+    let p = pal(s);
 
     view()
         .flex_1()
         .child(page_header(
             s,
-            "我的",
+            tr(l, "我的", "Profile"),
             move || {
                 if s.profile_loading.get() {
-                    String::from("正在刷新账号信息…")
+                    tr(l, "正在刷新账号信息…", "Refreshing account…").to_owned()
                 } else {
-                    String::from("个人账号与授权状态")
+                    tr(l, "个人账号、外观与语言设置", "Account, appearance & language").to_owned()
                 }
             },
             move || refresh_profile(s),
         ))
-        .child(error_banner(s.profile_error, move || refresh_profile(s)))
+        .child(error_banner(s, s.profile_error, move || refresh_profile(s)))
         .child(
             scroll().flex_1().child(
                 view()
-                    .px(px(18.0))
-                    .pb(px(108.0))
-                    .gap(px(12.0))
+                    .px(px(PAGE_X))
+                    .pb(px(DOCK_CLEARANCE))
+                    .gap(px(SP_4))
                     .child(
-                        glass_surface(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(14.0))
-                                .rounded(px(22.0))
-                                .p(px(16.0)),
-                        )
+                        surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SP_4))
                             .child(
                                 view()
-                                    .h(px(54.0))
-                                    .w(px(54.0))
+                                    .h(px(56.0))
+                                    .w(px(56.0))
                                     .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(999.0))
+                                    .rounded(px(RAD_PILL))
                                     .border_1()
-                                    .border_color(rgba(0x6ee7b799))
+                                    .border_color(rgba(p.accent_border))
                                     .bg_linear_to_b()
-                                    .gradient_from(rgba(0x10b981f0))
-                                    .gradient_to(rgba(0x047857fa))
+                                    .gradient_from(rgba(p.accent_grad_from))
+                                    .gradient_to(rgba(p.accent_grad_to))
                                     .shadow_sm()
                                     .child(
                                         text(move || {
@@ -10162,20 +10780,20 @@ fn profile_screen(s: State) -> impl IntoElement {
                                                 })
                                                 .unwrap_or_else(|| String::from("E"))
                                         })
-                                        .text_size(px(22.0))
+                                        .text_size(px(TEXT_2XL))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xffffff)),
+                                        .text_color(rgb(p.text_on_accent)),
                                     ),
                             )
                             .child(
                                 view()
                                     .flex_1()
-                                    .gap(px(5.0))
+                                    .gap(px(SP_1))
                                     .child(
                                         view()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .gap(px(SP_2))
                                             .child(
                                                 text(move || {
                                                     let name = s
@@ -10184,153 +10802,149 @@ fn profile_screen(s: State) -> impl IntoElement {
                                                         .map(|u| u.username.trim().to_owned())
                                                         .unwrap_or_default();
                                                     if name.is_empty() {
-                                                        String::from("Emby 用户")
+                                                        tr(l, "Emby 用户", "Emby User").to_owned()
                                                     } else {
                                                         name
                                                     }
                                                 })
                                                 .number_of_lines(1u32)
-                                                .text_size(px(18.0))
+                                                .text_size(px(TEXT_XL))
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(TEXT)),
+                                                .text_color(rgb(p.text_primary)),
                                             )
-                                            .child(
-                                                view()
-                                                    .flex_shrink_0()
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(move || {
-                                                        if s.user
-                                                            .get()
-                                                            .as_ref()
-                                                            .is_some_and(is_real_emby_user)
-                                                        {
-                                                            rgb(ACCENT_SOFT)
-                                                        } else {
-                                                            rgb(0xf3f4f6)
-                                                        }
-                                                    })
-                                                    .child(
-                                                        text(move || {
-                                                            if s.user
-                                                                .get()
-                                                                .as_ref()
-                                                                .is_some_and(is_real_emby_user)
-                                                            {
-                                                                "Emby 账号"
-                                                            } else {
-                                                                "白名单授权"
-                                                            }
-                                                        })
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || {
-                                                            if s.user
-                                                                .get()
-                                                                .as_ref()
-                                                                .is_some_and(is_real_emby_user)
-                                                            {
-                                                                rgb(ACCENT_DARK)
-                                                            } else {
-                                                                rgb(MUTED)
-                                                            }
-                                                        }),
-                                                    ),
-                                            ),
+                                            .child(when(
+                                                move || {
+                                                    s.user
+                                                        .get()
+                                                        .as_ref()
+                                                        .is_some_and(is_real_emby_user)
+                                                },
+                                                move || {
+                                                    status_badge(
+                                                        dk,
+                                                        tr(l, "Emby 账号", "Emby"),
+                                                        BadgeTone::Accent,
+                                                    )
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    !s.user
+                                                        .get()
+                                                        .as_ref()
+                                                        .is_some_and(is_real_emby_user)
+                                                },
+                                                move || {
+                                                    status_badge(
+                                                        dk,
+                                                        tr(l, "白名单授权", "Allowlist"),
+                                                        BadgeTone::Neutral,
+                                                    )
+                                                },
+                                            )),
                                     )
                                     .child(
                                         text(move || {
                                             let server = resolved_server_name(s);
                                             if !server.is_empty() {
-                                                format!("Emby 服务器：{server}")
+                                                match l {
+                                                    Locale::Zh => format!("Emby 服务器：{server}"),
+                                                    Locale::En => format!("Emby Server: {server}"),
+                                                }
                                             } else if s
                                                 .user
                                                 .get()
                                                 .as_ref()
                                                 .is_some_and(is_real_emby_user)
                                             {
-                                                String::from("已关联 Emby 账号")
+                                                tr(l, "已关联 Emby 账号", "Linked to Emby account")
+                                                    .to_owned()
                                             } else {
-                                                String::from("在公众号发送 /emby 可绑定个人 Emby 账号")
+                                                tr(
+                                                    l,
+                                                    "在公众号发送 /emby 可绑定个人 Emby 账号",
+                                                    "Send /emby in WeChat to link your Emby account",
+                                                )
+                                                .to_owned()
                                             }
                                         })
                                         .number_of_lines(2u32)
-                                        .text_size(px(12.0))
-                                        .line_height(px(17.0))
-                                        .text_color(rgb(MUTED)),
+                                        .text_size(px(TEXT_SM))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(p.text_muted)),
                                     ),
                             ),
                     )
                     .child(
-                        view()
-                            .flex_row()
-                            .child(profile_stat_card(
-                                move || s.my_subs_total.get().to_string(),
-                                "我的订阅",
-                                move || switch_main_tab(s, Tab::Subscriptions),
-                            )),
-                    )
-                    .child(
-                        glass_surface(
-                            view()
-                                .rounded(px(20.0))
-                                .px(px(16.0))
-                                .py(px(12.0)),
-                        )
-                        .child(
-                            view().pb(px(4.0)).child(
-                                text("账号信息")
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT)),
-                            ),
-                        )
-                        .child(profile_info_row(
-                            "Emby 账号",
-                            move || match s.user.get() {
-                                Some(user) if is_real_emby_user(&user) => user.username,
-                                _ => String::from("未绑定（白名单模式）"),
-                            },
-                            move || false,
-                        ))
-                        .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a0f)))
-                        .child(profile_info_row(
-                            "媒体服务器",
-                            move || {
-                                let server = resolved_server_name(s);
-                                if server.is_empty() {
-                                    String::from("进入媒体库后同步")
-                                } else {
-                                    server
-                                }
-                            },
-                            move || false,
-                        ))
-                        .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a0f)))
-                        .child(profile_info_row(
-                            "授权方式",
-                            move || {
-                                if s.user.get().as_ref().is_some_and(is_real_emby_user) {
-                                    String::from("Emby 账号关联")
-                                } else {
-                                    String::from("公众号白名单")
-                                }
-                            },
-                            move || false,
-                        ))
-                        .child(view().h(px(1.0)).w_full().bg(rgba(0x0f172a0f)))
-                        .child(profile_info_row(
-                            "登录方式",
-                            move || {
-                                if s.user.get().is_some_and(|u| u.wechat_linked) {
-                                    String::from("微信一键登录")
-                                } else {
-                                    String::from("绑定码登录")
-                                }
-                            },
-                            move || s.user.get().is_some_and(|u| u.wechat_linked),
+                        view().flex_row().child(profile_stat_card(
+                            s,
+                            move || s.my_subs_total.get().to_string(),
+                            tr(l, "我的订阅", "My Subscriptions"),
+                            move || switch_main_tab(s, Tab::Subscriptions),
                         )),
+                    )
+                    .child(profile_preferences_card(s))
+                    .child(
+                        surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+                            .child(
+                                view().pb(px(SP_1)).child(
+                                    text(tr(l, "账号信息", "Account Details"))
+                                        .text_size(px(TEXT_BASE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_primary)),
+                                ),
+                            )
+                            .child(profile_info_row(
+                                s,
+                                tr(l, "Emby 账号", "Emby Account"),
+                                move || match s.user.get() {
+                                    Some(user) if is_real_emby_user(&user) => user.username,
+                                    _ => tr(l, "未绑定（白名单模式）", "Not linked (Allowlist)")
+                                        .to_owned(),
+                                },
+                                move || false,
+                            ))
+                            .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                            .child(profile_info_row(
+                                s,
+                                tr(l, "媒体服务器", "Media Server"),
+                                move || {
+                                    let server = resolved_server_name(s);
+                                    if server.is_empty() {
+                                        tr(l, "进入媒体库后同步", "Syncs when opening Library")
+                                            .to_owned()
+                                    } else {
+                                        server
+                                    }
+                                },
+                                move || false,
+                            ))
+                            .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                            .child(profile_info_row(
+                                s,
+                                tr(l, "授权方式", "Authorization"),
+                                move || {
+                                    if s.user.get().as_ref().is_some_and(is_real_emby_user) {
+                                        tr(l, "Emby 账号关联", "Emby Account").to_owned()
+                                    } else {
+                                        tr(l, "公众号白名单", "WeChat Allowlist").to_owned()
+                                    }
+                                },
+                                move || false,
+                            ))
+                            .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                            .child(profile_info_row(
+                                s,
+                                tr(l, "登录方式", "Sign-In Method"),
+                                move || {
+                                    if s.user.get().is_some_and(|u| u.wechat_linked) {
+                                        tr(l, "微信一键登录", "WeChat One-Tap").to_owned()
+                                    } else {
+                                        tr(l, "绑定码登录", "Bind Code").to_owned()
+                                    }
+                                },
+                                move || s.user.get().is_some_and(|u| u.wechat_linked),
+                            )),
                     )
                     .child(when(
                         move || s.user.get().is_some_and(|user| user.wechat_linked),
@@ -10339,50 +10953,74 @@ fn profile_screen(s: State) -> impl IntoElement {
                     .child(when(
                         move || s.user.get().is_some_and(|user| !user.wechat_linked),
                         move || {
-                            glass_surface(
-                                view()
-                                    .gap(px(6.0))
-                                    .rounded(px(20.0))
-                                    .px(px(16.0))
-                                    .py(px(14.0)),
-                            )
-                            .child(
-                                text("未开启微信一键登录")
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT)),
-                            )
-                            .child(
-                                text("退出后选择「绑定微信并登录」，下次打开即可免绑定码直接登录。")
-                                    .text_size(px(12.0))
+                            surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+                                .gap(px(SP_2))
+                                .child(
+                                    text(tr(l, "未开启微信一键登录", "WeChat One-Tap Not Enabled"))
+                                        .text_size(px(TEXT_BASE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_primary)),
+                                )
+                                .child(
+                                    text(tr(
+                                        l,
+                                        "退出后选择「绑定微信并登录」，下次打开即可免绑定码直接登录。",
+                                        "Sign out and choose Link WeChat to sign in without a bind code next time.",
+                                    ))
+                                    .text_size(px(TEXT_SM))
                                     .line_height(px(18.0))
-                                    .text_color(rgb(MUTED)),
+                                    .text_color(rgb(p.text_muted)),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || !s.logout_confirm.get(),
+                        move || {
+                            action_button(
+                                dk,
+                                tr(l, "退出登录", "Sign Out"),
+                                Some(IconName::LogOut),
+                                ButtonVariant::Danger,
+                                false,
+                                move || {
+                                    if !s.logout_busy.get() {
+                                        s.logout_confirm.set(true);
+                                    }
+                                },
+                            )
+                            .w_full()
+                        },
+                    ))
+                    .child(when(
+                        move || s.logout_confirm.get(),
+                        move || {
+                            confirm_panel(
+                                dk,
+                                tr(
+                                    l,
+                                    "确认退出当前账号吗？微信一键登录关联会继续保留。",
+                                    "Sign out of this account? Your WeChat one-tap link will be preserved.",
+                                ),
+                                tr(l, "确认退出", "Sign Out"),
+                                tr(l, "取消", "Cancel"),
+                                s.logout_busy.get(),
+                                move || {
+                                    if !s.logout_busy.get() {
+                                        s.logout_confirm.set(false);
+                                    }
+                                },
+                                move || do_logout(s),
                             )
                         },
                     ))
                     .child(
-                        glass_danger_pill(
-                            view()
-                                .h(px(46.0))
-                                .w_full()
-                                .items_center()
-                                .justify_center(),
-                        )
-                        .opacity(move || if s.logout_busy.get() { 0.55_f32 } else { 1.0_f32 })
-                        .active(|style| style.opacity(0.75))
-                        .on_press(move || do_logout(s))
-                        .child(
-                            text("退出登录")
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(DANGER)),
-                        ),
-                    )
-                    .child(
-                        view().items_center().pt(px(4.0)).child(
-                            text(format!("Emby 门户 · v{APP_VERSION}"))
-                                .text_size(px(11.0))
-                                .text_color(rgb(SUBTLE)),
+                        view().items_center().pt(px(SP_1)).child(
+                            text(match l {
+                                Locale::Zh => format!("Emby 门户 · v{APP_VERSION}"),
+                                Locale::En => format!("Emby Portal · v{APP_VERSION}"),
+                            })
+                            .text_size(px(TEXT_XS))
+                            .text_color(rgb(p.text_muted)),
                         ),
                     ),
             ),
@@ -10526,5 +11164,185 @@ mod calendar_tests {
         assert_eq!(cross_year.first().unwrap().date, "2026-12-01");
         assert_eq!(cross_year.last().unwrap().date, "2027-02-28");
         assert_eq!(cross_year.len(), 31 + 31 + 28);
+    }
+
+    #[test]
+    fn design_tokens_enforce_4px_grid_and_concentric_radii() {
+        for sp in [
+            SP_1,
+            SP_2,
+            SP_3,
+            SP_4,
+            SP_5,
+            SP_6,
+            SP_8,
+            SP_10,
+            SP_11,
+            SP_12,
+            PAGE_X,
+            DOCK_CLEARANCE,
+        ] {
+            assert_eq!((sp as i32) % 4, 0, "spacing {sp} must sit on 4px grid");
+        }
+        assert_eq!(inner_radius(RAD_XL, SP_3), RAD_SM);
+        assert_eq!(inner_radius(RAD_LG, SP_1), RAD_MD);
+        assert_eq!(inner_radius(RAD_MD, SP_1), RAD_SM);
+        assert_eq!(inner_radius(RAD_PILL, SP_2), RAD_PILL);
+        assert_eq!(inner_radius(RAD_SM, SP_3), RAD_XS);
+    }
+
+    #[test]
+    fn i18n_formats_bilingual_dates_and_labels() {
+        assert_eq!(Locale::from_str("zh"), Locale::Zh);
+        assert_eq!(Locale::from_str("en-US"), Locale::En);
+        assert_eq!(tr(Locale::Zh, "首页", "Home"), "首页");
+        assert_eq!(tr(Locale::En, "首页", "Home"), "Home");
+        assert_eq!(i18n::format_month_label(Locale::Zh, 2026, 4), "2026年4月");
+        assert_eq!(i18n::format_month_label(Locale::En, 2026, 4), "Apr 2026");
+        assert_eq!(format_short_month_day(Locale::Zh, 4, 17), "4月17日");
+        assert_eq!(format_short_month_day(Locale::En, 4, 17), "Apr 17");
+        assert_eq!(weekday_short(Locale::Zh, 1), "一");
+        assert_eq!(weekday_short(Locale::En, 1), "Mon");
+        assert_eq!(i18n::localize_media_type(Locale::En, "电视剧"), "Series");
+        assert_eq!(i18n::localize_media_type(Locale::Zh, "movie"), "电影");
+        assert_eq!(localize_sub_state(Locale::En, "R"), "Active");
+        assert_eq!(localize_category_title(Locale::En, "showing"), "Now Playing");
+    }
+
+    #[test]
+    fn kubai_icon_assets_exist_on_disk() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // Every (IconName, filled, IconTone) combination used across lib.rs & ui.rs
+        let used: &[(IconName, bool, IconTone)] = &[
+            (IconName::Home, false, IconTone::Muted),
+            (IconName::Home, true, IconTone::Accent),
+            (IconName::Bookmark, false, IconTone::Muted),
+            (IconName::Bookmark, true, IconTone::Accent),
+            (IconName::Film, false, IconTone::Muted),
+            (IconName::Film, true, IconTone::Accent),
+            (IconName::User, false, IconTone::Muted),
+            (IconName::User, true, IconTone::Accent),
+            (IconName::Search, false, IconTone::Primary),
+            (IconName::Search, false, IconTone::Muted),
+            (IconName::Search, false, IconTone::Accent),
+            (IconName::Search, false, IconTone::OnSolid),
+            (IconName::Refresh, false, IconTone::Primary),
+            (IconName::Refresh, false, IconTone::OnSolid),
+            (IconName::ChevronLeft, false, IconTone::Primary),
+            (IconName::ChevronLeft, false, IconTone::OnSolid),
+            (IconName::ChevronRight, false, IconTone::Primary),
+            (IconName::ChevronRight, false, IconTone::Muted),
+            (IconName::ChevronRight, false, IconTone::OnSolid),
+            (IconName::ChevronUp, false, IconTone::Accent),
+            (IconName::ChevronUp, false, IconTone::OnSolid),
+            (IconName::ChevronDown, false, IconTone::Muted),
+            (IconName::ChevronDown, false, IconTone::OnSolid),
+            (IconName::ArrowRight, false, IconTone::Accent),
+            (IconName::ArrowUpRight, false, IconTone::Accent),
+            (IconName::ArrowUpRight, false, IconTone::Warning),
+            (IconName::Close, false, IconTone::Muted),
+            (IconName::LayoutGrid, false, IconTone::Accent),
+            (IconName::LayoutGrid, false, IconTone::Muted),
+            (IconName::LayoutList, false, IconTone::Accent),
+            (IconName::LayoutList, false, IconTone::Muted),
+            (IconName::Calendar, false, IconTone::Accent),
+            (IconName::Calendar, false, IconTone::Muted),
+            (IconName::Clock, false, IconTone::Accent),
+            (IconName::Clock, false, IconTone::Muted),
+            (IconName::Star, true, IconTone::Amber),
+            (IconName::Sun, false, IconTone::Primary),
+            (IconName::Sun, false, IconTone::Muted),
+            (IconName::Sun, false, IconTone::Accent),
+            (IconName::Moon, false, IconTone::Primary),
+            (IconName::Moon, false, IconTone::Muted),
+            (IconName::Moon, false, IconTone::Accent),
+            (IconName::Monitor, false, IconTone::Muted),
+            (IconName::Monitor, false, IconTone::Accent),
+            (IconName::Globe, false, IconTone::Primary),
+            (IconName::Globe, false, IconTone::Muted),
+            (IconName::LogOut, false, IconTone::Danger),
+            (IconName::Alert, false, IconTone::Danger),
+            (IconName::CheckCircle, false, IconTone::Accent),
+            (IconName::Info, false, IconTone::Warning),
+            (IconName::Info, false, IconTone::OnSolid),
+            (IconName::Sliders, false, IconTone::Accent),
+        ];
+        for &(name, filled, tone) in used {
+            for is_dark in [false, true] {
+                let uri = line_icon_asset(name, filled, tone, is_dark);
+                let rel = uri.strip_prefix("asset:/").expect("asset uri");
+                let path = root.join("assets").join(rel);
+                assert!(path.exists(), "missing Kubai icon asset: {}", path.display());
+            }
+        }
+        for duo in [
+            DuotoneIcon::Popcorn,
+            DuotoneIcon::Inbox,
+            DuotoneIcon::Clapperboard,
+            DuotoneIcon::Flame,
+            DuotoneIcon::Server,
+            DuotoneIcon::Search,
+            DuotoneIcon::Upgrade,
+        ] {
+            for is_dark in [false, true] {
+                let uri = duotone_icon_asset(duo, is_dark);
+                let rel = uri.strip_prefix("asset:/").expect("asset uri");
+                let path = root.join("assets").join(rel);
+                assert!(
+                    path.exists(),
+                    "missing Kubai duotone asset: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_code_has_zero_emojis_or_legacy_icon_paths() {
+        let lib_src = include_str!("lib.rs");
+        let ui_src = include_str!("ui.rs");
+        let icons_src = include_str!("icons.rs");
+        let tokens_src = include_str!("tokens.rs");
+        let i18n_src = include_str!("i18n.rs");
+        let lib_prod = lib_src.split("#[cfg(test)]").next().unwrap_or(lib_src);
+
+        let forbidden_chars = [
+            '\u{2605}',
+            '\u{2606}',
+            '\u{00D7}',
+            '\u{2197}',
+            '\u{2039}',
+            '\u{203A}',
+            '\u{1F50E}',
+            '\u{1F3AC}',
+            '\u{1F4FA}',
+            '\u{1F4ED}',
+            '\u{1F525}',
+            '\u{1F37F}',
+            '\u{1F50C}',
+        ];
+
+        for (name, src) in [
+            ("lib.rs", lib_prod),
+            ("ui.rs", ui_src),
+            ("icons.rs", icons_src),
+            ("tokens.rs", tokens_src),
+            ("i18n.rs", i18n_src),
+        ] {
+            for ch in forbidden_chars {
+                assert!(
+                    !src.contains(ch),
+                    "{name} still contains forbidden emoji/pseudo-icon U+{:04X}",
+                    ch as u32
+                );
+            }
+            for seg in src.split("asset:/icons/").skip(1) {
+                assert!(
+                    seg.starts_with("kb-"),
+                    "{name} references legacy non-Kubai icon path: asset:/icons/{}",
+                    seg.chars().take(24).collect::<String>()
+                );
+            }
+        }
     }
 }

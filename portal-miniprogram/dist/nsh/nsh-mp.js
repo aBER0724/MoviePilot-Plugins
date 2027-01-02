@@ -473,6 +473,19 @@ function start(page, host = wxHost(), path = WASM_PATH) {
           } catch (_) {}
           return
         }
+        if (op === 0 && key === '__nsh_nav_theme__') {
+          try {
+            const dark = value === 'dark'
+            if (typeof wx !== 'undefined' && typeof wx.setNavigationBarColor === 'function') {
+              wx.setNavigationBarColor({
+                frontColor: dark ? '#ffffff' : '#000000',
+                backgroundColor: dark ? '#0B111C' : '#F4F7FA',
+                animation: { duration: 180, timingFunc: 'easeInOut' },
+              })
+            }
+          } catch (_) {}
+          return
+        }
         if (op === 2) storage = {}
         else if (op === 1) delete storage[key]
         else storage[key] = value

@@ -12,6 +12,7 @@ let errors = []
 let logs = []
 let copiedLinks = []
 let toasts = []
+let navBarColors = []
 
 const user = { username: 'aBER', server: '家里 Emby' }
 // Pre-seed seen history watermark = 500 so newer history items (501, 502) trigger unseen new-arrival badge/banner
@@ -216,6 +217,10 @@ global.wx = {
   },
   showToast(opts) {
     toasts.push(opts && opts.title ? opts.title : '')
+  },
+  setNavigationBarColor(opts) {
+    navBarColors.push(opts)
+    if (opts && typeof opts.success === 'function') opts.success({})
   },
   request(opts) {
     const url = new URL(opts.url)
@@ -467,7 +472,8 @@ function assertSaneFrames(stage, { expectPoster = false } = {}) {
       assert(h <= 12000, `${stage}: 节点高度异常 (${h}) kind=${n.k} id=${n.id} text=${nodeText(n).slice(0, 30)}`)
       if (n.k === 'image' && n.im && n.im.src) {
         if (n.im.src.startsWith('/assets/icons/')) {
-          assert(w >= 10 && w <= 32 && h >= 10 && h <= 32, `${stage}: 图标尺寸异常 ${w}x${h} src=${n.im.src}`)
+          assert(n.im.src.startsWith('/assets/icons/kb-'), `${stage}: 仅允许使用 Kubai Icons，发现旧图标 ${n.im.src}`)
+          assert(w >= 10 && w <= 40 && h >= 10 && h <= 40, `${stage}: 图标尺寸异常 ${w}x${h} src=${n.im.src}`)
           assert(fs.existsSync(path.join(project, n.im.src)), `${stage}: 图标文件缺失 ${n.im.src}`)
         } else {
           assert(w >= 40 && w <= 420 && h >= 60 && h <= 420, `${stage}: 图片尺寸异常 ${w}x${h} src=${n.im.src}`)
@@ -481,10 +487,15 @@ function assertSaneFrames(stage, { expectPoster = false } = {}) {
         assert(cw <= 395, `${stage}: 纵向 scroll 横向内容宽度溢出 (${cw})`)
         assert(ch <= 12000, `${stage}: 纵向 scroll 高度异常 (${ch})`)
       } else {
-        assert(ch <= 400, `${stage}: 横向 scroll 高度异常 (${ch})`)
+        assert(ch <= 420, `${stage}: 横向 scroll 高度异常 (${ch})`)
       }
     }
   }
+  const rendered = pageText()
+  assert(
+    !/[★☆×✕↗‹›🔎🎬📺📭🔥🍿🔌]/.test(rendered),
+    `${stage}: 页面文本中不应包含 emoji 或 Unicode 伪图标字符`,
+  )
   if (expectPoster) {
     assert(posterImages > 0, `${stage}: 未渲染合理尺寸的海报图片`)
   }
@@ -516,9 +527,17 @@ function findIconButton(src) {
   assert.strictEqual(outerTop, outerBottom, `图标垂直未居中 (${src}): top=${outerTop}, bottom=${outerBottom}`)
   return btn
 }
-function findSearchIconButton() {
-  findIconButton('/assets/icons/refresh.png')
-  return findIconButton('/assets/icons/search.png')
+function findSearchIconButton(darkMode = false) {
+  const tone = darkMode ? 'dark' : 'light'
+  findIconButton(`/assets/icons/kb-rotate-cw-line-${tone}.png`)
+  return findIconButton(`/assets/icons/kb-search-line-${tone}.png`)
+}
+function findPressableWithIcon(src) {
+  const buttons = flatten(page.data.root).filter(
+    n => n.p && flatten(n).some(c => c.k === 'image' && c.im && c.im.src === src)
+  )
+  assert(buttons.length >= 1, `找不到包含图标 ${src} 的按钮`)
+  return buttons[0]
 }
 async function press(label, index = 0) {
   const target = findPressable(label, index)
@@ -561,7 +580,7 @@ async function scrollNearBottom(stage) {
   Object.assign(app, running)
   await waitFor(() => pageText().includes('使用绑定码登录'), '登录页')
   assert(pageText().includes('Emby 门户'))
-  assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('backdrop-filter:blur(') && n.s.includes('box-shadow:')), '登录页应渲染 Liquid Glass 毛玻璃与高光阴影样式')
+  assert(flatten(page.data.root).some(n => typeof n.s === 'string' && n.s.includes('box-shadow:')), '登录页应渲染立体阴影与玻璃卡片样式')
   assert.strictEqual(wxCalls, 0)
   await press('微信一键登录')
   await waitFor(() => pageText().includes('请先输入公众号绑定码'), '未关联引导')
@@ -584,7 +603,7 @@ async function scrollNearBottom(stage) {
 
   // Month Grid: tap day 18 cell -> selected day shows 4月18日 & 鬼灭之刃 & S4E03; tap empty day 19 -> 当天无更新
   assert(!pageText().includes('天有更'), '不应显示冗余的 X天有更 文案')
-  await pressContaining('18鬼灭之刃')
+  await pressContaining('18鬼灭之')
   await waitFor(() => pageText().includes('4月18日 · 周六') && pageText().includes('S4E03'), '月历点击日期查看当日排期')
   await press('19')
   await waitFor(() => pageText().includes('4月19日 · 周日') && pageText().includes('当天无更新'), '月历点击无更新日期显示当天无更新')
@@ -595,28 +614,28 @@ async function scrollNearBottom(stage) {
     () => pageText().includes('3月30日') && pageText().includes('三月旧番') && pageText().includes('4月17日') && pageText().includes('4月18日') && pageText().includes('葬送的芙莉莲') && pageText().includes('鬼灭之刃') && pageText().includes('当天无更新') && pageText().includes('5月1日') && pageText().includes('5月2日') && pageText().includes('五月新番'),
     '放送日历时间轴双向自动跨月无缝滚动视图',
   )
-  // Verify uniform column height (368px), 92 continuous columns, and initial scrollTo positioned at Today
+  // Verify uniform column height (384px), 92 continuous columns, and initial scrollTo positioned at Today
   let timelineScrollNode = null
   {
     const colHeights = new Set()
     let colCount = 0
     for (const n of flatten(page.data.root)) {
-      if (n.k === 'scroll' && n.h && Array.isArray(n.f) && Math.abs(n.f[3] - 376) < 2) {
+      if (n.k === 'scroll' && n.h && Array.isArray(n.f) && Math.abs(n.f[3] - 392) < 2) {
         timelineScrollNode = n
       }
       if (Array.isArray(n.f) && n.f.length === 4) {
         const [, , w, h] = n.f
-        if (Math.abs(w - 164) < 1 && h > 50) {
+        if (Math.abs(w - 168) < 1 && h > 50) {
           colCount++
           colHeights.add(Math.round(h))
         }
       }
     }
     assert.strictEqual(colCount, 31 + 30 + 31, '时间轴双向预加载应连续拼接 3月+4月+5月 共 92 列: ' + colCount)
-    assert.deepStrictEqual([...colHeights], [368], '时间轴每日列卡片高度必须统一为 368px: ' + JSON.stringify([...colHeights]))
+    assert.deepStrictEqual([...colHeights], [384], '时间轴每日列卡片高度必须统一为 384px: ' + JSON.stringify([...colHeights]))
     assert(timelineScrollNode && Array.isArray(timelineScrollNode.so), '时间轴应通过 scrollTo 自动定位到今天')
-    // Today (4月17日) is index 31 + 16 = 47; leading by 1 day -> index 46 -> 46 * 174 = 8004px
-    assert(Math.abs(timelineScrollNode.so[0] - 46 * 174) < 2, '时间轴初始 scrollTo 应定位到今天(约8004px): ' + JSON.stringify(timelineScrollNode.so))
+    // Today (4月17日) is index 31 + 16 = 47; leading by 1 day -> index 46 -> 46 * 180 = 8280px
+    assert(Math.abs(timelineScrollNode.so[0] - 46 * 180) < 2, '时间轴初始 scrollTo 应定位到今天(约8280px): ' + JSON.stringify(timelineScrollNode.so))
   }
   // Simulate dragging near left edge (x=120) -> auto-loads Feb (2026-02) AND compensates scroll-left rightward!
   app.scroll(timelineScrollNode.id, 120, 0)
@@ -626,14 +645,15 @@ async function scrollNearBottom(stage) {
   )
   {
     const updatedScroll = flatten(page.data.root).find(n => n.id === timelineScrollNode.id)
-    // 120 + 28 * 174 = 4992px
-    assert(updatedScroll && Array.isArray(updatedScroll.so) && Math.abs(updatedScroll.so[0] - (120 + 28 * 174)) < 2, '左插2月后应补偿 scroll-left 偏移避免跳动: ' + JSON.stringify(updatedScroll && updatedScroll.so))
+    // 120 + 28 * 180 = 5160px
+    assert(updatedScroll && Array.isArray(updatedScroll.so) && Math.abs(updatedScroll.so[0] - (120 + 28 * 180)) < 2, '左插2月后应补偿 scroll-left 偏移避免跳动: ' + JSON.stringify(updatedScroll && updatedScroll.so))
   }
-  // Return to Today, then test header › smooth jump to May
+  // Return to Today, then test header Kubai chevron-right smooth jump to May
   await press('今天')
   await waitFor(() => pageText().includes('2026年4月') && pageText().includes('葬送的芙莉莲'), '时间轴点击今天回到4月')
   // Switch month to May -> smoothly scrolls to May (already stitched & requested ?month=2026-05)
-  await press('›')
+  app.event(findIconButton('/assets/icons/kb-chevron-right-line-light.png').id, 'onPress')
+  await sleep(25)
   await waitFor(() => pageText().includes('2026年5月') && pageText().includes('5月2日') && pageText().includes('五月新番'), '放送日历切换下月')
   assert(requests.some(r => r.path === '/api/media/calendar' && r.url.includes('month=2026-05')), '未请求 month=2026-05')
   // Tap 今天 to return to current month, switch back to 月历, open Detail from poster shelf
@@ -643,7 +663,7 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('4月17日 · 周五（今天）') && pageText().includes('S1E08'), '切回月历视图')
   await pressContaining('S1E08')
   await waitFor(() => pageText().includes('葬送のフリーレン') && pageText().includes('Madhouse') && pageText().includes('主创团队') && pageText().includes('演员阵容') && pageText().includes('详细信息'), '日历进入详情页完整信息')
-  assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376 ↗') && pageText().includes('豆瓣 35295405 ↗') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
+  assert(pageText().includes('已入库') && pageText().includes('动画') && pageText().includes('IMDb tt22248376') && pageText().includes('豆瓣 35295405') && pageText().includes('日本語'), '详情页详尽元数据未渲染')
   // Tap IMDb, Douban, and TMDB chips to verify copy-link bridge + toast
   await pressContaining('IMDb tt22248376')
   await pressContaining('豆瓣 35295405')
@@ -688,7 +708,7 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('订阅已添加'), '详情页订阅第2季反馈')
   assert(subscribed.length === 1 && subscribed[0].season === 2 && subscribed[0].media_id === '209867', '详情页订阅参数不对: ' + JSON.stringify(subscribed))
   assertSaneFrames('detail-from-calendar', { expectPoster: true })
-  const detailBack = findIconButton('/assets/icons/chevron-left-white.png')
+  const detailBack = findIconButton('/assets/icons/kb-chevron-left-line-white.png')
   app.event(detailBack.id, 'onPress')
   await waitFor(() => pageText().includes('放送日历') && pageText().includes('流行趋势'), '详情页返回首页')
   console.log('SUCCESS home calendar, rails & detail')
@@ -703,9 +723,9 @@ async function scrollNearBottom(stage) {
   // Open detail from page 2 item (returns localized title), then go back -> grid card updates live!
   await pressContaining('银翼杀手2049')
   await waitFor(() => pageText().includes('详细信息') && pageText().includes('银翼杀手2049（中文译名）'), '从分类列表进入详情页加载中文标题')
-  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('已加载 3 部') && pageText().includes('银翼杀手2049（中文译名）'), '详情返回分类网格同步更新中文标题')
-  app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-light.png').id, 'onPress')
   await waitFor(() => pageText().includes('放送日历'), '分类列表返回首页')
   console.log('SUCCESS category more pagination & back stack')
 
@@ -728,7 +748,7 @@ async function scrollNearBottom(stage) {
   // Tap site-only subscription -> Detail shows 全站追更中 + 加入我的订阅
   await pressContaining('全站榜单剧')
   await waitFor(() => pageText().includes('加入我的订阅') && pageText().includes('全站追更中'), '全站榜单剧详情页应提示加入我的订阅')
-  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('全站订阅') && pageText().includes('全站榜单剧'), '详情返回全站订阅页')
   // Switch back to 我的 scope (unseen badge must still be intact)
   await press('我的', 0)
@@ -738,15 +758,16 @@ async function scrollNearBottom(stage) {
   // Tap subscription card -> opens Detail
   await pressContaining('沙丘2')
   await waitFor(() => pageText().includes('详细信息') && pageText().includes('沙丘2') && pageText().includes('订阅状态：未开始'), '订阅卡片进入详情页')
-  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('我的订阅') && pageText().includes('追更剧集 22'), '详情返回订阅页保留已加载列表')
   // Verify unseen new-arrival banner & badge on active tab
   await waitFor(() => pageText().includes('最近有 2 部订阅已完成入库') && pageText().includes('+2') && pageText().includes('已入库 25/30 集'), '新入库提醒条、未读徽标与剧集进度')
-  await press('列表视图')
-  await waitFor(() => pageText().includes('网格视图') && pageText().includes('已入库 25/30 集'), '切换到列表视图与剧集进度')
+  app.event(findPressableWithIcon('/assets/icons/kb-layout-list-line-muted-light.png').id, 'onPress')
+  await sleep(30)
+  await waitFor(() => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === '/assets/icons/kb-layout-list-line-accent.png') && pageText().includes('已入库 25/30 集'), '切换到列表视图与剧集进度')
   assert(String(storage.__nsh_app_storage__ || '').includes('emby_portal_subs_view') && String(storage.__nsh_app_storage__ || '').includes('list'), '视图偏好未持久化')
   // Switch to 已入库 via banner -> marks seen & shows completed list + load more
-  await pressContaining('查看已入库')
+  await pressContaining('已完成入库')
   await waitFor(() => pageText().includes('星际穿越') && pageText().includes('漫长的季节') && pageText().includes('全 12 集已入库') && !pageText().includes('+2'), '切换到已入库并清除未读提醒')
   assert(String(storage.__nsh_app_storage__ || '').includes('"502"'), '已读水位未更新到最新历史 ID 502')
   await press('加载更多')
@@ -754,10 +775,11 @@ async function scrollNearBottom(stage) {
   // Tap completed item -> Detail shows 已入库 context badge
   await pressContaining('星际穿越')
   await waitFor(() => pageText().includes('详细信息') && pageText().includes('星际穿越') && pageText().includes('入库于 2026-12-31'), '已入库卡片进入详情页')
-  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('已入库旧片 20'), '详情返回已入库保留列表')
-  await press('网格视图')
-  await waitFor(() => pageText().includes('列表视图'), '切回网格视图')
+  app.event(findPressableWithIcon('/assets/icons/kb-layout-grid-line-muted-light.png').id, 'onPress')
+  await sleep(30)
+  await waitFor(() => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === '/assets/icons/kb-layout-grid-line-accent.png'), '切回网格视图')
   await press('追更中 22')
   await waitFor(() => pageText().includes('三体') && !pageText().includes('最近有 2 部订阅已完成入库'), '切回追更中且已读提醒不再重复出现')
   console.log('SUCCESS subscriptions pagination, history, unseen badge, detail & view toggle')
@@ -830,20 +852,18 @@ async function scrollNearBottom(stage) {
   // Tap Emby card -> opens Detail
   await pressContaining('剧集 1')
   await waitFor(() => pageText().includes('详细信息') && pageText().includes('媒体库：家里 Emby'), 'Emby卡片进入详情页')
-  app.event(findIconButton('/assets/icons/chevron-left-white.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('剧集 34'), '详情返回媒体库保留第2页内容')
 
-  assert(!flatten(page.data.root).find(n => n.k === 'input'), '媒体库页默认不应同时展示重复的搜索输入框')
-  const embySearchBtn = findSearchIconButton()
-  app.event(embySearchBtn.id, 'onPress')
-  await waitFor(() => Boolean(flatten(page.data.root).find(n => n.k === 'input')), '点击右上角搜索图标展开媒体库搜索框')
+  // Dedicated Emby in-library search input (while top-right header Search stays unified Global Search)
   const embyInput = flatten(page.data.root).find(n => n.k === 'input')
+  assert(embyInput, '媒体库页应展示库内专属搜索栏')
   app.text(embyInput.id, 'onChangeText', '测试')
   await sleep(20)
   app.text(embyInput.id, 'onSubmitEditing', '测试')
-  await waitFor(() => pageText().includes('在全部媒体库中搜索') && pageText().includes('搜索 1'), '媒体库搜索结果')
+  await waitFor(() => pageText().includes('的库内搜索结果') && pageText().includes('搜索 1'), '媒体库搜索结果')
   await press('返回媒体库')
-  await waitFor(() => pageText().includes('剧集 1') && !flatten(page.data.root).find(n => n.k === 'input'), '返回媒体库列表并收起搜索框')
+  await waitFor(() => pageText().includes('剧集 1'), '返回媒体库列表')
   console.log('SUCCESS emby pagination, detail & search')
 
   // 5. Global Search via top-right icon button on Home tab
@@ -854,7 +874,7 @@ async function scrollNearBottom(stage) {
   await waitFor(() => pageText().includes('热门搜索') && pageText().includes('热门发现') && pageText().includes('搜索订阅'), '搜索页热门发现')
   assertDockSliderAt(0, 'home-return')
   await press('三体')
-  await waitFor(() => pageText().includes('找到 3 个结果') && pageText().includes('选季') && pageText().includes('全部 3') && pageText().includes('电影 2') && pageText().includes('电视剧 1'), '搜索结果与类型筛选条')
+  await waitFor(() => pageText().includes('找到 3 个结果') && pageText().includes('选季') && pageText().includes('全部 3') && pageText().includes('电影 2') && pageText().includes('剧集 1'), '搜索结果与类型筛选条')
   assert(pageText().includes('全站追更中') && pageText().includes('加入我的订阅'), '搜索结果应区分全站追更中与加入我的订阅')
   assert(!pressables().some(n => n.text === '详情'), '搜索结果卡片不应再显示冗余的「详情」按钮')
   // Test instant type filter: 电影 2 -> only movies shown, then back to 全部 3
@@ -873,23 +893,53 @@ async function scrollNearBottom(stage) {
   // Subscribe brand-new movie
   await press('订阅')
   await waitFor(() => subscribed.length === 4, '搜索页电影订阅')
-  // Inline clear button returns to discovery view with persisted 最近搜索
-  await press('×')
+  // Inline Kubai Close clear button returns to discovery view with persisted 最近搜索
+  app.event(findPressableWithIcon('/assets/icons/kb-x-line-muted-light.png').id, 'onPress')
+  await sleep(25)
   await waitFor(() => pageText().includes('最近搜索') && pageText().includes('清空') && pageText().includes('三体'), '清空搜索后展示最近搜索历史')
   assert(String(storage.__nsh_app_storage__ || '').includes('emby_portal_search_history'), '搜索历史未持久化')
   await press('清空')
   await waitFor(() => !pageText().includes('最近搜索'), '清空搜索历史生效')
-  app.event(findIconButton('/assets/icons/chevron-left.png').id, 'onPress')
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-light.png').id, 'onPress')
   await waitFor(() => pageText().includes('热门影视') && pageText().includes('放送日历'), '搜索页返回上一页首页')
   console.log('SUCCESS search & subscribe')
 
-  // 6. Profile, logout, WeChat unlink & failover
+  // 6. Profile: Dark Mode toggle, Chinese/English i18n toggle, inline Sign Out confirmation, WeChat unlink & failover
   await press('我的')
-  await waitFor(() => pageText().includes('退出登录') && pageText().includes('我的订阅') && pageText().includes('22'), '我的页面与我的订阅总数')
+  await waitFor(() => pageText().includes('退出登录') && pageText().includes('我的订阅') && pageText().includes('22') && pageText().includes('显示与语言'), '我的页面与显示设置')
   assertDockSliderAt(3, 'profile')
   findSearchIconButton()
+
+  // Switch Appearance -> Dark Mode
+  await press('深色')
+  await waitFor(() => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === '/assets/icons/kb-rotate-cw-line-dark.png'), '切换深色模式后图标应自动切换暗色变体')
+  assert(navBarColors.some(c => c.backgroundColor === '#0B111C' && c.frontColor === '#ffffff'), '切换深色模式应同步微信导航栏为深色')
+  assertSaneFrames('profile-dark-mode')
+
+  // Switch Language -> English
+  await press('English')
+  await waitFor(() => pageText().includes('Appearance & Language') && pageText().includes('Sign Out') && pageText().includes('Home') && pageText().includes('Library'), '切换到英文界面')
+  await press('Home')
+  await waitFor(() => pageText().includes('Broadcast Calendar') && pageText().includes('Trending') && pageText().includes('Apr 2026'), '首页英文国际化文案与日期')
+  assertSaneFrames('home-dark-en', { expectPoster: true })
+  await press('Profile')
+  await waitFor(() => pageText().includes('Appearance & Language'), '返回英文个人页')
+
+  // Restore Simplified Chinese & System theme
+  await press('中文')
+  await waitFor(() => pageText().includes('显示与语言') && pageText().includes('退出登录'), '切回简体中文')
+  await press('跟随系统')
+  await waitFor(() => flatten(page.data.root).some(n => n.k === 'image' && n.im && n.im.src === '/assets/icons/kb-rotate-cw-line-light.png'), '切回跟随系统主题')
+
+  // Sign Out inline confirmation (cancel first, then confirm)
   await press('退出登录')
-  await waitFor(() => pageText().includes('使用绑定码登录'), '退出后登录页')
+  await waitFor(() => pageText().includes('确认退出') && pageText().includes('取消'), '退出登录应先展示内联二次确认')
+  await press('取消')
+  await waitFor(() => pageText().includes('退出登录') && !pageText().includes('确认退出'), '取消退出应留在个人页')
+  await press('退出登录')
+  await waitFor(() => pageText().includes('确认退出'), '再次展开退出二次确认')
+  await press('确认退出')
+  await waitFor(() => pageText().includes('使用绑定码登录'), '确认退出后返回登录页')
   assert(!String(storage.__nsh_app_storage__ || '').includes('tok123'))
   await press('微信一键登录')
   await waitFor(() => pageText().includes('放送日历'), '退出后免码登录')
