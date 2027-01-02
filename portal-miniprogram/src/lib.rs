@@ -8323,33 +8323,10 @@ fn profile_screen(s: State) -> impl IntoElement {
                     .child(
                         view()
                             .flex_row()
-                            .gap(px(10.0))
                             .child(profile_stat_card(
                                 move || s.my_subs_total.get().to_string(),
                                 "我的订阅",
                                 move || switch_main_tab(s, Tab::Subscriptions),
-                            ))
-                            .child(profile_stat_card(
-                                move || {
-                                    if s.emby_loaded.get() {
-                                        s.emby_libraries.get().len().to_string()
-                                    } else {
-                                        String::from("浏览")
-                                    }
-                                },
-                                move || {
-                                    if s.emby_loaded.get() {
-                                        String::from("可用媒体库")
-                                    } else {
-                                        String::from("进入 Emby 媒体库")
-                                    }
-                                },
-                                move || {
-                                    switch_main_tab(s, Tab::Emby);
-                                    if !s.emby_loaded.get() {
-                                        load_emby_initial(s);
-                                    }
-                                },
                             )),
                     )
                     .child(
