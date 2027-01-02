@@ -3522,3 +3522,283 @@ def test_direct_emby_register_invite_codes_and_full_flows(monkeypatch) -> None:
     assert cleanup_res["data"]["removed"] == 2
     assert code1 not in store["emby_register_invites"]
     assert "MANUAL01" in store["emby_register_invites"]
+
+
+def test_portal_admin_center_auth_users_and_invites(monkeypatch) -> None:
+    """验证小程序管理中心鉴权、防误删管理员护栏、用户启停/改密/解绑踢下线/删号及邀请码管理。"""
+    plugin = WechatSubscribe()
+    import app.plugins.wechatsubscribe as plugin_module
+
+    store: Dict[str, Any] = {}
+    monkeypatch.setattr(plugin, "get_data", lambda key: store.get(key))
+    monkeypatch.setattr(plugin, "save_data", lambda key, val: store.__setitem__(key, val))
+
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "portal_enabled": True,
+            "mini_appid": "wx1",
+            "openids": "openid-override-admin",
+            "emby_register_server": "主 Emby",
+            "portal_admin_openids": "openid-override-admin",
+        }
+    )
+
+    monkeypatch.setattr(
+        plugin,
+        "_portal_emby_auth_targets",
+        lambda: [
+            {
+                "name": "主 Emby",
+                "type": "emby",
+                "host": "http://emby.local:8096",
+                "apikey": "admin-secret-key",
+            }
+        ],
+    )
+
+    emby_users: Dict[str, Dict[str, Any]] = {
+        "uid-admin": {
+            "Id": "uid-admin",
+            "Name": "BossAdmin",
+            "LastActivityDate": "2026-04-17T08:30:00.0000000Z",
+            "Policy": {"IsAdministrator": True, "IsDisabled": False},
+        },
+        "uid-admin2": {
+            "Id": "uid-admin2",
+            "Name": "CoAdmin",
+            "LastActivityDate": "2026-04-16T10:00:00.0000000Z",
+            "Policy": {"IsAdministrator": True, "IsDisabled": False},
+        },
+        "uid-alice": {
+            "Id": "uid-alice",
+            "Name": "alice",
+            "LastActivityDate": "2026-04-17T09:12:00.0000000Z",
+            "Policy": {"IsAdministrator": False, "IsDisabled": False},
+        },
+        "uid-bob": {
+            "Id": "uid-bob",
+            "Name": "bob",
+            "LastActivityDate": "",
+            "Policy": {"IsAdministrator": False, "IsDisabled": False},
+        },
+    }
+    password_calls: List[Tuple[str, Dict[str, Any]]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: Any = None) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> Any:
+            return self._payload
+
+    class _FakeReq:
+        def __init__(self, headers=None, timeout=10, **_kwargs) -> None:
+            self.headers = headers or {}
+
+        def get_res(self, url: str, **_kwargs):
+            assert self.headers.get("X-Emby-Token") == "admin-secret-key"
+            if url.endswith("/emby/Users"):
+                return _FakeResp(200, list(emby_users.values()))
+            if "/emby/Users/" in url:
+                uid = url.rsplit("/emby/Users/", 1)[1].split("/", 1)[0]
+                if uid in emby_users:
+                    return _FakeResp(200, emby_users[uid])
+                return _FakeResp(404, {})
+            return _FakeResp(404, {})
+
+        def post_res(self, url: str, json=None, **_kwargs):
+            assert self.headers.get("X-Emby-Token") == "admin-secret-key"
+            if "/emby/Users/" in url and url.endswith("/Policy"):
+                uid = url.split("/emby/Users/", 1)[1].split("/", 1)[0]
+                if uid not in emby_users:
+                    return _FakeResp(404, {})
+                emby_users[uid]["Policy"] = dict(json or {})
+                return _FakeResp(204, {})
+            if "/emby/Users/" in url and url.endswith("/Password"):
+                uid = url.split("/emby/Users/", 1)[1].split("/", 1)[0]
+                if uid not in emby_users:
+                    return _FakeResp(404, {})
+                password_calls.append((uid, dict(json or {})))
+                return _FakeResp(204, {})
+            return _FakeResp(404, {})
+
+        def delete_res(self, url: str, **_kwargs):
+            assert self.headers.get("X-Emby-Token") == "admin-secret-key"
+            if "/emby/Users/" in url:
+                uid = url.rsplit("/emby/Users/", 1)[1].split("/", 1)[0]
+                if uid in emby_users:
+                    emby_users.pop(uid)
+                    return _FakeResp(204, {})
+            return _FakeResp(404, {})
+
+    monkeypatch.setattr(plugin_module, "RequestUtils", _FakeReq)
+
+    # 预置门户绑定与微信关联：BossAdmin、alice 已绑定并关联小程序微信
+    store["emby_identities"] = {
+        "openid-admin": {
+            "openid": "openid-admin",
+            "username": "BossAdmin",
+            "server": "主 Emby",
+            "emby_user_id": "uid-admin",
+            "source": "manual",
+        },
+        "mini:alice123": {
+            "openid": "mini:alice123",
+            "username": "alice",
+            "server": "主 Emby",
+            "emby_user_id": "uid-alice",
+            "source": "emby_register",
+        },
+    }
+    store["portal_mini_links"] = {
+        "openid-admin": {"appid": "wx1", "subject": "sub-admin", "id": "link-admin"},
+        "mini:alice123": {"appid": "wx1", "subject": "sub-alice", "id": "link-alice"},
+    }
+
+    admin_token = plugin._create_portal_session(
+        "openid-admin", store["emby_identities"]["openid-admin"], "link-admin"
+    )
+    alice_token = plugin._create_portal_session(
+        "mini:alice123", store["emby_identities"]["mini:alice123"], "link-alice"
+    )
+    override_token = plugin._create_portal_session(
+        "openid-override-admin",
+        {"openid": "openid-override-admin", "username": "已授权用户", "server": "", "whitelist": True},
+    )
+    admin_hdr = {"authorization": f"Bearer {admin_token}"}
+    alice_hdr = {"authorization": f"Bearer {alice_token}"}
+    override_hdr = {"authorization": f"Bearer {override_token}"}
+
+    # 1) 普通用户访问 /api/me 不带 is_admin，且调用管理接口返回 403
+    alice_me = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=alice_hdr)))
+    assert alice_me.status_code == 200
+    assert json.loads(alice_me.body)["data"].get("is_admin") is not True
+
+    for call in (
+        plugin.api_portal_admin_users(_PortalRequest("GET", headers=alice_hdr)),
+        plugin.api_portal_admin_invites(_PortalRequest("GET", headers=alice_hdr)),
+        plugin.api_portal_admin_user_toggle(
+            _PortalRequest("POST", headers=alice_hdr, body={"user_id": "uid-bob", "disabled": True})
+        ),
+    ):
+        resp = asyncio.run(call)
+        assert resp.status_code == 403
+
+    # 2) Emby 管理员 /api/me 返回 is_admin=True，且能拉取聚合后的用户列表
+    admin_me = asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=admin_hdr)))
+    assert admin_me.status_code == 200
+    assert json.loads(admin_me.body)["data"]["is_admin"] is True
+
+    users_res = asyncio.run(plugin.api_portal_admin_users(_PortalRequest("GET", headers=admin_hdr)))
+    assert users_res.status_code == 200
+    users_data = json.loads(users_res.body)["data"]
+    assert users_data["server"] == "主 Emby"
+    assert users_data["stats"] == {"total": 4, "active": 4, "disabled": 0, "admin": 2, "linked": 2}
+    alice_row = next(u for u in users_data["items"] if u["id"] == "uid-alice")
+    boss_row = next(u for u in users_data["items"] if u["id"] == "uid-admin")
+    assert alice_row["wechat_linked"] is True and alice_row["portal_linked"] is True
+    assert alice_row["source"] == "emby_register" and alice_row["is_self"] is False
+    assert boss_row["is_admin"] is True and boss_row["is_self"] is True
+
+    # 3) 安全护栏：禁止禁用/改密/删除自己或其他管理员
+    for bad_call in (
+        plugin.api_portal_admin_user_toggle(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-admin", "disabled": True})
+        ),
+        plugin.api_portal_admin_user_toggle(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-admin2", "disabled": True})
+        ),
+        plugin.api_portal_admin_user_password(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-admin2", "password": "newpass123"})
+        ),
+        plugin.api_portal_admin_user_delete(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-admin2"})
+        ),
+    ):
+        resp = asyncio.run(bad_call)
+        assert resp.status_code == 403
+
+    # 4) 禁用普通用户 alice -> Emby Policy.IsDisabled=True 且立刻撤销 alice 的门户会话
+    dis_res = asyncio.run(
+        plugin.api_portal_admin_user_toggle(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-alice", "disabled": True})
+        )
+    )
+    assert dis_res.status_code == 200
+    assert emby_users["uid-alice"]["Policy"]["IsDisabled"] is True
+    assert json.loads(dis_res.body)["data"]["sessions_revoked"] == 1
+    assert asyncio.run(plugin.api_portal_me(_PortalRequest("GET", headers=alice_hdr))).status_code == 401
+
+    # 重新启用 alice
+    en_res = asyncio.run(
+        plugin.api_portal_admin_user_toggle(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-alice", "disabled": False})
+        )
+    )
+    assert en_res.status_code == 200
+    assert emby_users["uid-alice"]["Policy"]["IsDisabled"] is False
+
+    # 5) 重置普通用户密码（两步：ResetPassword=True + NewPw）
+    pw_res = asyncio.run(
+        plugin.api_portal_admin_user_password(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-alice", "password": "newsecret88"})
+        )
+    )
+    assert pw_res.status_code == 200
+    assert len(password_calls) == 2
+    assert password_calls[0] == ("uid-alice", {"Id": "uid-alice", "ResetPassword": True})
+    assert password_calls[1][1]["NewPw"] == "newsecret88"
+
+    # 6) 解绑微信并踢下线（保留 Emby 账号，移除 portal_mini_links 与新会话）
+    alice_token2 = plugin._create_portal_session(
+        "mini:alice123", store["emby_identities"]["mini:alice123"], "link-alice"
+    )
+    unlink_res = asyncio.run(
+        plugin.api_portal_admin_user_unlink(
+            _PortalRequest(
+                "POST",
+                headers=admin_hdr,
+                body={"user_id": "uid-alice", "username": "alice", "openid": "mini:alice123"},
+            )
+        )
+    )
+    assert unlink_res.status_code == 200
+    assert "mini:alice123" not in store["portal_mini_links"]
+    assert "uid-alice" in emby_users
+    assert asyncio.run(
+        plugin.api_portal_me(_PortalRequest("GET", headers={"authorization": f"Bearer {alice_token2}"}))
+    ).status_code == 401
+
+    # 7) 删除普通用户 -> Emby 删除 + 清理 emby_identities
+    del_res = asyncio.run(
+        plugin.api_portal_admin_user_delete(
+            _PortalRequest("POST", headers=admin_hdr, body={"user_id": "uid-alice"})
+        )
+    )
+    assert del_res.status_code == 200
+    assert "uid-alice" not in emby_users
+    assert "mini:alice123" not in store["emby_identities"]
+
+    # 8) 通过 portal_admin_openids 配置的管理员同样可以管理一次性邀请码
+    create_inv = asyncio.run(
+        plugin.api_portal_admin_invites_create(
+            _PortalRequest("POST", headers=override_hdr, body={"count": 2})
+        )
+    )
+    assert create_inv.status_code == 200
+    created_codes = json.loads(create_inv.body)["data"]["codes"]
+    assert len(created_codes) == 2
+
+    list_inv = asyncio.run(plugin.api_portal_admin_invites(_PortalRequest("GET", headers=override_hdr)))
+    assert list_inv.status_code == 200
+    assert json.loads(list_inv.body)["data"]["stats"] == {"total": 2, "unused": 2, "used": 0}
+
+    del_inv = asyncio.run(
+        plugin.api_portal_admin_invites_delete(
+            _PortalRequest("POST", headers=override_hdr, body={"code": created_codes[0]})
+        )
+    )
+    assert del_inv.status_code == 200
+    assert created_codes[0] not in store["emby_register_invites"]

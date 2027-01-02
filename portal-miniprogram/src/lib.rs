@@ -33,6 +33,7 @@ enum Tab {
     CategoryMore,
     Calendar,
     CalendarDay,
+    Admin,
     Detail,
 }
 
@@ -41,6 +42,8 @@ enum ConfirmAction {
     UnbindEmby,
     UnlinkWechat,
     Logout,
+    AdminDeleteUser,
+    AdminUnlinkUser,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -195,6 +198,27 @@ struct State {
     toast_tone: Signal<ToastTone>,
     toast_seq: Signal<u64>,
     main_data_kicked: Signal<bool>,
+
+    admin_tab: Signal<String>,
+    admin_server: Signal<String>,
+    admin_servers: Signal<Vec<String>>,
+    admin_users: Signal<Vec<AdminUser>>,
+    admin_user_stats: Signal<AdminUserStats>,
+    admin_users_loading: Signal<bool>,
+    admin_users_error: Signal<String>,
+    admin_query: Signal<String>,
+    admin_action_busy_id: Signal<String>,
+    admin_pw_user_id: Signal<String>,
+    admin_pw_value: Signal<String>,
+    admin_pw_confirm: Signal<String>,
+    admin_pw_error: Signal<String>,
+    admin_invites: Signal<Vec<AdminInvite>>,
+    admin_invite_stats: Signal<AdminInviteStats>,
+    admin_invites_loading: Signal<bool>,
+    admin_invites_error: Signal<String>,
+    admin_invites_busy: Signal<bool>,
+    admin_pending_delete_user: Signal<Option<AdminUser>>,
+    admin_pending_unlink_user: Signal<Option<AdminUser>>,
 }
 
 impl State {
@@ -338,6 +362,26 @@ impl State {
             toast_tone: signal(ToastTone::Info),
             toast_seq: signal(0_u64),
             main_data_kicked: signal(false),
+            admin_tab: signal(String::from("users")),
+            admin_server: signal(String::new()),
+            admin_servers: signal(Vec::<String>::new()),
+            admin_users: signal(Vec::<AdminUser>::new()),
+            admin_user_stats: signal(AdminUserStats::default()),
+            admin_users_loading: signal(false),
+            admin_users_error: signal(String::new()),
+            admin_query: signal(String::new()),
+            admin_action_busy_id: signal(String::new()),
+            admin_pw_user_id: signal(String::new()),
+            admin_pw_value: signal(String::new()),
+            admin_pw_confirm: signal(String::new()),
+            admin_pw_error: signal(String::new()),
+            admin_invites: signal(Vec::<AdminInvite>::new()),
+            admin_invite_stats: signal(AdminInviteStats::default()),
+            admin_invites_loading: signal(false),
+            admin_invites_error: signal(String::new()),
+            admin_invites_busy: signal(false),
+            admin_pending_delete_user: signal(Option::<AdminUser>::None),
+            admin_pending_unlink_user: signal(Option::<AdminUser>::None),
         };
         apply_theme_pref(state.theme_pref.get(), false);
         boot(state);
@@ -693,6 +737,26 @@ fn clear_session(s: State) {
     s.logout_busy.set(false);
     s.confirm_action.set(None);
     s.confirm_busy.set(false);
+    s.admin_tab.set(String::from("users"));
+    s.admin_server.set(String::new());
+    s.admin_servers.set(Vec::new());
+    s.admin_users.set(Vec::new());
+    s.admin_user_stats.set(AdminUserStats::default());
+    s.admin_users_loading.set(false);
+    s.admin_users_error.set(String::new());
+    s.admin_query.set(String::new());
+    s.admin_action_busy_id.set(String::new());
+    s.admin_pw_user_id.set(String::new());
+    s.admin_pw_value.set(String::new());
+    s.admin_pw_confirm.set(String::new());
+    s.admin_pw_error.set(String::new());
+    s.admin_invites.set(Vec::new());
+    s.admin_invite_stats.set(AdminInviteStats::default());
+    s.admin_invites_loading.set(false);
+    s.admin_invites_error.set(String::new());
+    s.admin_invites_busy.set(false);
+    s.admin_pending_delete_user.set(None);
+    s.admin_pending_unlink_user.set(None);
     s.confirm_error.set(String::new());
     s.main_data_kicked.set(false);
     s.profile_loading.set(false);
@@ -3378,34 +3442,79 @@ fn confirm_modal_overlay(s: State) -> impl IntoElement {
     let (icon, title, message, confirm_label) = match action {
         ConfirmAction::UnbindEmby => (
             IconName::Alert,
-            tr(l, "解除 Emby 绑定？", "Unlink Emby Account?"),
+            tr(l, "解除 Emby 绑定？", "Unlink Emby Account?").to_owned(),
             tr(
                 l,
                 "解除后将恢复为白名单授权身份，不影响已添加的个人订阅。",
                 "Unlinking returns your profile to allowlist mode without removing your subscriptions.",
-            ),
-            tr(l, "确认解除", "Unlink"),
+            )
+            .to_owned(),
+            tr(l, "确认解除", "Unlink").to_owned(),
         ),
         ConfirmAction::UnlinkWechat => (
             IconName::Alert,
-            tr(l, "解除微信关联？", "Unlink WeChat?"),
+            tr(l, "解除微信关联？", "Unlink WeChat?").to_owned(),
             tr(
                 l,
                 "解除后，所有通过此关联登录的设备都会退出，下次需重新输入绑定码。",
                 "Unlinking signs out all linked devices. You will need a bind code next time.",
-            ),
-            tr(l, "确认解除", "Unlink"),
+            )
+            .to_owned(),
+            tr(l, "确认解除", "Unlink").to_owned(),
         ),
         ConfirmAction::Logout => (
             IconName::LogOut,
-            tr(l, "退出当前账号？", "Sign out?"),
+            tr(l, "退出当前账号？", "Sign out?").to_owned(),
             tr(
                 l,
                 "退出后需重新登录；微信一键登录关联会继续保留。",
                 "You will need to sign in again. Your WeChat one-tap link will be preserved.",
-            ),
-            tr(l, "确认退出", "Sign Out"),
+            )
+            .to_owned(),
+            tr(l, "确认退出", "Sign Out").to_owned(),
         ),
+        ConfirmAction::AdminDeleteUser => {
+            let uname = s
+                .admin_pending_delete_user
+                .get()
+                .map(|u| u.username)
+                .unwrap_or_default();
+            (
+                IconName::Alert,
+                match l {
+                    Locale::Zh => format!("删除用户「{uname}」？"),
+                    Locale::En => format!("Delete user \"{uname}\"?"),
+                },
+                tr(
+                    l,
+                    "将永久删除该用户的 Emby 账号，并清除门户绑定、微信关联与活动会话，此操作不可恢复。",
+                    "This permanently deletes the Emby user, portal bindings, WeChat link, and active sessions.",
+                )
+                .to_owned(),
+                tr(l, "永久删除", "Delete").to_owned(),
+            )
+        }
+        ConfirmAction::AdminUnlinkUser => {
+            let uname = s
+                .admin_pending_unlink_user
+                .get()
+                .map(|u| u.username)
+                .unwrap_or_default();
+            (
+                IconName::Alert,
+                match l {
+                    Locale::Zh => format!("踢下线「{uname}」？"),
+                    Locale::En => format!("Unlink \"{uname}\"?"),
+                },
+                tr(
+                    l,
+                    "将解除该用户的小程序微信关联并立即使其活动会话下线，保留 Emby 账号与媒体库权限。",
+                    "Removes their Mini Program WeChat link and ends active sessions while keeping the Emby account.",
+                )
+                .to_owned(),
+                tr(l, "确认解绑", "Unlink").to_owned(),
+            )
+        }
     };
     confirm_dialog(
         dk,
@@ -3416,11 +3525,17 @@ fn confirm_modal_overlay(s: State) -> impl IntoElement {
         confirm_label,
         tr(l, "取消", "Cancel"),
         s.confirm_busy,
-        move || close_confirm(s),
+        move || {
+            s.admin_pending_delete_user.set(None);
+            s.admin_pending_unlink_user.set(None);
+            close_confirm(s);
+        },
         move || match action {
             ConfirmAction::UnbindEmby => do_unbind_emby(s),
             ConfirmAction::UnlinkWechat => do_unlink_wechat(s),
             ConfirmAction::Logout => do_logout(s),
+            ConfirmAction::AdminDeleteUser => do_admin_delete_user(s),
+            ConfirmAction::AdminUnlinkUser => do_admin_unlink_user(s),
         },
     )
 }
@@ -4031,6 +4146,16 @@ fn main_screen(s: State) -> impl IntoElement {
                             || s.nav_stack.get().contains(&Tab::Search)
                     },
                     move || search_screen(s),
+                )),
+        )
+        .child(
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .style_when(move || s.tab.get() != Tab::Admin, |st| st.invisible())
+                .child(when(
+                    move || s.tab.get() == Tab::Admin || s.nav_stack.get().contains(&Tab::Admin),
+                    move || admin_screen(s),
                 )),
         )
         .child(
@@ -13412,6 +13537,21 @@ fn profile_screen(s: State) -> impl IntoElement {
                                                     s.user
                                                         .get()
                                                         .as_ref()
+                                                        .is_some_and(|u| u.is_admin)
+                                                },
+                                                move || {
+                                                    status_badge(
+                                                        dk,
+                                                        tr(l, "管理员", "Admin"),
+                                                        BadgeTone::Info,
+                                                    )
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    s.user
+                                                        .get()
+                                                        .as_ref()
                                                         .is_some_and(is_real_emby_user)
                                                 },
                                                 move || {
@@ -13470,6 +13610,85 @@ fn profile_screen(s: State) -> impl IntoElement {
                                     ),
                             ),
                     )
+                    .child(when(
+                        move || s.user.get().as_ref().is_some_and(|u| u.is_admin),
+                        move || {
+                            press_transition(
+                                surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SP_3)),
+                            )
+                            .active(|st| st.scale(0.985).opacity(0.92))
+                            .on_press(move || open_admin_center(s))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(SP_3))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        view()
+                                            .h(px(40.0))
+                                            .w(px(40.0))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(RAD_LG))
+                                            .border_1()
+                                            .border_color(rgba(p.accent_border))
+                                            .bg(rgba(p.accent_soft))
+                                            .child(kubai_icon(
+                                                IconName::Sliders,
+                                                20.0,
+                                                IconTone::Accent,
+                                                dk,
+                                            )),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .gap(px(2.0))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(SP_2))
+                                                    .child(
+                                                        text(tr(l, "管理中心", "Admin Center"))
+                                                            .text_size(px(TEXT_MD))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(p.text_primary)),
+                                                    )
+                                                    .child(status_badge(
+                                                        dk,
+                                                        tr(l, "管理员", "Admin"),
+                                                        BadgeTone::Accent,
+                                                    )),
+                                            )
+                                            .child(
+                                                text(tr(
+                                                    l,
+                                                    "管理 Emby 用户、改密、启停与一次性邀请码",
+                                                    "Manage Emby users, passwords & one-time invites",
+                                                ))
+                                                .number_of_lines(1u32)
+                                                .text_size(px(TEXT_XS))
+                                                .text_color(rgb(p.text_muted)),
+                                            ),
+                                    ),
+                            )
+                            .child(kubai_icon(
+                                IconName::ChevronRight,
+                                18.0,
+                                IconTone::Muted,
+                                dk,
+                            ))
+                        },
+                    ))
                     .child(
                         view().flex_row().child(profile_stat_card(
                             s,
@@ -13597,9 +13816,1361 @@ fn profile_screen(s: State) -> impl IntoElement {
         )
 }
 
+fn filter_admin_users(users: &[AdminUser], query: &str) -> Vec<AdminUser> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return users.to_vec();
+    }
+    users
+        .iter()
+        .filter(|u| {
+            u.username.to_lowercase().contains(&q)
+                || u.source.to_lowercase().contains(&q)
+                || u.openid.to_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect()
+}
+
+fn format_admin_time(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() >= 16 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+        let date = &trimmed[0..10];
+        let time_part = &trimmed[11..16];
+        return format!("{date} {time_part}");
+    }
+    trimmed.chars().take(16).collect()
+}
+
+fn admin_source_label(l: Locale, u: &AdminUser) -> &'static str {
+    if !u.portal_linked {
+        return tr(l, "仅 Emby 账号", "Emby only");
+    }
+    match u.source.as_str() {
+        "emby_register" => tr(l, "小程序直连注册", "Direct register"),
+        "manual" => tr(l, "手动绑定", "Manual bind"),
+        "wizarr" => tr(l, "Wizarr 邀请", "Wizarr"),
+        _ => tr(l, "已关联门户", "Portal linked"),
+    }
+}
+
+fn open_admin_center(s: State) {
+    s.admin_users_error.set(String::new());
+    s.admin_invites_error.set(String::new());
+    s.admin_pw_user_id.set(String::new());
+    s.admin_pw_value.set(String::new());
+    s.admin_pw_confirm.set(String::new());
+    s.admin_pw_error.set(String::new());
+    push_subpage(s, Tab::Admin);
+    load_admin_users(s, None);
+    load_admin_invites(s);
+}
+
+fn load_admin_users(s: State, server_override: Option<String>) {
+    let token = s.token.get();
+    if token.is_empty() || s.admin_users_loading.get() {
+        return;
+    }
+    let srv = server_override.unwrap_or_else(|| s.admin_server.get());
+    s.admin_users_loading.set(true);
+    s.admin_users_error.set(String::new());
+    spawn_app(async move {
+        let srv_arg = if srv.trim().is_empty() {
+            None
+        } else {
+            Some(srv.as_str())
+        };
+        match api::admin_users(&token, None, srv_arg).await {
+            Ok(data) => {
+                s.admin_server.set(data.server);
+                s.admin_servers.set(data.servers);
+                s.admin_user_stats.set(data.stats);
+                s.admin_users.set(data.items);
+                s.admin_users_loading.set(false);
+            }
+            Err(err) => {
+                s.admin_users_loading.set(false);
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    s.admin_users_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
+fn load_admin_invites(s: State) {
+    let token = s.token.get();
+    if token.is_empty() || s.admin_invites_loading.get() {
+        return;
+    }
+    s.admin_invites_loading.set(true);
+    s.admin_invites_error.set(String::new());
+    spawn_app(async move {
+        match api::admin_invites(&token).await {
+            Ok(data) => {
+                s.admin_invite_stats.set(data.stats);
+                s.admin_invites.set(data.items);
+                s.admin_invites_loading.set(false);
+            }
+            Err(err) => {
+                s.admin_invites_loading.set(false);
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    s.admin_invites_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
+fn do_admin_toggle_user(s: State, user: AdminUser) {
+    let token = s.token.get();
+    if token.is_empty() || !s.admin_action_busy_id.get().is_empty() {
+        return;
+    }
+    let l = loc(s);
+    let target_disabled = !user.is_disabled;
+    let uid = user.id.clone();
+    let uname = user.username.clone();
+    let srv = user.server.clone();
+    s.admin_action_busy_id.set(uid.clone());
+    spawn_app(async move {
+        let srv_arg = if srv.is_empty() { None } else { Some(srv.as_str()) };
+        match api::admin_user_toggle(&token, &uid, target_disabled, srv_arg).await {
+            Ok(_) => {
+                s.admin_action_busy_id.set(String::new());
+                let msg = if target_disabled {
+                    match l {
+                        Locale::Zh => format!("已禁用用户 {uname}"),
+                        Locale::En => format!("Disabled {uname}"),
+                    }
+                } else {
+                    match l {
+                        Locale::Zh => format!("已启用用户 {uname}"),
+                        Locale::En => format!("Enabled {uname}"),
+                    }
+                };
+                show_toast(s, ToastTone::Success, msg);
+                load_admin_users(s, None);
+            }
+            Err(err) => {
+                s.admin_action_busy_id.set(String::new());
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    show_toast(s, ToastTone::Error, msg);
+                }
+            }
+        }
+    });
+}
+
+fn do_admin_reset_password(s: State, user: AdminUser) {
+    let token = s.token.get();
+    if token.is_empty() || !s.admin_action_busy_id.get().is_empty() {
+        return;
+    }
+    let l = loc(s);
+    let pw = s.admin_pw_value.get();
+    let confirm = s.admin_pw_confirm.get();
+    if pw.len() < 6 || pw.len() > 64 {
+        s.admin_pw_error.set(
+            tr(l, "新密码长度需为 6-64 位", "Password must be 6–64 characters").to_owned(),
+        );
+        return;
+    }
+    if pw != confirm {
+        s.admin_pw_error.set(
+            tr(l, "两次输入的密码不一致", "Passwords do not match").to_owned(),
+        );
+        return;
+    }
+    let uid = user.id.clone();
+    let uname = user.username.clone();
+    let srv = user.server.clone();
+    s.admin_pw_error.set(String::new());
+    s.admin_action_busy_id.set(uid.clone());
+    spawn_app(async move {
+        let srv_arg = if srv.is_empty() { None } else { Some(srv.as_str()) };
+        match api::admin_user_password(&token, &uid, &pw, srv_arg).await {
+            Ok(_) => {
+                s.admin_action_busy_id.set(String::new());
+                s.admin_pw_user_id.set(String::new());
+                s.admin_pw_value.set(String::new());
+                s.admin_pw_confirm.set(String::new());
+                s.admin_pw_error.set(String::new());
+                let msg = match l {
+                    Locale::Zh => format!("已重置 {uname} 的密码"),
+                    Locale::En => format!("Password reset for {uname}"),
+                };
+                show_toast(s, ToastTone::Success, msg);
+            }
+            Err(err) => {
+                s.admin_action_busy_id.set(String::new());
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    s.admin_pw_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
+fn do_admin_delete_user(s: State) {
+    let token = s.token.get();
+    let Some(user) = s.admin_pending_delete_user.get() else {
+        close_confirm(s);
+        return;
+    };
+    if token.is_empty() || s.confirm_busy.get() {
+        return;
+    }
+    let l = loc(s);
+    s.confirm_busy.set(true);
+    s.confirm_error.set(String::new());
+    spawn_app(async move {
+        let srv_arg = if user.server.is_empty() {
+            None
+        } else {
+            Some(user.server.as_str())
+        };
+        match api::admin_user_delete(&token, &user.id, srv_arg).await {
+            Ok(_) => {
+                s.admin_pending_delete_user.set(None);
+                s.confirm_busy.set(false);
+                close_confirm(s);
+                let msg = match l {
+                    Locale::Zh => format!("已删除用户 {}", user.username),
+                    Locale::En => format!("Deleted {}", user.username),
+                };
+                show_toast(s, ToastTone::Success, msg);
+                load_admin_users(s, None);
+            }
+            Err(err) => {
+                s.confirm_busy.set(false);
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    s.confirm_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
+fn do_admin_unlink_user(s: State) {
+    let token = s.token.get();
+    let Some(user) = s.admin_pending_unlink_user.get() else {
+        close_confirm(s);
+        return;
+    };
+    if token.is_empty() || s.confirm_busy.get() {
+        return;
+    }
+    let l = loc(s);
+    s.confirm_busy.set(true);
+    s.confirm_error.set(String::new());
+    spawn_app(async move {
+        let srv_arg = if user.server.is_empty() {
+            None
+        } else {
+            Some(user.server.as_str())
+        };
+        match api::admin_user_unlink(&token, &user.id, &user.username, &user.openid, srv_arg).await {
+            Ok(_) => {
+                s.admin_pending_unlink_user.set(None);
+                s.confirm_busy.set(false);
+                close_confirm(s);
+                let msg = match l {
+                    Locale::Zh => format!("已解绑并踢下线 {}", user.username),
+                    Locale::En => format!("Unlinked {}", user.username),
+                };
+                show_toast(s, ToastTone::Success, msg);
+                load_admin_users(s, None);
+            }
+            Err(err) => {
+                s.confirm_busy.set(false);
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    s.confirm_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
+fn do_admin_create_invites(s: State, count: i64) {
+    let token = s.token.get();
+    if token.is_empty() || s.admin_invites_busy.get() {
+        return;
+    }
+    let l = loc(s);
+    s.admin_invites_busy.set(true);
+    spawn_app(async move {
+        match api::admin_invites_create(&token, count).await {
+            Ok(data) => {
+                s.admin_invites_busy.set(false);
+                if data.codes.len() == 1 {
+                    let code = data.codes[0].clone();
+                    let toast = match l {
+                        Locale::Zh => format!("已生成并复制邀请码：{code}"),
+                        Locale::En => format!("Created & copied: {code}"),
+                    };
+                    copy_external_link(s, &code, &toast);
+                } else {
+                    let msg = match l {
+                        Locale::Zh => format!("已生成 {} 个一次性邀请码", data.codes.len()),
+                        Locale::En => format!("Created {} invite codes", data.codes.len()),
+                    };
+                    show_toast(s, ToastTone::Success, msg);
+                }
+                load_admin_invites(s);
+            }
+            Err(err) => {
+                s.admin_invites_busy.set(false);
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    show_toast(s, ToastTone::Error, msg);
+                }
+            }
+        }
+    });
+}
+
+fn do_admin_delete_invite(s: State, code: Option<String>, clear_used: bool) {
+    let token = s.token.get();
+    if token.is_empty() || s.admin_invites_busy.get() {
+        return;
+    }
+    let l = loc(s);
+    s.admin_invites_busy.set(true);
+    spawn_app(async move {
+        match api::admin_invites_delete(&token, code.as_deref(), clear_used).await {
+            Ok(_) => {
+                s.admin_invites_busy.set(false);
+                let msg = if clear_used {
+                    tr(l, "已清理全部已使用邀请码", "Cleared used invite codes").to_owned()
+                } else {
+                    tr(l, "已删除邀请码", "Invite code deleted").to_owned()
+                };
+                show_toast(s, ToastTone::Success, msg);
+                load_admin_invites(s);
+            }
+            Err(err) => {
+                s.admin_invites_busy.set(false);
+                let msg = handle_unauthorized(s, err);
+                if !msg.is_empty() {
+                    show_toast(s, ToastTone::Error, msg);
+                }
+            }
+        }
+    });
+}
+
+fn admin_stat_chip(dk: bool, value: impl Fn() -> String + 'static, label: &'static str) -> impl IntoElement {
+    let p = palette(dk);
+    view()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(2.0))
+        .py(px(SP_2))
+        .px(px(SP_2))
+        .rounded(px(RAD_MD))
+        .border_1()
+        .border_color(rgba(p.border_subtle))
+        .bg(rgba(p.surface_subtle))
+        .child(
+            text(value)
+                .text_size(px(TEXT_LG))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(p.text_primary)),
+        )
+        .child(
+            text(label)
+                .number_of_lines(1u32)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(p.text_muted)),
+        )
+}
+
+fn admin_action_pill(
+    dk: bool,
+    label: impl Into<String>,
+    danger: bool,
+    accent: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let p = palette(dk);
+    let (bg, border, fg) = if danger {
+        (p.danger_soft, p.danger_border, p.danger_text)
+    } else if accent {
+        (p.accent_soft, p.accent_border, p.accent_text)
+    } else {
+        (p.surface_subtle, p.border_subtle, p.text_primary)
+    };
+    press_transition(
+        view()
+            .h(px(32.0))
+            .px(px(SP_3))
+            .items_center()
+            .justify_center()
+            .rounded(px(RAD_PILL))
+            .border_1()
+            .border_color(rgba(border))
+            .bg(rgba(bg)),
+    )
+    .active(|st| st.scale(0.95).opacity(0.84))
+    .on_press(on_press)
+    .child(
+        text(label.into())
+            .text_size(px(TEXT_XS))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(fg)),
+    )
+}
+
+fn admin_user_card(s: State, user: AdminUser) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let uid = user.id.clone();
+    let uid_pw = user.id.clone();
+    let uid_pw_open = user.id.clone();
+    let uid_busy = user.id.clone();
+    let initial = user
+        .username
+        .trim()
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| String::from("U"));
+    let meta_source = admin_source_label(l, &user);
+    let last_active = format_admin_time(&user.last_activity);
+    let meta_line = if last_active.is_empty() {
+        meta_source.to_owned()
+    } else {
+        match l {
+            Locale::Zh => format!("{meta_source} · 最近活跃 {last_active}"),
+            Locale::En => format!("{meta_source} · Active {last_active}"),
+        }
+    };
+    let can_manage = !user.is_admin && !user.is_self;
+    let is_disabled = user.is_disabled;
+    let show_unlink = can_manage && (user.wechat_linked || user.portal_linked);
+
+    let user_for_toggle = user.clone();
+    let user_for_pw = user.clone();
+    let user_for_unlink = user.clone();
+    let user_for_delete = user.clone();
+
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+        .gap(px(SP_3))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(SP_3))
+                .child(
+                    view()
+                        .h(px(40.0))
+                        .w(px(40.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RAD_PILL))
+                        .border_1()
+                        .border_color(rgba(if user.is_admin {
+                            p.accent_border
+                        } else if is_disabled {
+                            p.danger_border
+                        } else {
+                            p.border_subtle
+                        }))
+                        .bg(rgba(if user.is_admin {
+                            p.accent_soft
+                        } else if is_disabled {
+                            p.danger_soft
+                        } else {
+                            p.surface_subtle
+                        }))
+                        .child(
+                            text(initial)
+                                .text_size(px(TEXT_MD))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if user.is_admin {
+                                    p.accent_text
+                                } else if is_disabled {
+                                    p.danger_text
+                                } else {
+                                    p.text_primary
+                                })),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    text(user.username.clone())
+                                        .number_of_lines(1u32)
+                                        .text_size(px(TEXT_MD))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_primary)),
+                                )
+                                .child(when(
+                                    move || user.is_admin,
+                                    move || {
+                                        status_badge(
+                                            dk,
+                                            tr(l, "管理员", "Admin"),
+                                            BadgeTone::Info,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || user.is_self,
+                                    move || {
+                                        status_badge(
+                                            dk,
+                                            tr(l, "当前账号", "You"),
+                                            BadgeTone::Neutral,
+                                        )
+                                    },
+                                ))
+                                .child(if is_disabled {
+                                    status_badge(
+                                        dk,
+                                        tr(l, "已禁用", "Disabled"),
+                                        BadgeTone::Danger,
+                                    )
+                                } else {
+                                    status_badge(
+                                        dk,
+                                        tr(l, "正常", "Active"),
+                                        BadgeTone::Accent,
+                                    )
+                                })
+                                .child(when(
+                                    move || user.wechat_linked,
+                                    move || {
+                                        status_badge(
+                                            dk,
+                                            tr(l, "微信已绑", "WeChat"),
+                                            BadgeTone::Neutral,
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(
+                            text(meta_line)
+                                .number_of_lines(1u32)
+                                .text_size(px(TEXT_XS))
+                                .text_color(rgb(p.text_muted)),
+                        ),
+                ),
+        )
+        .child(when(
+            move || !can_manage,
+            move || {
+                text(tr(
+                    l,
+                    "管理员与当前账号受安全保护，无法在小程序内禁用、改密或删除。",
+                    "Admin & current accounts are protected from remote disable, reset, or deletion.",
+                ))
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(p.text_muted))
+            },
+        ))
+        .child(when(
+            move || can_manage,
+            move || {
+                let u_toggle = user_for_toggle.clone();
+                let u_unlink = user_for_unlink.clone();
+                let u_delete = user_for_delete.clone();
+                let uid_for_btn = uid.clone();
+                let uid_busy_check = uid_busy.clone();
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(SP_2))
+                    .child(admin_action_pill(
+                        dk,
+                        if is_disabled {
+                            tr(l, "启用账号", "Enable")
+                        } else {
+                            tr(l, "禁用账号", "Disable")
+                        },
+                        !is_disabled,
+                        is_disabled,
+                        move || {
+                            if s.admin_action_busy_id.get() == uid_busy_check {
+                                return;
+                            }
+                            do_admin_toggle_user(s, u_toggle.clone());
+                        },
+                    ))
+                    .child(admin_action_pill(
+                        dk,
+                        tr(l, "重置密码", "Reset Password"),
+                        false,
+                        false,
+                        move || {
+                            if s.admin_pw_user_id.get() == uid_for_btn {
+                                s.admin_pw_user_id.set(String::new());
+                            } else {
+                                s.admin_pw_user_id.set(uid_for_btn.clone());
+                            }
+                            s.admin_pw_value.set(String::new());
+                            s.admin_pw_confirm.set(String::new());
+                            s.admin_pw_error.set(String::new());
+                        },
+                    ))
+                    .child(when(
+                        move || show_unlink,
+                        move || {
+                            let u_un = u_unlink.clone();
+                            admin_action_pill(
+                                dk,
+                                tr(l, "解绑踢下线", "Kick & Unlink"),
+                                false,
+                                false,
+                                move || {
+                                    s.admin_pending_unlink_user.set(Some(u_un.clone()));
+                                    open_confirm(s, ConfirmAction::AdminUnlinkUser);
+                                },
+                            )
+                        },
+                    ))
+                    .child(admin_action_pill(
+                        dk,
+                        tr(l, "删除账号", "Delete"),
+                        true,
+                        false,
+                        move || {
+                            s.admin_pending_delete_user.set(Some(u_delete.clone()));
+                            open_confirm(s, ConfirmAction::AdminDeleteUser);
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || can_manage && s.admin_pw_user_id.get() == uid_pw_open,
+            move || {
+                let u_pw = user_for_pw.clone();
+                let uid_pw_busy = uid_pw.clone();
+                enter_rise(view().gap(px(SP_2)).pt(px(SP_1)), DUR_MD)
+                    .child(view().h(px(1.0)).w_full().bg(rgba(p.divider)))
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(s.admin_pw_value)
+                                .on_change(move |val: &str| {
+                                    s.admin_pw_value.set(val.to_owned());
+                                })
+                                .masked(true)
+                                .placeholder(tr(l, "输入新密码（至少 6 位）", "New password (min 6 chars)"))
+                                .max_length(64u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_SM))
+                                .w_full()
+                                .h(px(40.0))
+                                .px(px(SP_3)),
+                        ),
+                    )
+                    .child(
+                        glass_input_surface(
+                            dk,
+                            input()
+                                .value(s.admin_pw_confirm)
+                                .on_change(move |val: &str| {
+                                    s.admin_pw_confirm.set(val.to_owned());
+                                })
+                                .masked(true)
+                                .placeholder(tr(l, "再次输入新密码确认", "Confirm new password"))
+                                .max_length(64u32)
+                                .placeholder_color(rgb(p.text_muted))
+                                .caret_color(rgb(p.accent))
+                                .text_color(rgb(p.text_primary))
+                                .text_size(px(TEXT_SM))
+                                .w_full()
+                                .h(px(40.0))
+                                .px(px(SP_3)),
+                        ),
+                    )
+                    .child(when(
+                        move || !s.admin_pw_error.get().is_empty(),
+                        move || {
+                            text(move || s.admin_pw_error.get())
+                                .text_size(px(TEXT_XS))
+                                .text_color(rgb(p.danger_text))
+                        },
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(SP_2))
+                            .child(admin_action_pill(
+                                dk,
+                                tr(l, "取消", "Cancel"),
+                                false,
+                                false,
+                                move || {
+                                    s.admin_pw_user_id.set(String::new());
+                                    s.admin_pw_value.set(String::new());
+                                    s.admin_pw_confirm.set(String::new());
+                                    s.admin_pw_error.set(String::new());
+                                },
+                            ))
+                            .child(admin_action_pill(
+                                dk,
+                                if s.admin_action_busy_id.get() == uid_pw_busy {
+                                    tr(l, "保存中…", "Saving…")
+                                } else {
+                                    tr(l, "确认改密", "Save Password")
+                                },
+                                false,
+                                true,
+                                move || do_admin_reset_password(s, u_pw.clone()),
+                            )),
+                    )
+            },
+        ))
+}
+
+fn admin_invite_card(s: State, inv: AdminInvite) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+    let is_unused = inv.status == "unused";
+    let code_copy = inv.code.clone();
+    let code_del = inv.code.clone();
+    let subtitle = if is_unused {
+        tr(l, "限用 1 次 · 注册后自动失效", "One-time use · Expires on redeem").to_owned()
+    } else if !inv.used_by.is_empty() {
+        match l {
+            Locale::Zh => format!("已由 {} 注册使用", inv.used_by),
+            Locale::En => format!("Redeemed by {}", inv.used_by),
+        }
+    } else {
+        tr(l, "已使用", "Redeemed").to_owned()
+    };
+
+    surface_card(dk, SurfaceKind::Glass, RAD_XL, SP_4)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(SP_3))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_2))
+                        .child(
+                            text(inv.code.clone())
+                                .number_of_lines(1u32)
+                                .text_size(px(TEXT_MD))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if is_unused {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                })),
+                        )
+                        .child(if is_unused {
+                            status_badge(dk, tr(l, "可用", "Unused"), BadgeTone::Accent)
+                        } else {
+                            status_badge(dk, tr(l, "已用", "Used"), BadgeTone::Neutral)
+                        }),
+                )
+                .child(
+                    text(subtitle)
+                        .number_of_lines(1u32)
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(p.text_muted)),
+                ),
+        )
+        .child(when(
+            move || is_unused,
+            move || {
+                let cc = code_copy.clone();
+                let cd = code_del.clone();
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_2))
+                    .flex_shrink_0()
+                    .child(
+                        press_transition(
+                            view()
+                                .h(px(32.0))
+                                .px(px(SP_3))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .rounded(px(RAD_PILL))
+                                .border_1()
+                                .border_color(rgba(p.accent_border))
+                                .bg(rgba(p.accent_soft)),
+                        )
+                        .active(|st| st.scale(0.95).opacity(0.84))
+                        .on_press(move || {
+                            let toast = match l {
+                                Locale::Zh => format!("已复制邀请码：{cc}"),
+                                Locale::En => format!("Copied invite code: {cc}"),
+                            };
+                            copy_external_link(s, &cc, &toast);
+                        })
+                        .child(kubai_icon(IconName::Copy, 14.0, IconTone::Accent, dk))
+                        .child(
+                            text(tr(l, "复制", "Copy"))
+                                .text_size(px(TEXT_XS))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.accent_text)),
+                        ),
+                    )
+                    .child(admin_action_pill(
+                        dk,
+                        tr(l, "删除", "Delete"),
+                        true,
+                        false,
+                        move || do_admin_delete_invite(s, Some(cd.clone()), false),
+                    ))
+            },
+        ))
+}
+
+fn admin_screen(s: State) -> impl IntoElement {
+    let dk = is_dark(s);
+    let p = palette(dk);
+    let l = loc(s);
+
+    enter_rise(view().flex_1().bg(rgb(p.bg_canvas)), DUR_MD)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(SP_3))
+                .px(px(PAGE_X))
+                .pt(px(SP_4))
+                .pb(px(SP_3))
+                .child(header_kubai_button(s, IconName::ChevronLeft, move || {
+                    pop_subpage(s)
+                }))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(tr(l, "管理中心", "Admin Center"))
+                                .number_of_lines(1u32)
+                                .text_size(px(TEXT_XL))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(p.text_primary)),
+                        )
+                        .child(
+                            text(move || {
+                                let srv = s.admin_server.get();
+                                if srv.is_empty() {
+                                    tr(l, "用户管理与一次性邀请码", "Users & one-time invites").to_owned()
+                                } else {
+                                    match l {
+                                        Locale::Zh => format!("服务器：{srv}"),
+                                        Locale::En => format!("Server: {srv}"),
+                                    }
+                                }
+                            })
+                            .number_of_lines(1u32)
+                            .text_size(px(TEXT_XS))
+                            .text_color(rgb(p.text_muted)),
+                        ),
+                )
+                .child(header_kubai_button(s, IconName::Refresh, move || {
+                    if s.admin_tab.get() == "invites" {
+                        load_admin_invites(s);
+                    } else {
+                        load_admin_users(s, None);
+                    }
+                })),
+        )
+        .child(
+            view()
+                .px(px(PAGE_X))
+                .pb(px(SP_3))
+                .child(
+                    view()
+                        .flex_row()
+                        .p(px(4.0))
+                        .rounded(px(RAD_PILL))
+                        .border_1()
+                        .border_color(rgba(p.border_subtle))
+                        .bg(rgba(p.surface_subtle))
+                        .child(
+                            press_transition(
+                                view()
+                                    .flex_1()
+                                    .h(px(36.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RAD_PILL))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if s.admin_tab.get() == "users" {
+                                            rgba(p.accent_border)
+                                        } else {
+                                            rgba(0x00000000)
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if s.admin_tab.get() == "users" {
+                                            rgba(p.accent_soft)
+                                        } else {
+                                            rgba(0x00000000)
+                                        }
+                                    }),
+                            )
+                            .on_press(move || {
+                                s.admin_tab.set(String::from("users"));
+                                if s.admin_users.get().is_empty() {
+                                    load_admin_users(s, None);
+                                }
+                            })
+                            .child(
+                                text(move || {
+                                    let total = s.admin_user_stats.get().total;
+                                    match l {
+                                        Locale::Zh => {
+                                            if total > 0 {
+                                                format!("用户管理 ({total})")
+                                            } else {
+                                                String::from("用户管理")
+                                            }
+                                        }
+                                        Locale::En => {
+                                            if total > 0 {
+                                                format!("Users ({total})")
+                                            } else {
+                                                String::from("Users")
+                                            }
+                                        }
+                                    }
+                                })
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if s.admin_tab.get() == "users" {
+                                        rgb(p.accent_text)
+                                    } else {
+                                        rgb(p.text_muted)
+                                    }
+                                }),
+                            ),
+                        )
+                        .child(
+                            press_transition(
+                                view()
+                                    .flex_1()
+                                    .h(px(36.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RAD_PILL))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if s.admin_tab.get() == "invites" {
+                                            rgba(p.accent_border)
+                                        } else {
+                                            rgba(0x00000000)
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if s.admin_tab.get() == "invites" {
+                                            rgba(p.accent_soft)
+                                        } else {
+                                            rgba(0x00000000)
+                                        }
+                                    }),
+                            )
+                            .on_press(move || {
+                                s.admin_tab.set(String::from("invites"));
+                                load_admin_invites(s);
+                            })
+                            .child(
+                                text(move || {
+                                    let unused = s.admin_invite_stats.get().unused;
+                                    match l {
+                                        Locale::Zh => {
+                                            if unused > 0 {
+                                                format!("邀请码 ({unused} 可用)")
+                                            } else {
+                                                String::from("邀请码")
+                                            }
+                                        }
+                                        Locale::En => {
+                                            if unused > 0 {
+                                                format!("Invites ({unused})")
+                                            } else {
+                                                String::from("Invites")
+                                            }
+                                        }
+                                    }
+                                })
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if s.admin_tab.get() == "invites" {
+                                        rgb(p.accent_text)
+                                    } else {
+                                        rgb(p.text_muted)
+                                    }
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .px(px(PAGE_X))
+                    .pb(px(DOCK_CLEARANCE))
+                    .gap(px(SP_3))
+                    .child(when(
+                        move || s.admin_tab.get() == "users",
+                        move || {
+                            view()
+                                .gap(px(SP_3))
+                                .child(error_banner(s, s.admin_users_error, move || {
+                                    load_admin_users(s, None)
+                                }))
+                                .child(when(
+                                    move || s.admin_servers.get().len() > 1,
+                                    move || {
+                                        view().flex_row().flex_wrap().gap(px(SP_2)).child(each(
+                                            move || s.admin_servers.get(),
+                                            |srv| srv.clone(),
+                                            move |srv, _| {
+                                                let srv_name = srv.get();
+                                                let srv_active = srv_name.clone();
+                                                let srv_press = srv_name.clone();
+                                                press_transition(
+                                                    view()
+                                                        .h(px(30.0))
+                                                        .px(px(SP_3))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(RAD_PILL))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if s.admin_server.get() == srv_active {
+                                                                rgba(p.accent_border)
+                                                            } else {
+                                                                rgba(p.border_subtle)
+                                                            }
+                                                        })
+                                                        .bg(move || {
+                                                            if s.admin_server.get() == srv_name {
+                                                                rgba(p.accent_soft)
+                                                            } else {
+                                                                rgba(p.surface_subtle)
+                                                            }
+                                                        }),
+                                                )
+                                                .on_press(move || {
+                                                    load_admin_users(s, Some(srv_press.clone()));
+                                                })
+                                                .child(
+                                                    text(srv.get())
+                                                        .text_size(px(TEXT_XS))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.text_primary)),
+                                                )
+                                            },
+                                        ))
+                                    },
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(SP_2))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_user_stats.get().total.to_string(),
+                                            tr(l, "总用户", "Total"),
+                                        ))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_user_stats.get().active.to_string(),
+                                            tr(l, "正常", "Active"),
+                                        ))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_user_stats.get().disabled.to_string(),
+                                            tr(l, "已禁用", "Disabled"),
+                                        ))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_user_stats.get().linked.to_string(),
+                                            tr(l, "已绑门户", "Linked"),
+                                        )),
+                                )
+                                .child(
+                                    glass_input_surface(
+                                        dk,
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(SP_2))
+                                            .px(px(SP_3))
+                                            .h(px(42.0))
+                                            .child(kubai_icon(
+                                                IconName::Search,
+                                                16.0,
+                                                IconTone::Muted,
+                                                dk,
+                                            ))
+                                            .child(
+                                                input()
+                                                    .value(s.admin_query)
+                                                    .on_change(move |val: &str| {
+                                                        s.admin_query.set(val.to_owned());
+                                                    })
+                                                    .placeholder(tr(
+                                                        l,
+                                                        "搜索用户名或来源…",
+                                                        "Filter by username or source…",
+                                                    ))
+                                                    .placeholder_color(rgb(p.text_muted))
+                                                    .caret_color(rgb(p.accent))
+                                                    .text_color(rgb(p.text_primary))
+                                                    .text_size(px(TEXT_SM))
+                                                    .flex_1()
+                                                    .h(px(40.0)),
+                                            )
+                                            .child(when(
+                                                move || !s.admin_query.get().is_empty(),
+                                                move || {
+                                                    press_transition(view().p(px(4.0)))
+                                                        .on_press(move || {
+                                                            s.admin_query.set(String::new());
+                                                        })
+                                                        .child(kubai_icon(
+                                                            IconName::Close,
+                                                            16.0,
+                                                            IconTone::Muted,
+                                                            dk,
+                                                        ))
+                                                },
+                                            )),
+                                    ),
+                                )
+                                .child(when(
+                                    move || {
+                                        s.admin_users_loading.get() && s.admin_users.get().is_empty()
+                                    },
+                                    move || {
+                                        view().items_center().py(px(SP_8)).child(
+                                            text(tr(l, "正在加载 Emby 用户列表…", "Loading Emby users…"))
+                                                .text_size(px(TEXT_SM))
+                                                .text_color(rgb(p.text_muted)),
+                                        )
+                                    },
+                                ))
+                                .child(each(
+                                    move || filter_admin_users(&s.admin_users.get(), &s.admin_query.get()),
+                                    |u| format!("{}:{}:{}", u.id, u.is_disabled, u.wechat_linked),
+                                    move |u, _| admin_user_card(s, u.get()),
+                                ))
+                                .child(when(
+                                    move || {
+                                        !s.admin_users_loading.get()
+                                            && s.admin_users_error.get().is_empty()
+                                            && filter_admin_users(
+                                                &s.admin_users.get(),
+                                                &s.admin_query.get(),
+                                            )
+                                            .is_empty()
+                                    },
+                                    move || {
+                                        view().items_center().py(px(SP_8)).child(
+                                            text(tr(l, "未找到匹配的用户", "No matching users"))
+                                                .text_size(px(TEXT_SM))
+                                                .text_color(rgb(p.text_muted)),
+                                        )
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || s.admin_tab.get() == "invites",
+                        move || {
+                            view()
+                                .gap(px(SP_3))
+                                .child(error_banner(s, s.admin_invites_error, move || {
+                                    load_admin_invites(s)
+                                }))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(SP_2))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_invite_stats.get().total.to_string(),
+                                            tr(l, "总计", "Total"),
+                                        ))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_invite_stats.get().unused.to_string(),
+                                            tr(l, "可用", "Unused"),
+                                        ))
+                                        .child(admin_stat_chip(
+                                            dk,
+                                            move || s.admin_invite_stats.get().used.to_string(),
+                                            tr(l, "已使用", "Used"),
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(SP_2))
+                                        .child(
+                                            press_transition(
+                                                view()
+                                                    .h(px(38.0))
+                                                    .px(px(SP_4))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(RAD_PILL))
+                                                    .border_1()
+                                                    .border_color(rgba(p.accent_border))
+                                                    .bg_linear_to_b()
+                                                    .gradient_from(rgba(p.accent_grad_from))
+                                                    .gradient_to(rgba(p.accent_grad_to)),
+                                            )
+                                            .active(|st| st.scale(0.96).opacity(0.88))
+                                            .on_press(move || do_admin_create_invites(s, 1))
+                                            .child(
+                                                text(tr(l, "生成 1 个邀请码", "Create 1 Invite"))
+                                                    .text_size(px(TEXT_SM))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(p.text_on_accent)),
+                                            ),
+                                        )
+                                        .child(admin_action_pill(
+                                            dk,
+                                            tr(l, "批量生成 5 个", "Create 5"),
+                                            false,
+                                            true,
+                                            move || do_admin_create_invites(s, 5),
+                                        ))
+                                        .child(when(
+                                            move || s.admin_invite_stats.get().used > 0,
+                                            move || {
+                                                admin_action_pill(
+                                                    dk,
+                                                    tr(l, "清理已用", "Clear Used"),
+                                                    false,
+                                                    false,
+                                                    move || do_admin_delete_invite(s, None, true),
+                                                )
+                                            },
+                                        )),
+                                )
+                                .child(when(
+                                    move || {
+                                        s.admin_invites_loading.get()
+                                            && s.admin_invites.get().is_empty()
+                                    },
+                                    move || {
+                                        view().items_center().py(px(SP_8)).child(
+                                            text(tr(l, "正在加载邀请码…", "Loading invite codes…"))
+                                                .text_size(px(TEXT_SM))
+                                                .text_color(rgb(p.text_muted)),
+                                        )
+                                    },
+                                ))
+                                .child(each(
+                                    move || s.admin_invites.get(),
+                                    |inv| format!("{}:{}", inv.code, inv.status),
+                                    move |inv, _| admin_invite_card(s, inv.get()),
+                                ))
+                                .child(when(
+                                    move || {
+                                        !s.admin_invites_loading.get()
+                                            && s.admin_invites_error.get().is_empty()
+                                            && s.admin_invites.get().is_empty()
+                                    },
+                                    move || {
+                                        view().items_center().py(px(SP_8)).child(
+                                            text(tr(
+                                                l,
+                                                "暂无一次性邀请码，点击上方按钮即可生成",
+                                                "No invite codes yet. Tap above to generate one.",
+                                            ))
+                                            .text_size(px(TEXT_SM))
+                                            .text_color(rgb(p.text_muted)),
+                                        )
+                                    },
+                                ))
+                        },
+                    )),
+            ),
+        )
+}
+
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
+
+    #[test]
+    fn filter_admin_users_and_format_time() {
+        let users = vec![
+            AdminUser {
+                id: String::from("u1"),
+                username: String::from("AdminOwner"),
+                is_admin: true,
+                source: String::from("manual"),
+                ..AdminUser::default()
+            },
+            AdminUser {
+                id: String::from("u2"),
+                username: String::from("alice_mp"),
+                source: String::from("emby_register"),
+                ..AdminUser::default()
+            },
+        ];
+        assert_eq!(filter_admin_users(&users, "").len(), 2);
+        let filtered = filter_admin_users(&users, "ALICE");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "u2");
+        assert_eq!(filter_admin_users(&users, "emby_register").len(), 1);
+        assert_eq!(
+            format_admin_time("2026-04-17T08:15:30.0000000Z"),
+            "2026-04-17 08:15"
+        );
+        assert_eq!(format_admin_time(""), "");
+    }
 
     #[test]
     fn user_emby_binding_deserializes_with_safe_defaults() {

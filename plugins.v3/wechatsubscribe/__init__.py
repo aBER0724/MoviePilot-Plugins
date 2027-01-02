@@ -58,7 +58,7 @@ class WechatSubscribe(_PluginBase):
     plugin_name = "公众号订阅"
     plugin_desc = "在微信公众号里发送「搜 片名」搜索并添加 MoviePilot 订阅，支持候选编号、季数选择，以及通过 Wizarr 完成 Emby 注册、自动关联 OpenID 授权订阅并发送注册通知；提供 Emby 门户（H5 与微信小程序）查看订阅、浏览媒体库及搜索订阅。"
     plugin_icon = "Wechat_A.png"
-    plugin_version = "1.0.16"
+    plugin_version = "1.0.17"
     plugin_author = "aber0724"
     author_url = "https://github.com/aber0724"
     plugin_config_prefix = "wechatsubscribe_"
@@ -127,6 +127,7 @@ class WechatSubscribe(_PluginBase):
     _emby_register_server: str = ""
     _emby_register_template_user: str = ""
     _emby_public_url: str = ""
+    _portal_admin_openids: Set[str] = set()
     _emby_notify: bool = True
     _emby_notify_openid: str = ""
     _emby_auto_authorize: bool = True
@@ -166,6 +167,7 @@ class WechatSubscribe(_PluginBase):
         self._portal_image_cache_bytes: int = 0
         self._portal_emby_config_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._portal_emby_avatar_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}
+        self._portal_admin_cache: Dict[str, Tuple[float, bool]] = {}
         self._access_token: Optional[str] = None
         self._access_token_expire_at: float = 0.0
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -181,6 +183,7 @@ class WechatSubscribe(_PluginBase):
             or not hasattr(self, "_portal_bind_codes")
             or not hasattr(self, "_portal_login_failures")
             or not hasattr(self, "_invite_codes_in_flight")
+            or not hasattr(self, "_portal_admin_cache")
         ):
             self._init_runtime_state()
 
@@ -225,6 +228,7 @@ class WechatSubscribe(_PluginBase):
             config.get("emby_register_template_user") or ""
         ).strip()
         self._emby_public_url = self._strip_url(config.get("emby_public_url"))
+        self._portal_admin_openids = self._parse_openids(config.get("portal_admin_openids"))
         notify_value = config.get("emby_notify")
         self._emby_notify = bool(notify_value) if notify_value is not None else True
         self._emby_notify_openid = str(
@@ -809,6 +813,27 @@ class WechatSubscribe(_PluginBase):
                                 "props": {"cols": 12},
                                 "content": [
                                     {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "portal_admin_openids",
+                                            "label": "小程序管理中心管理员 OpenID（可选）",
+                                            "placeholder": "留空则自动识别绑定了 Emby 管理员账号的用户",
+                                            "hint": "绑定了 Emby 管理员账号的用户默认拥有小程序「管理中心」权限；如需为未绑定 Emby 管理员的公众号 OpenID 额外授权，可在此填写（逗号或换行分隔）",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
                                         "component": "VAlert",
                                         "props": {
                                             "type": "info",
@@ -874,6 +899,7 @@ class WechatSubscribe(_PluginBase):
             "emby_register_server": "",
             "emby_register_template_user": "",
             "emby_public_url": "",
+            "portal_admin_openids": "",
             "emby_notify": True,
             "emby_notify_openid": "",
             "emby_auto_authorize": True,
@@ -1129,6 +1155,14 @@ class WechatSubscribe(_PluginBase):
             self._portal_api("/portal/api/me/emby/bind", "POST", self.api_portal_emby_bind, "门户验证并绑定 Emby 账号"),
             self._portal_api("/portal/api/me/emby/register", "POST", self.api_portal_me_emby_register, "已登录用户凭邀请码直连注册 Emby"),
             self._portal_api("/portal/api/me/emby/unbind", "POST", self.api_portal_emby_unbind, "门户解除 Emby 账号绑定"),
+            self._portal_api("/portal/api/admin/users", "GET", self.api_portal_admin_users, "小程序管理中心用户列表"),
+            self._portal_api("/portal/api/admin/users/toggle", "POST", self.api_portal_admin_user_toggle, "小程序管理中心启用或禁用用户"),
+            self._portal_api("/portal/api/admin/users/password", "POST", self.api_portal_admin_user_password, "小程序管理中心重置用户密码"),
+            self._portal_api("/portal/api/admin/users/delete", "POST", self.api_portal_admin_user_delete, "小程序管理中心删除 Emby 用户"),
+            self._portal_api("/portal/api/admin/users/unlink", "POST", self.api_portal_admin_user_unlink, "小程序管理中心解绑微信并踢下线"),
+            self._portal_api("/portal/api/admin/invites", "GET", self.api_portal_admin_invites, "小程序管理中心一次性邀请码列表"),
+            self._portal_api("/portal/api/admin/invites/create", "POST", self.api_portal_admin_invites_create, "小程序管理中心生成一次性邀请码"),
+            self._portal_api("/portal/api/admin/invites/delete", "POST", self.api_portal_admin_invites_delete, "小程序管理中心删除或清理邀请码"),
             self._portal_api("/portal/api/subscriptions", "GET", self.api_portal_subscriptions, "门户订阅列表"),
             self._portal_api("/portal/api/subscriptions/history", "GET", self.api_portal_subscription_history, "门户已入库订阅历史"),
             self._portal_api("/portal/api/media/trending", "GET", self.api_portal_media_trending, "门户热门影视"),
@@ -4024,12 +4058,15 @@ class WechatSubscribe(_PluginBase):
                     if extra:
                         avatar_tag = extra.get("avatar_tag") or avatar_tag
                         avatar_url = extra.get("avatar_url") or avatar_url
+                policy = user_obj.get("Policy") if isinstance(user_obj.get("Policy"), dict) else {}
+                is_admin = bool(policy.get("IsAdministrator")) and not bool(policy.get("IsDisabled"))
                 return {
                     "username": real_username,
                     "server": target["name"],
                     "emby_user_id": emby_user_id,
                     "avatar_tag": avatar_tag,
                     "avatar_url": avatar_url,
+                    "is_admin": is_admin,
                 }, None, 200
         if auth_failed:
             return None, "Emby 用户名或密码错误，请检查后重试", 422
@@ -4354,6 +4391,262 @@ class WechatSubscribe(_PluginBase):
         if target and self._can_push():
             self._send_custom_message(target, f"{title}\n{text}")
 
+    def _select_emby_admin_target(
+        self, preferred_server: str = ""
+    ) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+        """选择用于管理中心的 Emby/Jellyfin 服务器（要求配置管理员 API Key）。"""
+        targets = [t for t in self._portal_emby_auth_targets() if t.get("apikey")]
+        if not targets:
+            return None, "未在 MoviePilot 中配置带 API Key 的 Emby 服务器"
+        desired = str(preferred_server or "").strip()
+        if desired:
+            for item in targets:
+                if item["name"] == desired or item["name"].lower() == desired.lower():
+                    return item, None
+            return None, f"未找到指定的 Emby 服务器：{desired}"
+        reg_server = str(getattr(self, "_emby_register_server", "") or "").strip()
+        if reg_server:
+            for item in targets:
+                if item["name"] == reg_server or item["name"].lower() == reg_server.lower():
+                    return item, None
+        for item in targets:
+            if item["type"] == "emby":
+                return item, None
+        return targets[0], None
+
+    @staticmethod
+    def _emby_target_prefixes(target: Dict[str, str]) -> List[str]:
+        host = str(target.get("host") or "").rstrip("/")
+        stype = str(target.get("type") or "").lower()
+        return ["/emby", ""] if stype == "emby" and not host.lower().endswith("/emby") else [""]
+
+    def _emby_fetch_users(
+        self, target: Dict[str, str]
+    ) -> Tuple[Optional[str], Optional[List[Dict[str, Any]]], Optional[str], int]:
+        """拉取指定 Emby 服务器的全部用户列表，返回 (base_url, users, err_msg, status)。"""
+        host = str(target.get("host") or "").rstrip("/")
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Emby-Token": str(target.get("apikey") or ""),
+        }
+        prefixes = self._emby_target_prefixes(target)
+        for idx, prefix in enumerate(prefixes):
+            candidate_base = f"{host}{prefix}"
+            try:
+                res = RequestUtils(headers=headers, timeout=10).get_res(f"{candidate_base}/Users")
+            except Exception as exc:
+                logger.warning(f"查询 Emby 用户列表失败（{target.get('name')}）：{exc}")
+                return None, None, f"无法连接到 Emby 服务器 {target.get('name')}", 502
+            if res is None:
+                return None, None, f"无法连接到 Emby 服务器 {target.get('name')}", 502
+            status = int(getattr(res, "status_code", 0) or 0)
+            if status == 404 and idx + 1 < len(prefixes):
+                continue
+            if status in (401, 403):
+                return None, None, "MoviePilot 中配置的 Emby API Key 无管理员权限", 503
+            if status != 200:
+                return None, None, f"Emby 服务器返回异常（HTTP {status}）", 502
+            try:
+                parsed = res.json()
+            except Exception:
+                return None, None, "Emby 服务器返回格式异常", 502
+            if isinstance(parsed, list):
+                return candidate_base, [u for u in parsed if isinstance(u, dict)], None, 200
+            return None, None, "Emby 用户列表格式异常", 502
+        return None, None, "无法定位 Emby 用户接口地址", 502
+
+    def _emby_fetch_user_detail(
+        self, target: Dict[str, str], user_id: str
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[str], int]:
+        """按 Emby 用户 ID 查询单个用户详情，返回 (base_url, user_obj, err_msg, status)。"""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return None, None, "缺少 Emby 用户 ID", 400
+        host = str(target.get("host") or "").rstrip("/")
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Emby-Token": str(target.get("apikey") or ""),
+        }
+        prefixes = self._emby_target_prefixes(target)
+        for idx, prefix in enumerate(prefixes):
+            candidate_base = f"{host}{prefix}"
+            try:
+                res = RequestUtils(headers=headers, timeout=8).get_res(
+                    f"{candidate_base}/Users/{quote(uid, safe='')}"
+                )
+            except Exception as exc:
+                logger.warning(f"查询 Emby 用户 {uid} 详情失败（{target.get('name')}）：{exc}")
+                return None, None, f"无法连接到 Emby 服务器 {target.get('name')}", 502
+            if res is None:
+                return None, None, f"无法连接到 Emby 服务器 {target.get('name')}", 502
+            status = int(getattr(res, "status_code", 0) or 0)
+            if status == 404:
+                if idx + 1 < len(prefixes):
+                    continue
+                return candidate_base, None, "未找到该 Emby 用户", 404
+            if status in (401, 403):
+                return None, None, "MoviePilot 中配置的 Emby API Key 无管理员权限", 503
+            if status != 200:
+                return None, None, f"Emby 服务器返回异常（HTTP {status}）", 502
+            try:
+                parsed = res.json()
+            except Exception:
+                return None, None, "Emby 服务器返回格式异常", 502
+            if isinstance(parsed, dict) and str(parsed.get("Id") or "").strip():
+                return candidate_base, parsed, None, 200
+            return None, None, "Emby 用户数据格式异常", 502
+        return None, None, "未找到该 Emby 用户", 404
+
+    def _emby_check_is_admin(
+        self, identity: Dict[str, Any], force_refresh: bool = False
+    ) -> bool:
+        """核验门户用户是否具备管理员权限（OpenID 白名单或 Emby Policy.IsAdministrator）。"""
+        self._ensure_state()
+        openid = str(identity.get("openid") or "").strip()
+        admin_openids = getattr(self, "_portal_admin_openids", set()) or set()
+        if openid and openid in admin_openids:
+            return True
+
+        username = str(identity.get("username") or "").strip()
+        if not username or username == "已授权用户" or bool(identity.get("whitelist")):
+            return False
+
+        server_name = str(identity.get("server") or "").strip()
+        emby_user_id = str(identity.get("emby_user_id") or "").strip()
+        cache_key = f"{server_name.lower()}:{emby_user_id or username.lower()}"
+        now = time.time()
+        if not force_refresh:
+            with self._lock:
+                cached = self._portal_admin_cache.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    return bool(cached[1])
+
+        target, _err = self._select_emby_admin_target(server_name)
+        if target is None:
+            return False
+
+        is_admin = False
+        resolved_ok = False
+        if emby_user_id:
+            _base, user_obj, _uerr, ustatus = self._emby_fetch_user_detail(target, emby_user_id)
+            if ustatus == 200 and isinstance(user_obj, dict):
+                policy = user_obj.get("Policy") if isinstance(user_obj.get("Policy"), dict) else {}
+                is_admin = bool(policy.get("IsAdministrator")) and not bool(policy.get("IsDisabled"))
+                resolved_ok = True
+            elif ustatus == 404:
+                is_admin = False
+                resolved_ok = True
+        if not resolved_ok:
+            _base, users_list, _lerr, lstatus = self._emby_fetch_users(target)
+            if lstatus == 200 and isinstance(users_list, list):
+                matched = next(
+                    (
+                        u
+                        for u in users_list
+                        if (emby_user_id and str(u.get("Id") or "").strip() == emby_user_id)
+                        or str(u.get("Name") or "").strip().lower() == username.lower()
+                    ),
+                    None,
+                )
+                if isinstance(matched, dict):
+                    policy = matched.get("Policy") if isinstance(matched.get("Policy"), dict) else {}
+                    is_admin = bool(policy.get("IsAdministrator")) and not bool(policy.get("IsDisabled"))
+                else:
+                    is_admin = False
+                resolved_ok = True
+
+        if resolved_ok:
+            with self._lock:
+                self._portal_admin_cache[cache_key] = (now + 60.0, is_admin)
+            return is_admin
+        return False
+
+    async def _portal_require_admin(
+        self, request: Request
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Response]]:
+        """校验管理中心请求：先验门户会话，再实时核验管理员权限（失败即拒绝）。"""
+        self._ensure_state()
+        if not self._enabled:
+            return None, self._portal_error("插件未启用", 503)
+        session, error = self._portal_authenticate(request)
+        if error is not None or session is None:
+            return None, error or self._portal_error("登录已失效，请重新登录", 401)
+        is_admin = await asyncio.to_thread(self._emby_check_is_admin, session, True)
+        if not is_admin:
+            return None, self._portal_error("需要管理员权限才能访问管理中心", 403)
+        return {**session, "is_admin": True}, None
+
+    def _portal_revoke_user_sessions(self, openids: Set[str]) -> int:
+        """撤销指定 OpenID 集合对应的全部门户活动会话，返回撤销条数。"""
+        targets = {str(o).strip() for o in openids if str(o).strip()}
+        if not targets:
+            return 0
+        with self._lock:
+            sessions = self._portal_load_sessions()
+            kept = {
+                k: v
+                for k, v in sessions.items()
+                if not (isinstance(v, dict) and str(v.get("openid") or "").strip() in targets)
+            }
+            removed = len(sessions) - len(kept)
+            if removed > 0:
+                self._portal_save_sessions(kept)
+            return removed
+
+    def _find_matching_portal_openids(
+        self,
+        *,
+        emby_user_id: str = "",
+        username: str = "",
+        server: str = "",
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        """按 Emby 用户 ID 或用户名反查关联的门户 emby_identities 记录。"""
+        uid = str(emby_user_id or "").strip()
+        uname = str(username or "").strip().lower()
+        srv = str(server or "").strip().lower()
+        stored = self.get_data("emby_identities")
+        if not isinstance(stored, dict):
+            return []
+        matches: List[Tuple[str, Dict[str, Any]]] = []
+        for openid, item in stored.items():
+            if not openid or not isinstance(item, dict):
+                continue
+            item_uid = str(item.get("emby_user_id") or "").strip()
+            item_name = str(item.get("username") or "").strip().lower()
+            item_srv = str(item.get("server") or "").strip().lower()
+            if srv and item_srv and item_srv != srv:
+                continue
+            if (uid and item_uid and item_uid == uid) or (uname and item_name and item_name == uname):
+                matches.append((str(openid), item))
+        return matches
+
+    @staticmethod
+    def _is_same_admin_target(
+        admin_session: Dict[str, Any],
+        *,
+        target_user_id: str = "",
+        target_username: str = "",
+        target_server: str = "",
+        matched_openids: Optional[Set[str]] = None,
+    ) -> bool:
+        """判断目标用户是否为当前管理员自身，防止管理员误禁用、删号或改密自己。"""
+        admin_openid = str(admin_session.get("openid") or "").strip()
+        if admin_openid and matched_openids and admin_openid in matched_openids:
+            return True
+        admin_uid = str(admin_session.get("emby_user_id") or "").strip()
+        if admin_uid and target_user_id and admin_uid == str(target_user_id).strip():
+            return True
+        admin_name = str(admin_session.get("username") or "").strip().lower()
+        admin_server = str(admin_session.get("server") or "").strip().lower()
+        t_name = str(target_username or "").strip().lower()
+        t_server = str(target_server or "").strip().lower()
+        if admin_name and t_name and admin_name == t_name:
+            if not admin_server or not t_server or admin_server == t_server:
+                return True
+        return False
+
     def _portal_user_payload(self, identity: Dict[str, Any]) -> Dict[str, Any]:
         """构造返回给门户前端的用户信息。"""
         username = str(identity.get("username") or "").strip()
@@ -4383,6 +4676,9 @@ class WechatSubscribe(_PluginBase):
         public_url = str(getattr(self, "_emby_public_url", "") or "").strip()
         if public_url:
             payload["emby_url"] = public_url
+        admin_openids = getattr(self, "_portal_admin_openids", set()) or set()
+        if bool(identity.get("is_admin")) or (openid and openid in admin_openids):
+            payload["is_admin"] = True
         return payload
 
     def _portal_client_key(self, request: Request) -> str:
@@ -4625,6 +4921,9 @@ class WechatSubscribe(_PluginBase):
             login_identity = await asyncio.to_thread(
                 self._portal_sync_emby_avatar, login_identity, False
             )
+        login_identity["is_admin"] = await asyncio.to_thread(
+            self._emby_check_is_admin, login_identity, False
+        )
         with self._lock:
             return self._portal_login_response(openid, login_identity, link_id)
 
@@ -4803,6 +5102,9 @@ class WechatSubscribe(_PluginBase):
             login_identity = await asyncio.to_thread(
                 self._portal_sync_emby_avatar, login_identity, False
             )
+        login_identity["is_admin"] = await asyncio.to_thread(
+            self._emby_check_is_admin, login_identity, False
+        )
         with self._lock:
             return self._portal_login_response(openid, login_identity)
 
@@ -4841,7 +5143,10 @@ class WechatSubscribe(_PluginBase):
         session = await asyncio.to_thread(
             self._portal_sync_emby_avatar, session, force_refresh
         )
-        return self._portal_ok(self._portal_user_payload(session))
+        is_admin = await asyncio.to_thread(
+            self._emby_check_is_admin, session, force_refresh
+        )
+        return self._portal_ok(self._portal_user_payload({**session, "is_admin": is_admin}))
 
     async def api_portal_me_emby_register(self, request: Request) -> Response:
         """已登录但未绑定 Emby 的用户在「我的」页凭一次性邀请码直连注册 Emby。"""
@@ -5020,9 +5325,538 @@ class WechatSubscribe(_PluginBase):
                 f"门户用户 {openid} 已验证并绑定 Emby 账号 {entry['username']}（{entry['server']}，avatar={'yes' if entry.get('avatar_url') else 'no'}）"
             )
             payload = self._portal_user_payload(
-                {**entry, "mini_link_id": fresh_session.get("mini_link_id")}
+                {**entry, "mini_link_id": fresh_session.get("mini_link_id"), "is_admin": bool(verified.get("is_admin"))}
             )
         return self._portal_ok(payload, f"已绑定 Emby 账号 {entry['username']}")
+
+    async def api_portal_admin_users(self, request: Request) -> Response:
+        """管理中心：列出 Emby 用户并与门户绑定/微信关联状态聚合。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        preferred_server = str(
+            request.query_params.get("server") or admin_session.get("server") or ""
+        ).strip()
+        query = str(request.query_params.get("q") or "").strip().lower()
+
+        target, target_err = self._select_emby_admin_target(preferred_server)
+        if target is None:
+            return self._portal_error(target_err or "未配置带 API Key 的 Emby 服务器", 503)
+
+        _base, users_list, err_msg, err_status = await asyncio.to_thread(
+            self._emby_fetch_users, target
+        )
+        if users_list is None:
+            return self._portal_error(err_msg or "获取 Emby 用户列表失败", err_status)
+
+        with self._lock:
+            stored_identities = self.get_data("emby_identities")
+            identities: Dict[str, Any] = (
+                dict(stored_identities) if isinstance(stored_identities, dict) else {}
+            )
+            mini_links = self._mini_links()
+
+        server_name = target["name"]
+        by_uid: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        by_name: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        for oid, item in identities.items():
+            if not oid or not isinstance(item, dict):
+                continue
+            item_srv = str(item.get("server") or "").strip()
+            if item_srv and item_srv.lower() != server_name.lower():
+                continue
+            item_uid = str(item.get("emby_user_id") or "").strip()
+            item_name = str(item.get("username") or "").strip().lower()
+            if item_uid:
+                by_uid[item_uid] = (str(oid), item)
+            if item_name:
+                by_name[item_name] = (str(oid), item)
+
+        items: List[Dict[str, Any]] = []
+        total = 0
+        active_count = 0
+        disabled_count = 0
+        admin_count = 0
+        linked_count = 0
+
+        for u in users_list:
+            uid = str(u.get("Id") or "").strip()
+            uname = str(u.get("Name") or "").strip()
+            if not uid or not uname:
+                continue
+            policy = u.get("Policy") if isinstance(u.get("Policy"), dict) else {}
+            is_admin = bool(policy.get("IsAdministrator"))
+            is_disabled = bool(policy.get("IsDisabled"))
+            last_activity = str(
+                u.get("LastActivityDate") or u.get("LastLoginDate") or ""
+            ).strip()
+
+            linked = by_uid.get(uid) or by_name.get(uname.lower())
+            openid = linked[0] if linked else ""
+            source = str(linked[1].get("source") or "wizarr").strip() if linked else ""
+            portal_linked = bool(linked)
+            wechat_linked = bool(openid and openid in mini_links)
+            matched_oids = {openid} if openid else set()
+            is_self = self._is_same_admin_target(
+                admin_session,
+                target_user_id=uid,
+                target_username=uname,
+                target_server=server_name,
+                matched_openids=matched_oids,
+            )
+
+            total += 1
+            if is_disabled:
+                disabled_count += 1
+            else:
+                active_count += 1
+            if is_admin:
+                admin_count += 1
+            if portal_linked or wechat_linked:
+                linked_count += 1
+
+            if query:
+                haystack = f"{uname} {openid} {source}".lower()
+                if query not in haystack:
+                    continue
+
+            items.append(
+                {
+                    "id": uid,
+                    "username": uname,
+                    "server": server_name,
+                    "is_admin": is_admin,
+                    "is_disabled": is_disabled,
+                    "last_activity": last_activity,
+                    "portal_linked": portal_linked,
+                    "wechat_linked": wechat_linked,
+                    "openid": openid,
+                    "source": source,
+                    "is_self": is_self,
+                }
+            )
+
+        items.sort(
+            key=lambda x: (
+                0 if x["is_admin"] else (1 if not x["is_disabled"] else 2),
+                str(x["username"]).lower(),
+            )
+        )
+        servers = [t["name"] for t in self._portal_emby_auth_targets() if t.get("apikey")]
+        return self._portal_ok(
+            {
+                "server": server_name,
+                "servers": servers,
+                "stats": {
+                    "total": total,
+                    "active": active_count,
+                    "disabled": disabled_count,
+                    "admin": admin_count,
+                    "linked": linked_count,
+                },
+                "items": items,
+            }
+        )
+
+    async def api_portal_admin_user_toggle(self, request: Request) -> Response:
+        """管理中心：启用或禁用非管理员 Emby 用户，禁用时立即踢下线。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        user_id = str(body.get("user_id") or "").strip()
+        if not user_id:
+            return self._portal_error("缺少目标用户 ID", 400)
+        if "disabled" not in body or not isinstance(body.get("disabled"), bool):
+            return self._portal_error("请明确指定 disabled 状态", 400)
+        target_disabled = bool(body.get("disabled"))
+        preferred_server = str(
+            body.get("server") or admin_session.get("server") or ""
+        ).strip()
+
+        target, target_err = self._select_emby_admin_target(preferred_server)
+        if target is None:
+            return self._portal_error(target_err or "未配置带 API Key 的 Emby 服务器", 503)
+
+        base_url, user_obj, err_msg, err_status = await asyncio.to_thread(
+            self._emby_fetch_user_detail, target, user_id
+        )
+        if user_obj is None or not base_url:
+            return self._portal_error(err_msg or "未找到该 Emby 用户", err_status)
+
+        uname = str(user_obj.get("Name") or user_id).strip()
+        policy = dict(user_obj.get("Policy") or {}) if isinstance(user_obj.get("Policy"), dict) else {}
+        matched = self._find_matching_portal_openids(
+            emby_user_id=user_id, username=uname, server=target["name"]
+        )
+        matched_oids = {oid for oid, _ in matched}
+        if self._is_same_admin_target(
+            admin_session,
+            target_user_id=user_id,
+            target_username=uname,
+            target_server=target["name"],
+            matched_openids=matched_oids,
+        ):
+            return self._portal_error("不能禁用或修改当前登录管理员自身状态", 403)
+        if bool(policy.get("IsAdministrator")):
+            return self._portal_error("出于安全保护，不允许在小程序中禁用其他管理员账号", 403)
+
+        policy["IsDisabled"] = target_disabled
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Emby-Token": target["apikey"],
+        }
+
+        def _apply_policy() -> Tuple[bool, str, int]:
+            try:
+                res = RequestUtils(headers=headers, timeout=10).post_res(
+                    f"{base_url}/Users/{quote(user_id, safe='')}/Policy",
+                    json=policy,
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                logger.warning(f"更新 Emby 用户 {uname} 启停状态失败：{exc}")
+                return False, "连接 Emby 服务器失败，请稍后重试", 502
+            status = int(getattr(res, "status_code", 0) or 0) if res is not None else 0
+            if status not in (200, 204):
+                return False, f"更新用户状态失败（HTTP {status or '无响应'}）", 502
+            return True, "", 200
+
+        ok, perr, pstatus = await asyncio.to_thread(_apply_policy)
+        if not ok:
+            return self._portal_error(perr, pstatus)
+
+        revoked = 0
+        if target_disabled and matched_oids:
+            revoked = self._portal_revoke_user_sessions(matched_oids)
+        logger.info(
+            f"管理员 {admin_session.get('username')} 已{'禁用' if target_disabled else '启用'} Emby 用户 {uname}（revoked_sessions={revoked}）"
+        )
+        msg = f"已禁用用户 {uname}" if target_disabled else f"已重新启用用户 {uname}"
+        return self._portal_ok(
+            {"id": user_id, "username": uname, "is_disabled": target_disabled, "sessions_revoked": revoked},
+            msg,
+        )
+
+    async def api_portal_admin_user_password(self, request: Request) -> Response:
+        """管理中心：重置非管理员 Emby 用户密码。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        user_id = str(body.get("user_id") or "").strip()
+        password = "" if body.get("password") is None else str(body.get("password"))
+        if not user_id:
+            return self._portal_error("缺少目标用户 ID", 400)
+        if not (self.DIRECT_EMBY_PASS_MIN_LEN <= len(password) <= self.DIRECT_EMBY_PASS_MAX_LEN):
+            return self._portal_error(
+                f"新密码长度需为 {self.DIRECT_EMBY_PASS_MIN_LEN}-{self.DIRECT_EMBY_PASS_MAX_LEN} 位",
+                400,
+            )
+        if "\x00" in password:
+            return self._portal_error("密码包含无效字符", 400)
+
+        preferred_server = str(
+            body.get("server") or admin_session.get("server") or ""
+        ).strip()
+        target, target_err = self._select_emby_admin_target(preferred_server)
+        if target is None:
+            return self._portal_error(target_err or "未配置带 API Key 的 Emby 服务器", 503)
+
+        base_url, user_obj, err_msg, err_status = await asyncio.to_thread(
+            self._emby_fetch_user_detail, target, user_id
+        )
+        if user_obj is None or not base_url:
+            return self._portal_error(err_msg or "未找到该 Emby 用户", err_status)
+
+        uname = str(user_obj.get("Name") or user_id).strip()
+        policy = user_obj.get("Policy") if isinstance(user_obj.get("Policy"), dict) else {}
+        matched = self._find_matching_portal_openids(
+            emby_user_id=user_id, username=uname, server=target["name"]
+        )
+        matched_oids = {oid for oid, _ in matched}
+        if self._is_same_admin_target(
+            admin_session,
+            target_user_id=user_id,
+            target_username=uname,
+            target_server=target["name"],
+            matched_openids=matched_oids,
+        ):
+            return self._portal_error("请在 Emby 后台修改管理员自身密码", 403)
+        if bool(policy.get("IsAdministrator")):
+            return self._portal_error("出于安全保护，不允许在小程序中重置其他管理员密码", 403)
+
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Emby-Token": target["apikey"],
+        }
+        pw_url = f"{base_url}/Users/{quote(user_id, safe='')}/Password"
+
+        def _reset_password() -> Tuple[bool, str, int]:
+            # 先以管理员 API Key 清空旧密码，再写入新密码（兼容 Emby 4.7+/4.8+ 与 Jellyfin）
+            try:
+                reset_res = RequestUtils(headers=headers, timeout=10).post_res(
+                    pw_url,
+                    json={"Id": user_id, "ResetPassword": True},
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                logger.warning(f"清空 Emby 用户 {uname} 旧密码失败：{exc}")
+                return False, "连接 Emby 服务器失败，请稍后重试", 502
+            reset_status = int(getattr(reset_res, "status_code", 0) or 0) if reset_res is not None else 0
+            if reset_status not in (200, 204):
+                return False, f"重置密码失败（HTTP {reset_status or '无响应'}）", 502
+
+            try:
+                set_res = RequestUtils(headers=headers, timeout=10).post_res(
+                    pw_url,
+                    json={"Id": user_id, "CurrentPw": "", "NewPw": password, "ResetPassword": False},
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                logger.warning(f"设置 Emby 用户 {uname} 新密码失败：{exc}")
+                return False, "设置新密码时连接 Emby 失败，请重试", 502
+            set_status = int(getattr(set_res, "status_code", 0) or 0) if set_res is not None else 0
+            if set_status not in (200, 204):
+                return False, f"设置新密码失败（HTTP {set_status or '无响应'}）", 502
+            return True, "", 200
+
+        ok, perr, pstatus = await asyncio.to_thread(_reset_password)
+        if not ok:
+            return self._portal_error(perr, pstatus)
+
+        logger.info(f"管理员 {admin_session.get('username')} 已重置 Emby 用户 {uname} 的密码")
+        return self._portal_ok({"id": user_id, "username": uname, "reset": True}, f"已重置 {uname} 的密码")
+
+    async def api_portal_admin_user_delete(self, request: Request) -> Response:
+        """管理中心：删除非管理员 Emby 用户并清理门户绑定、微信关联与活动会话。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        user_id = str(body.get("user_id") or "").strip()
+        if not user_id:
+            return self._portal_error("缺少目标用户 ID", 400)
+
+        preferred_server = str(
+            body.get("server") or admin_session.get("server") or ""
+        ).strip()
+        target, target_err = self._select_emby_admin_target(preferred_server)
+        if target is None:
+            return self._portal_error(target_err or "未配置带 API Key 的 Emby 服务器", 503)
+
+        base_url, user_obj, err_msg, err_status = await asyncio.to_thread(
+            self._emby_fetch_user_detail, target, user_id
+        )
+        if user_obj is None or not base_url:
+            return self._portal_error(err_msg or "未找到该 Emby 用户", err_status)
+
+        uname = str(user_obj.get("Name") or user_id).strip()
+        policy = user_obj.get("Policy") if isinstance(user_obj.get("Policy"), dict) else {}
+        matched = self._find_matching_portal_openids(
+            emby_user_id=user_id, username=uname, server=target["name"]
+        )
+        matched_oids = {oid for oid, _ in matched}
+        if self._is_same_admin_target(
+            admin_session,
+            target_user_id=user_id,
+            target_username=uname,
+            target_server=target["name"],
+            matched_openids=matched_oids,
+        ):
+            return self._portal_error("不能删除当前登录管理员自身账号", 403)
+        if bool(policy.get("IsAdministrator")):
+            return self._portal_error("出于安全保护，不允许在小程序中删除其他管理员账号", 403)
+
+        headers = {
+            "Accept": "application/json",
+            "X-Emby-Token": target["apikey"],
+        }
+
+        def _delete_user() -> Tuple[bool, str, int]:
+            try:
+                res = RequestUtils(headers=headers, timeout=10).delete_res(
+                    f"{base_url}/Users/{quote(user_id, safe='')}",
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                logger.warning(f"删除 Emby 用户 {uname} 失败：{exc}")
+                return False, "连接 Emby 服务器失败，请稍后重试", 502
+            status = int(getattr(res, "status_code", 0) or 0) if res is not None else 0
+            if status not in (200, 204):
+                return False, f"删除 Emby 用户失败（HTTP {status or '无响应'}）", 502
+            return True, "", 200
+
+        ok, derr, dstatus = await asyncio.to_thread(_delete_user)
+        if not ok:
+            return self._portal_error(derr, dstatus)
+
+        # 同步清理该用户的门户 Emby 绑定、小程序微信关联与活动会话
+        with self._lock:
+            stored = self.get_data("emby_identities")
+            identities: Dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+            identities_changed = False
+            for oid in matched_oids:
+                if identities.pop(oid, None) is not None:
+                    identities_changed = True
+            if identities_changed:
+                self.save_data("emby_identities", identities)
+                self._emby_linked_openids = {
+                    str(key)
+                    for key, item in identities.items()
+                    if key and isinstance(item, dict) and item.get("username")
+                }
+            links = self._mini_links()
+            links_changed = False
+            for oid in matched_oids:
+                if links.pop(oid, None) is not None:
+                    links_changed = True
+            if links_changed:
+                self.save_data("portal_mini_links", links)
+        revoked = self._portal_revoke_user_sessions(matched_oids)
+        logger.info(
+            f"管理员 {admin_session.get('username')} 已删除 Emby 用户 {uname}（清理绑定={len(matched_oids)}，撤销会话={revoked}）"
+        )
+        return self._portal_ok(
+            {"id": user_id, "username": uname, "deleted": True, "sessions_revoked": revoked},
+            f"已删除用户 {uname}",
+        )
+
+    async def api_portal_admin_user_unlink(self, request: Request) -> Response:
+        """管理中心：解除指定用户的小程序微信关联并踢下线（保留 Emby 账号）。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        user_id = str(body.get("user_id") or "").strip()
+        username = str(body.get("username") or "").strip()
+        raw_openid = str(body.get("openid") or "").strip()
+        server_name = str(body.get("server") or admin_session.get("server") or "").strip()
+
+        matched = self._find_matching_portal_openids(
+            emby_user_id=user_id, username=username, server=server_name
+        )
+        target_oids: Set[str] = {oid for oid, _ in matched}
+        if raw_openid:
+            target_oids.add(raw_openid)
+        if not target_oids:
+            return self._portal_error("该用户尚未关联小程序微信登录", 404)
+
+        if self._is_same_admin_target(
+            admin_session,
+            target_user_id=user_id,
+            target_username=username,
+            target_server=server_name,
+            matched_openids=target_oids,
+        ):
+            return self._portal_error("不能在管理中心解绑当前登录管理员自身", 403)
+
+        unlinked_count = 0
+        with self._lock:
+            links = self._mini_links()
+            for oid in target_oids:
+                if links.pop(oid, None) is not None:
+                    unlinked_count += 1
+            if unlinked_count > 0:
+                self.save_data("portal_mini_links", links)
+        revoked = self._portal_revoke_user_sessions(target_oids)
+        logger.info(
+            f"管理员 {admin_session.get('username')} 已解绑并踢下线用户（unlinked={unlinked_count}, sessions={revoked}）"
+        )
+        return self._portal_ok(
+            {"unlinked": unlinked_count > 0 or revoked > 0, "unlinked_count": unlinked_count, "sessions_revoked": revoked},
+            f"已解除微信关联并使 {revoked} 个会话下线" if revoked > 0 else "已解除小程序微信关联",
+        )
+
+    async def api_portal_admin_invites(self, request: Request) -> Response:
+        """管理中心：列出一次性 Emby 注册邀请码与统计信息。"""
+        _admin_session, error = await self._portal_require_admin(request)
+        if error is not None:
+            return error
+
+        invites = self._load_register_invites()
+        items: List[Dict[str, Any]] = []
+        unused_count = 0
+        used_count = 0
+        for entry in invites.values():
+            status = "unused" if str(entry.get("status") or "") == "unused" else "used"
+            if status == "unused":
+                unused_count += 1
+            else:
+                used_count += 1
+            items.append(
+                {
+                    "code": str(entry.get("code") or ""),
+                    "status": status,
+                    "source": str(entry.get("source") or "generated"),
+                    "created_at": int(entry.get("created_at") or 0),
+                    "used_at": int(entry.get("used_at") or 0),
+                    "used_by": str(entry.get("used_by") or ""),
+                    "server": str(entry.get("server") or ""),
+                }
+            )
+        items.sort(
+            key=lambda x: (
+                0 if x["status"] == "unused" else 1,
+                -(x["created_at"] if x["status"] == "unused" else (x["used_at"] or x["created_at"])),
+                x["code"],
+            )
+        )
+        return self._portal_ok(
+            {
+                "stats": {
+                    "total": len(items),
+                    "unused": unused_count,
+                    "used": used_count,
+                },
+                "items": items,
+            }
+        )
+
+    async def api_portal_admin_invites_create(self, request: Request) -> Response:
+        """管理中心：批量生成 1-20 个一次性 Emby 注册邀请码。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        try:
+            count = int(body.get("count", 1))
+        except (TypeError, ValueError):
+            count = 1
+        count = max(1, min(self.INVITE_CODE_MAX_BATCH, count))
+        codes = self._create_register_invites(count)
+        logger.info(
+            f"管理员 {admin_session.get('username')} 在小程序管理中心生成了 {len(codes)} 个一次性邀请码"
+        )
+        return self._portal_ok(
+            {"codes": codes, "count": len(codes)},
+            f"已生成 {len(codes)} 个一次性邀请码",
+        )
+
+    async def api_portal_admin_invites_delete(self, request: Request) -> Response:
+        """管理中心：删除单个未使用邀请码或清理全部已使用邀请码。"""
+        admin_session, error = await self._portal_require_admin(request)
+        if error is not None or admin_session is None:
+            return error or self._portal_error("需要管理员权限", 403)
+
+        body = await self._portal_read_json(request)
+        clear_used = bool(body.get("clear_used"))
+        code = str(body.get("code") or "").strip()
+        result = self.api_invite_delete(code=code, clear_used=clear_used)
+        if not result.get("success"):
+            return self._portal_error(str(result.get("message") or "删除邀请码失败"), 400)
+        logger.info(
+            f"管理员 {admin_session.get('username')} 在小程序管理中心操作邀请码：{result.get('message')}"
+        )
+        return self._portal_ok(result.get("data") or {"code": code}, str(result.get("message") or "操作成功"))
 
     async def api_portal_emby_unbind(self, request: Request) -> Response:
         """解除当前门户用户的 Emby 账号绑定（需具备白名单保底权限）。"""

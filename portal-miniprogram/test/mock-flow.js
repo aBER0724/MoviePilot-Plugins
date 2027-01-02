@@ -22,7 +22,18 @@ let user = {
   can_unbind_emby: true,
   avatar: null,
   emby_servers: ['家里 Emby', '备用 Emby'],
+  is_admin: false,
 }
+let adminMockUsers = [
+  { id: 'emby-admin-1', username: 'AberEmby', server: '备用 Emby', is_admin: true, is_disabled: false, last_activity: '2026-04-17T08:30:00Z', portal_linked: true, wechat_linked: true, openid: 'openid-admin', source: 'manual', is_self: true },
+  { id: 'emby-user-2', username: 'alice_member', server: '备用 Emby', is_admin: false, is_disabled: false, last_activity: '2026-04-17T09:15:00Z', portal_linked: true, wechat_linked: true, openid: 'mini:alice', source: 'emby_register', is_self: false },
+  { id: 'emby-user-3', username: 'bob_guest', server: '备用 Emby', is_admin: false, is_disabled: false, last_activity: '', portal_linked: false, wechat_linked: false, openid: '', source: '', is_self: false },
+]
+let adminMockInvites = [
+  { code: 'ADMINUSED1', status: 'used', source: 'generated', created_at: 1713300000, used_at: 1713301000, used_by: 'alice_member', server: '备用 Emby' },
+  { code: 'ADMINFREE1', status: 'unused', source: 'generated', created_at: 1713302000, used_at: 0, used_by: '', server: '' },
+]
+let adminInviteSeq = 1
 // Pre-seed seen history watermark = 500 so newer history items (501, 502) trigger unseen new-arrival badge/banner
 storage.__nsh_app_storage__ = JSON.stringify({ emby_portal_subs_history_seen: '500' })
 const allHistorySubs = [
@@ -300,6 +311,7 @@ global.wx = {
           can_unbind_emby: true,
           avatar: 'https://example.com/emby-avatar.jpg',
           emby_servers: ['家里 Emby', '备用 Emby'],
+          is_admin: true,
         }
         return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: '已绑定 Emby 账号 AberEmby' })
       }
@@ -337,8 +349,87 @@ global.wx = {
         can_unbind_emby: false,
         avatar: null,
         emby_servers: ['家里 Emby', '备用 Emby'],
+        is_admin: false,
       }
       return respond(opts, 200, { success: true, data: { ...user, wechat_linked: linked }, message: '已解除 Emby 账号绑定' })
+    }
+    if (p === '/api/admin/users') {
+      const active = adminMockUsers.filter(u => !u.is_disabled).length
+      const disabled = adminMockUsers.filter(u => u.is_disabled).length
+      const adminCount = adminMockUsers.filter(u => u.is_admin).length
+      const linkedCount = adminMockUsers.filter(u => u.portal_linked || u.wechat_linked).length
+      return respond(opts, 200, {
+        success: true,
+        data: {
+          server: '备用 Emby',
+          servers: ['家里 Emby', '备用 Emby'],
+          stats: { total: adminMockUsers.length, active, disabled, admin: adminCount, linked: linkedCount },
+          items: adminMockUsers,
+        },
+        message: 'ok',
+      })
+    }
+    if (p === '/api/admin/users/toggle') {
+      assert.strictEqual(opts.method, 'POST')
+      const target = adminMockUsers.find(u => u.id === payload.user_id)
+      assert(target && !target.is_admin && !target.is_self, '不能操作管理员')
+      target.is_disabled = !!payload.disabled
+      return respond(opts, 200, { success: true, data: { id: target.id, username: target.username, is_disabled: target.is_disabled }, message: 'ok' })
+    }
+    if (p === '/api/admin/users/password') {
+      assert.strictEqual(opts.method, 'POST')
+      assert(payload && payload.password && payload.password.length >= 6, '密码长度校验')
+      const target = adminMockUsers.find(u => u.id === payload.user_id)
+      assert(target && !target.is_admin && !target.is_self, '不能改密管理员')
+      return respond(opts, 200, { success: true, data: { id: target.id, username: target.username, reset: true }, message: 'ok' })
+    }
+    if (p === '/api/admin/users/unlink') {
+      assert.strictEqual(opts.method, 'POST')
+      const target = adminMockUsers.find(u => u.id === payload.user_id)
+      assert(target && !target.is_self, '不能踢下线自己')
+      target.wechat_linked = false
+      return respond(opts, 200, { success: true, data: { unlinked: true, sessions_revoked: 1 }, message: 'ok' })
+    }
+    if (p === '/api/admin/users/delete') {
+      assert.strictEqual(opts.method, 'POST')
+      const idx = adminMockUsers.findIndex(u => u.id === payload.user_id)
+      assert(idx >= 0 && !adminMockUsers[idx].is_admin && !adminMockUsers[idx].is_self, '不能删除管理员')
+      const [removed] = adminMockUsers.splice(idx, 1)
+      return respond(opts, 200, { success: true, data: { id: removed.id, username: removed.username, deleted: true }, message: 'ok' })
+    }
+    if (p === '/api/admin/invites') {
+      const unused = adminMockInvites.filter(i => i.status === 'unused').length
+      const used = adminMockInvites.filter(i => i.status !== 'unused').length
+      return respond(opts, 200, {
+        success: true,
+        data: {
+          stats: { total: adminMockInvites.length, unused, used },
+          items: adminMockInvites,
+        },
+        message: 'ok',
+      })
+    }
+    if (p === '/api/admin/invites/create') {
+      assert.strictEqual(opts.method, 'POST')
+      const count = Math.max(1, Number((payload && payload.count) || 1))
+      const created = []
+      for (let i = 0; i < count; i++) {
+        const code = `NEWCODE${adminInviteSeq++}`
+        adminMockInvites.unshift({ code, status: 'unused', source: 'generated', created_at: 1713305000 + adminInviteSeq, used_at: 0, used_by: '', server: '' })
+        created.push(code)
+      }
+      return respond(opts, 200, { success: true, data: { codes: created, count: created.length }, message: 'ok' })
+    }
+    if (p === '/api/admin/invites/delete') {
+      assert.strictEqual(opts.method, 'POST')
+      if (payload && payload.clear_used) {
+        const before = adminMockInvites.length
+        adminMockInvites = adminMockInvites.filter(i => i.status === 'unused')
+        return respond(opts, 200, { success: true, data: { removed: before - adminMockInvites.length }, message: 'ok' })
+      }
+      const code = String((payload && payload.code) || '').trim().toUpperCase()
+      adminMockInvites = adminMockInvites.filter(i => i.code !== code)
+      return respond(opts, 200, { success: true, data: { code }, message: 'ok' })
     }
     if (p === '/api/subscriptions/history') {
       const pageNum = Number(url.searchParams.get('page') || '1')
@@ -1165,6 +1256,7 @@ async function scrollNearBottom(stage) {
   // 6. Profile: Emby account bind/unbind with real avatar, Dark Mode toggle, Chinese/English i18n toggle, Sign Out
   await press('我的')
   await waitFor(() => pageText().includes('退出登录') && pageText().includes('我的订阅') && pageText().includes('22') && pageText().includes('Emby 账号绑定'), '我的页面与 Emby 绑定卡片')
+  assert(!pageText().includes('管理中心'), '普通非管理员用户在「我的」页不应看到管理中心入口')
   assertDockSliderAt(3, 'profile')
   findSearchIconButton()
 
@@ -1257,6 +1349,72 @@ async function scrollNearBottom(stage) {
   )
   assert(requests.some(r => r.path === '/api/me' && r.url.includes('refresh=1')), '刷新「我的」页应携带 refresh=1')
   assertSaneFrames('profile-emby-bound')
+
+  // Admin Center end-to-end flow (only shown after binding an Emby admin account!)
+  await waitFor(() => pageText().includes('管理中心') && pageText().includes('管理员'), '绑定 Emby 管理员后「我的」页应展示管理中心入口卡片')
+  await pressContaining('管理中心')
+  await waitFor(
+    () => pageText().includes('用户管理 (3)') && pageText().includes('AberEmby') && pageText().includes('alice_member') && pageText().includes('bob_guest'),
+    '进入管理中心应加载用户列表与统计信息',
+  )
+  assert(pageText().includes('管理员与当前账号受安全保护'), '管理员自身账号应展示安全保护提示')
+  // Filter users via live search input
+  {
+    const adminSearch = flatten(page.data.root).find(n => n.k === 'input')
+    assert(adminSearch, '管理中心应包含用户搜索输入框')
+    app.text(adminSearch.id, 'onChangeText', 'alice')
+    await waitFor(() => pageText().includes('alice_member') && !pageText().includes('bob_guest'), '搜索框应实时过滤用户列表')
+    app.text(adminSearch.id, 'onChangeText', '')
+    await waitFor(() => pageText().includes('bob_guest'), '清空搜索应恢复全部用户')
+  }
+  // Toggle disable on alice_member
+  await press('禁用账号')
+  await waitFor(() => pageText().includes('已禁用') && pageText().includes('启用账号'), '禁用用户后状态应切换为已禁用并显示启用账号')
+  // Reset password inline form on alice_member
+  await press('重置密码')
+  await waitFor(() => pageText().includes('确认改密'), '点击重置密码应展开内联改密表单')
+  {
+    const pwInputs = flatten(page.data.root).filter(n => n.k === 'input' && n.in && n.in.pw === true)
+    assert.strictEqual(pwInputs.length, 2, '改密表单应包含 2 个隐藏密码输入框')
+    app.text(pwInputs[0].id, 'onChangeText', 'newpass88')
+    app.text(pwInputs[1].id, 'onChangeText', 'newpass88')
+    await sleep(20)
+    await press('确认改密')
+    await waitFor(() => !pageText().includes('确认改密'), '改密成功后应收起内联改密表单')
+    assert(requests.some(r => r.path === '/api/admin/users/password'), '未调用密码重置接口')
+  }
+  // Kick & Unlink WeChat via confirmation modal
+  await press('解绑踢下线')
+  await waitFor(() => pageText().includes('踢下线「alice_member」？') && pageText().includes('确认解绑'), '解绑踢下线应弹出确认弹窗')
+  await press('确认解绑')
+  await waitFor(() => !pageText().includes('确认解绑') && requests.some(r => r.path === '/api/admin/users/unlink'), '确认解绑后应调用踢下线接口')
+  // Delete bob_guest via confirmation modal
+  {
+    const searchInput = flatten(page.data.root).find(n => n.k === 'input')
+    app.text(searchInput.id, 'onChangeText', 'bob')
+    await waitFor(() => pageText().includes('bob_guest') && !pageText().includes('alice_member'), '筛选 bob_guest')
+    await press('删除账号')
+    await waitFor(() => pageText().includes('删除用户「bob_guest」？') && pageText().includes('永久删除'), '删除用户应弹出危险确认弹窗')
+    await press('永久删除')
+    await waitFor(() => !pageText().includes('永久删除') && requests.some(r => r.path === '/api/admin/users/delete'), '确认删除后应调用删除接口')
+    app.text(searchInput.id, 'onChangeText', '')
+    await waitFor(() => pageText().includes('用户管理 (2)') && !pageText().includes('bob_guest'), '删除后用户总数应更新为 2 且列表移除 bob_guest')
+  }
+  // Switch to Invites tab -> create 1 (auto-copy), delete unused, clear used
+  await pressContaining('邀请码 (')
+  await waitFor(() => pageText().includes('ADMINFREE1') && pageText().includes('ADMINUSED1') && pageText().includes('生成 1 个邀请码'), '切到邀请码标签应展示可用与已用邀请码')
+  {
+    const clipBefore = copiedLinks.length
+    await press('生成 1 个邀请码')
+    await waitFor(() => pageText().includes('NEWCODE1') && copiedLinks.length > clipBefore, '生成 1 个邀请码应刷新列表并自动复制到剪贴板')
+    assert.strictEqual(copiedLinks[copiedLinks.length - 1], 'NEWCODE1')
+    await press('清理已用')
+    await waitFor(() => !pageText().includes('ADMINUSED1'), '点击清理已用应移除已使用的邀请码')
+  }
+  // Return to Profile screen cleanly
+  app.event(findIconButton('/assets/icons/kb-chevron-left-line-light.png').id, 'onPress')
+  await waitFor(() => pageText().includes('退出登录') && pageText().includes('管理中心'), '从管理中心返回应回到「我的」页')
+  console.log('SUCCESS admin center users & invites management')
 
   // Switch Appearance -> Dark Mode
   {

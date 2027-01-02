@@ -58,6 +58,7 @@ pub struct User {
     pub avatar: Option<String>,
     pub emby_servers: Vec<String>,
     pub emby_url: String,
+    pub is_admin: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -73,6 +74,75 @@ pub struct LoginData {
 pub struct RegisterEmbyData {
     pub user: User,
     pub emby_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminUserStats {
+    pub total: i64,
+    pub active: i64,
+    pub disabled: i64,
+    pub admin: i64,
+    pub linked: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminUser {
+    pub id: String,
+    pub username: String,
+    pub server: String,
+    pub is_admin: bool,
+    pub is_disabled: bool,
+    pub last_activity: String,
+    pub portal_linked: bool,
+    pub wechat_linked: bool,
+    pub openid: String,
+    pub source: String,
+    pub is_self: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminUsersData {
+    pub server: String,
+    pub servers: Vec<String>,
+    pub stats: AdminUserStats,
+    pub items: Vec<AdminUser>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminInviteStats {
+    pub total: i64,
+    pub unused: i64,
+    pub used: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminInvite {
+    pub code: String,
+    pub status: String,
+    pub source: String,
+    pub created_at: i64,
+    pub used_at: i64,
+    pub used_by: String,
+    pub server: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminInvitesData {
+    pub stats: AdminInviteStats,
+    pub items: Vec<AdminInvite>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdminCreateInvitesData {
+    pub codes: Vec<String>,
+    pub count: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -486,6 +556,131 @@ pub async fn bind_emby(
 
 pub async fn unbind_emby(token: &str) -> Result<User, ApiError> {
     request(Some(token), "/api/me/emby/unbind", "POST", Some(json!({}))).await
+}
+
+pub async fn admin_users(
+    token: &str,
+    query: Option<&str>,
+    server: Option<&str>,
+) -> Result<AdminUsersData, ApiError> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(q) = query.map(str::trim).filter(|v| !v.is_empty()) {
+        parts.push(format!("q={}", url_encode(q)));
+    }
+    if let Some(srv) = server.map(str::trim).filter(|v| !v.is_empty()) {
+        parts.push(format!("server={}", url_encode(srv)));
+    }
+    let path = if parts.is_empty() {
+        String::from("/api/admin/users")
+    } else {
+        format!("/api/admin/users?{}", parts.join("&"))
+    };
+    request(Some(token), &path, "GET", None).await
+}
+
+pub async fn admin_user_toggle(
+    token: &str,
+    user_id: &str,
+    disabled: bool,
+    server: Option<&str>,
+) -> Result<Value, ApiError> {
+    let mut payload = json!({
+        "user_id": user_id,
+        "disabled": disabled,
+    });
+    if let Some(srv) = server.map(str::trim).filter(|v| !v.is_empty()) {
+        payload["server"] = json!(srv);
+    }
+    request(Some(token), "/api/admin/users/toggle", "POST", Some(payload)).await
+}
+
+pub async fn admin_user_password(
+    token: &str,
+    user_id: &str,
+    password: &str,
+    server: Option<&str>,
+) -> Result<Value, ApiError> {
+    let mut payload = json!({
+        "user_id": user_id,
+        "password": password,
+    });
+    if let Some(srv) = server.map(str::trim).filter(|v| !v.is_empty()) {
+        payload["server"] = json!(srv);
+    }
+    request(
+        Some(token),
+        "/api/admin/users/password",
+        "POST",
+        Some(payload),
+    )
+    .await
+}
+
+pub async fn admin_user_delete(
+    token: &str,
+    user_id: &str,
+    server: Option<&str>,
+) -> Result<Value, ApiError> {
+    let mut payload = json!({
+        "user_id": user_id,
+    });
+    if let Some(srv) = server.map(str::trim).filter(|v| !v.is_empty()) {
+        payload["server"] = json!(srv);
+    }
+    request(Some(token), "/api/admin/users/delete", "POST", Some(payload)).await
+}
+
+pub async fn admin_user_unlink(
+    token: &str,
+    user_id: &str,
+    username: &str,
+    openid: &str,
+    server: Option<&str>,
+) -> Result<Value, ApiError> {
+    let mut payload = json!({
+        "user_id": user_id,
+        "username": username,
+        "openid": openid,
+    });
+    if let Some(srv) = server.map(str::trim).filter(|v| !v.is_empty()) {
+        payload["server"] = json!(srv);
+    }
+    request(Some(token), "/api/admin/users/unlink", "POST", Some(payload)).await
+}
+
+pub async fn admin_invites(token: &str) -> Result<AdminInvitesData, ApiError> {
+    request(Some(token), "/api/admin/invites", "GET", None).await
+}
+
+pub async fn admin_invites_create(
+    token: &str,
+    count: i64,
+) -> Result<AdminCreateInvitesData, ApiError> {
+    request(
+        Some(token),
+        "/api/admin/invites/create",
+        "POST",
+        Some(json!({ "count": count })),
+    )
+    .await
+}
+
+pub async fn admin_invites_delete(
+    token: &str,
+    code: Option<&str>,
+    clear_used: bool,
+) -> Result<Value, ApiError> {
+    let mut payload = json!({ "clear_used": clear_used });
+    if let Some(c) = code.map(str::trim).filter(|v| !v.is_empty()) {
+        payload["code"] = json!(c);
+    }
+    request(
+        Some(token),
+        "/api/admin/invites/delete",
+        "POST",
+        Some(payload),
+    )
+    .await
 }
 
 pub async fn fetch_subscriptions(
