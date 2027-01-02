@@ -8990,27 +8990,103 @@ fn emby_screen(s: State) -> impl IntoElement {
     let l = loc(s);
     view()
         .flex_1()
-        // Consistent header across all main tabs: Refresh + Global Search Subscribe (fixes Tip 023 conflict)
-        .child(page_header(
-            s,
-            tr(l, "媒体库", "Library"),
-            move || emby_subtitle(s),
-            move || refresh_emby(s),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(SP_3))
+                .px(px(PAGE_X))
+                .pt(px(SP_4))
+                .pb(px(SP_3))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(SP_1))
+                        .child(
+                            text(tr(l, "媒体库", "Library"))
+                                .text_size(px(TEXT_2XL))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(p.text_primary)),
+                        )
+                        .child(
+                            text(move || emby_subtitle(s))
+                                .number_of_lines(1u32)
+                                .text_size(px(TEXT_SM))
+                                .text_color(rgb(p.text_muted)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_2))
+                        .child(refresh_icon_button(s, move || refresh_emby(s)))
+                        .child(
+                            view()
+                                .w(px(SP_10))
+                                .h(px(SP_10))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RAD_PILL))
+                                .border_1()
+                                .border_color(move || {
+                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
+                                        rgba(p.accent_border)
+                                    } else {
+                                        rgba(p.border)
+                                    }
+                                })
+                                .bg(move || {
+                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
+                                        rgba(p.accent_soft)
+                                    } else {
+                                        rgba(p.surface_glass_strong)
+                                    }
+                                })
+                                .shadow_xs()
+                                .active(|style| style.opacity(0.75))
+                                .on_press(move || {
+                                    if s.emby_search_open.get() || s.emby_search_mode.get() {
+                                        if s.emby_search_mode.get() {
+                                            clear_emby_search(s);
+                                        } else {
+                                            s.emby_search_open.set(false);
+                                            s.emby_query.set(String::new());
+                                        }
+                                    } else {
+                                        s.emby_search_open.set(true);
+                                    }
+                                })
+                                .child(when(
+                                    move || s.emby_search_open.get() || s.emby_search_mode.get(),
+                                    move || kubai_icon(IconName::Search, 18.0, IconTone::Accent, dk),
+                                ))
+                                .child(when(
+                                    move || !s.emby_search_open.get() && !s.emby_search_mode.get(),
+                                    move || {
+                                        kubai_icon(IconName::Search, 18.0, IconTone::Primary, dk)
+                                    },
+                                )),
+                        ),
+                ),
+        )
         .child(error_banner(s, s.emby_error, move || refresh_emby(s)))
-        // Dedicated in-library Emby search bar (clearly scoped to Emby server)
         .child(isolated(when(
             move || !s.selected_server.get().is_empty(),
             move || {
                 view()
                     .gap(px(SP_2))
                     .pb(px(SP_3))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(SP_2))
-                            .px(px(PAGE_X))
+                    .child(when(
+                        move || s.emby_search_open.get() || s.emby_search_mode.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_2))
+                                .px(px(PAGE_X))
                             .child(
                                 glass_input_surface(
                                     dk,
@@ -9104,8 +9180,9 @@ fn emby_screen(s: State) -> impl IntoElement {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text_on_accent)),
                                 ),
-                            ),
-                    )
+                            )
+                        },
+                    ))
                     .child(when(
                         move || s.emby_servers.get().len() > 1,
                         move || {

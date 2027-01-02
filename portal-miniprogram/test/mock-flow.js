@@ -855,9 +855,11 @@ async function scrollNearBottom(stage) {
   app.event(findIconButton('/assets/icons/kb-chevron-left-line-white.png').id, 'onPress')
   await waitFor(() => pageText().includes('剧集 34'), '详情返回媒体库保留第2页内容')
 
-  // Dedicated Emby in-library search input (while top-right header Search stays unified Global Search)
+  // Single top-right Search button on Emby tab toggles the in-library search bar (no duplicate search UI)
+  assert(!flatten(page.data.root).some(n => n.k === 'input'), '媒体库页默认不应额外常驻第二个搜索栏')
+  app.event(findSearchIconButton().id, 'onPress')
+  await waitFor(() => flatten(page.data.root).some(n => n.k === 'input'), '点击媒体库顶部搜索按钮应展开库内搜索栏')
   const embyInput = flatten(page.data.root).find(n => n.k === 'input')
-  assert(embyInput, '媒体库页应展示库内专属搜索栏')
   app.text(embyInput.id, 'onChangeText', '测试')
   await sleep(20)
   app.text(embyInput.id, 'onSubmitEditing', '测试')
