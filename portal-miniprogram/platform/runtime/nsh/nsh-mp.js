@@ -613,6 +613,7 @@ function start(page, host = wxHost(), path = WASM_PATH) {
         // so the app's next `focus()` changes it again.
         if (name === 'onFocus' || name === 'onBlur') {
           tree.update(id, 'fo', name === 'onFocus')
+          if (name === 'onBlur') tree.syncValue(id)
           queueFlush()
           this.state(id, STATE_FOCUSED, name === 'onFocus')
         }

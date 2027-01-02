@@ -87,9 +87,10 @@ class Tree {
      * the ones each view shows. */
     this.tracked = new Map()
     this.states = new Map()
-    /** Inputs' edits by the user (counts) and the text each shows. */
+    /** Inputs' edits by the user (counts), current text, and last value sent via setData. */
     this.edits = new Map()
     this.typed = new Map()
+    this.sentV = new Map()
     /** Scroll views' offsets, as last scrolled. */
     this.offsets = new Map()
     // Canvases whose drawing changed in the last batch.
@@ -220,6 +221,7 @@ class Tree {
           this.tracked.delete(id)
           this.states.delete(id)
           this.typed.delete(id)
+          this.sentV.delete(id)
           fields.delete(id)
           appends.delete(id)
           break
@@ -336,7 +338,25 @@ class Tree {
     const count = (this.edits.get(id) || 0) + 1
     this.edits.set(id, count)
     this.typed.set(id, text)
+    // Keep the logic-layer node's `v` current without emitting setData on
+    // keystrokes (which moves the caret); structural updates and the next
+    // field flush (e.g. blur) then send the latest text instead of a stale "".
+    const n = this.nodes.get(id)
+    if (n) n.v = text
     return count
+  }
+
+  /** Queues `v` for `setData` if `page.data` is behind the user's latest edit. */
+  syncValue(id) {
+    if (!this.typed.has(id)) return
+    const n = this.nodes.get(id)
+    if (!n || n.k !== 'input') return
+    const text = this.typed.get(id)
+    if (n.v !== text) n.v = text
+    if ((this.sentV.get(id) || '') === (text || '')) return
+    const { fields } = this.ensureChanges()
+    if (!fields.has(id)) fields.set(id, new Set())
+    fields.get(id).add('v')
   }
 
   /** Scroll view `id` was scrolled to `(x, y)` (by the user or the app). */
@@ -571,6 +591,13 @@ class Tree {
         }
       }
     }
+    for (const id of this.typed.keys()) {
+      const n = this.nodes.get(id)
+      if (!n || n.k !== 'input') continue
+      if (this.covered(id, structure, appends, false)) {
+        this.sentV.set(id, n.v)
+      }
+    }
     for (const [id, names] of fields) {
       if (names.has('title')) titles.set(id, this.nodes.get(id).title)
       // Sent with a parent's children (`covered`): the node object is the
@@ -579,7 +606,16 @@ class Tree {
       const place = this.place(id)
       if (place == null) continue
       const n = this.nodes.get(id)
-      for (const name of names) put(place, `.${name}`, n[name])
+      // If any field of an input node is flushed via setData (e.g. `fo` on
+      // blur), include its current `v` so WeChat does not reset <input> to
+      // a stale value still sitting in page.data.
+      if (n && n.k === 'input' && this.typed.has(id) && (this.sentV.get(id) || '') !== (n.v || '')) {
+        names.add('v')
+      }
+      for (const name of names) {
+        put(place, `.${name}`, n[name])
+        if (name === 'v') this.sentV.set(id, n[name])
+      }
     }
     return { pages, overlays, titles }
   }

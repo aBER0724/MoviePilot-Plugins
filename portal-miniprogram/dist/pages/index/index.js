@@ -84,6 +84,11 @@ Page({
     const { kind, id, x, y, text } = e.detail
     if (kind === 'scroll') this.app.scroll(id, x, y)
     else if (kind === 'onChangeText' || kind === 'onSubmitEditing') this.app.text(id, kind, text)
-    else this.app.event(id, kind)
+    else {
+      if (kind === 'onBlur' && typeof text === 'string' && (this.app.tree.typed.get(id) || '') !== text) {
+        this.app.text(id, 'onChangeText', text)
+      }
+      this.app.event(id, kind)
+    }
   },
 })

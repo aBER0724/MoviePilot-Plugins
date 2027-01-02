@@ -78,8 +78,9 @@ Component({
     onFocus() {
       this.send({ kind: 'onFocus', id: this.data.node.id })
     },
-    onBlur() {
-      this.send({ kind: 'onBlur', id: this.data.node.id })
+    onBlur(e) {
+      const text = e && e.detail && typeof e.detail.value === 'string' ? e.detail.value : undefined
+      this.send({ kind: 'onBlur', id: this.data.node.id, text })
     },
     emitScroll(x, y) {
       if (!this.data.node) return

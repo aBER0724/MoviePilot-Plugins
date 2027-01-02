@@ -439,9 +439,15 @@ function applyPath(obj, path, value) {
   for (let i = 0; i < parts.length - 1; i++) target = target[parts[i]]
   target[parts[parts.length - 1]] = value
 }
+let setDataLog = []
 let page = {
   data: { root: { id: 1, c: [] }, ov: [] },
-  setData(d) { for (const [k, v] of Object.entries(d)) applyPath(this.data, k, v) },
+  setData(d) {
+    setDataLog.push(d)
+    for (const [k, v] of Object.entries(d)) {
+      applyPath(this.data, k, v === undefined ? undefined : JSON.parse(JSON.stringify(v)))
+    }
+  },
 }
 const host = {
   instantiate: async (p, imports) => await WebAssembly.instantiate(wasm, imports),
@@ -986,12 +992,35 @@ async function scrollNearBottom(stage) {
   const profileInputs = flatten(page.data.root).filter(n => n.k === 'input')
   assert.strictEqual(profileInputs.length, 2, `Emby 绑定表单应包含用户名和密码两个输入框，实际: ${profileInputs.length}`)
   assert.strictEqual(profileInputs[1].in && profileInputs[1].in.pw, true, 'Emby 密码框必须启用 masked/password 隐藏输入')
-  app.text(profileInputs[0].id, 'onChangeText', 'aber_new')
-  app.text(profileInputs[1].id, 'onChangeText', 'badpass')
-  await sleep(20)
+  // Regression: typing username then focusing password (blurring username) must sync node.v
+  // in page.data so WeChat's <input value="{{node.v}}"> does not clear the username field.
+  const userInputId = profileInputs[0].id
+  const passInputId = profileInputs[1].id
+  app.event(userInputId, 'onFocus')
+  await sleep(25)
+  const setDataBeforeType = setDataLog.length
+  app.text(userInputId, 'onChangeText', 'aber_new')
+  await sleep(25)
+  assert(
+    !setDataLog.slice(setDataBeforeType).some(d => Object.keys(d).some(k => k.endsWith('.v'))),
+    '输入过程中不应重复通过 setData 回写 .v，避免光标跳动',
+  )
+  app.event(userInputId, 'onBlur')
+  app.event(passInputId, 'onFocus')
+  await sleep(30)
+  const userInputAfterBlur = flatten(page.data.root).find(n => n.id === userInputId)
+  assert.strictEqual(userInputAfterBlur && userInputAfterBlur.v, 'aber_new', '点击密码框导致用户名失焦后，page.data 中的用户名 v 不应被清空')
+  assert.strictEqual(userInputAfterBlur && userInputAfterBlur.fo, false, '失焦后用户名输入框 fo 应更新为 false')
+  app.text(passInputId, 'onChangeText', 'badpass')
+  app.event(passInputId, 'onBlur')
+  await sleep(30)
   await press('验证并绑定')
   await waitFor(() => pageText().includes('Emby 用户名或密码错误'), '密码错误应在表单下方提示且不退出登录')
-  app.text(profileInputs[1].id, 'onChangeText', 'goodpass')
+  const userInputAfterErr = flatten(page.data.root).find(n => n.id === userInputId)
+  assert.strictEqual(userInputAfterErr && userInputAfterErr.v, 'aber_new', '渲染错误提示后用户名输入框的值仍应保留')
+  app.event(passInputId, 'onFocus')
+  app.text(passInputId, 'onChangeText', 'goodpass')
+  app.event(passInputId, 'onBlur')
   await sleep(20)
   await press('验证并绑定')
   await waitFor(() => pageText().includes('AberEmby') && pageText().includes('备用 Emby') && pageText().includes('Emby 账号验证绑定') && !pageText().includes('验证并绑定'), '验证通过后应同步真实用户名、服务器、验证方式并收起表单')
